@@ -1,0 +1,528 @@
+//! What the attach listener shows in a client's server list, like
+//! ZenithProxy does: the bot's name, how long it's been online, and while
+//! the server holds it in a queue (2b2t) its position, an ETA and the time
+//! queued; the icon is the bot's face.
+
+use std::{
+    collections::VecDeque,
+    io::Cursor,
+    time::{Duration, Instant},
+};
+
+use base64::Engine;
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerListConfig {
+    /// While the bot is in game. `§` colour codes work, `\n` starts the
+    /// second line. Placeholders: `{name}`, `{online}`, `{pilot}`.
+    pub motd_game: String,
+    /// While the bot waits in a queue. Also `{position}`, `{eta}` and
+    /// `{queued}`.
+    pub motd_queue: String,
+    /// While the bot is offline (reconnecting). `{name}`.
+    pub motd_offline: String,
+    /// `"head"` (the bot's face from its skin), `"none"`, or the path of a
+    /// 64x64 PNG.
+    pub icon: String,
+}
+
+impl Default for ServerListConfig {
+    fn default() -> Self {
+        Self {
+            motd_game: "§8[§b{name}§8] §aIn game §8| §7online §f{online}\n§7pilot: §f{pilot}"
+                .to_owned(),
+            motd_queue: "§8[§b{name}§8] §eIn queue §f{position} §8| §7ETA §f{eta}\n§7queued §f{queued} §8| §7online §f{online}"
+                .to_owned(),
+            motd_offline: "§8[§b{name}§8] §cOffline §8| §7reconnecting".to_owned(),
+            icon: "head".to_owned(),
+        }
+    }
+}
+
+/// How long a queue position stays believable without an update: after
+/// that the bot counts as in game (the server stopped saying it queues).
+const QUEUE_STALE: Duration = Duration::from_secs(90);
+/// Positions older than this don't count for the ETA.
+const ETA_WINDOW: Duration = Duration::from_secs(20 * 60);
+
+#[derive(Debug, Default)]
+pub struct Session {
+    connected_at: Option<Instant>,
+    queue: Option<Queue>,
+    /// The server made this bot wait in a queue since the program started:
+    /// a restart costs the wait again (2b2t without priority).
+    had_queue: bool,
+}
+
+#[derive(Debug)]
+struct Queue {
+    since: Instant,
+    position: u32,
+    last_update: Instant,
+    samples: VecDeque<(Instant, u32)>,
+}
+
+pub enum Phase {
+    Offline,
+    Queue {
+        position: u32,
+        eta: Option<Duration>,
+        queued: Duration,
+        online: Duration,
+    },
+    Game {
+        online: Duration,
+    },
+}
+
+impl Session {
+    pub fn connected(&mut self, now: Instant) {
+        self.connected_at.get_or_insert(now);
+    }
+
+    pub fn disconnected(&mut self) {
+        *self = Self {
+            had_queue: self.had_queue,
+            ..Self::default()
+        };
+    }
+
+    /// Whether the server has queued this bot since the program started.
+    pub fn had_queue(&self) -> bool {
+        self.had_queue
+    }
+
+    /// A chat line or tab list header: queue positions in it count, and
+    /// 2b2t's "Connected to the server" ends the queue.
+    pub fn on_text(&mut self, text: &str, now: Instant) {
+        if let Some(position) = queue_position(text) {
+            self.connected(now);
+            self.had_queue = true;
+            let q = self.queue.get_or_insert_with(|| Queue {
+                since: now,
+                position,
+                last_update: now,
+                samples: VecDeque::new(),
+            });
+            q.position = position;
+            q.last_update = now;
+            if q.samples.back().is_none_or(|&(_, p)| p != position) {
+                q.samples.push_back((now, position));
+            }
+            while q
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| now.duration_since(t) > ETA_WINDOW)
+            {
+                q.samples.pop_front();
+            }
+        } else if text.contains("Connected to the server") {
+            self.queue = None;
+        }
+    }
+
+    pub fn phase(&mut self, now: Instant) -> Phase {
+        let Some(connected) = self.connected_at else {
+            return Phase::Offline;
+        };
+        let online = now.duration_since(connected);
+        if self
+            .queue
+            .as_ref()
+            .is_some_and(|q| now.duration_since(q.last_update) > QUEUE_STALE)
+        {
+            self.queue = None;
+        }
+        match &self.queue {
+            Some(q) => Phase::Queue {
+                position: q.position,
+                eta: q.eta(),
+                queued: now.duration_since(q.since),
+                online,
+            },
+            None => Phase::Game { online },
+        }
+    }
+}
+
+impl Queue {
+    /// From how fast the position went down over the last 20 minutes.
+    fn eta(&self) -> Option<Duration> {
+        let &(t0, p0) = self.samples.front()?;
+        let &(t1, p1) = self.samples.back()?;
+        let secs = t1.duration_since(t0).as_secs_f64();
+        if p1 >= p0 || secs < 30.0 {
+            return None;
+        }
+        let per_sec = f64::from(p0 - p1) / secs;
+        Duration::try_from_secs_f64(f64::from(self.position) / per_sec).ok()
+    }
+}
+
+/// The number after "position in queue" (2b2t says `Position in queue: 42`,
+/// in chat, the action bar and the tab list header), any case.
+pub fn queue_position(text: &str) -> Option<u32> {
+    // every chat line, action bar and tab list header comes here: no copies
+    const KEY: &[u8] = b"position in queue";
+    let at = text
+        .as_bytes()
+        .windows(KEY.len())
+        .position(|w| w.eq_ignore_ascii_case(KEY))?
+        + KEY.len();
+    let rest = &text.as_bytes()[at..];
+    let start = rest.iter().position(u8::is_ascii_digit)?;
+    if start > 8 {
+        return None;
+    }
+    let digits = &rest[start..];
+    let end = digits
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(digits.len());
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+/// `3d 4h`, `1h 2m`, `5m 6s`, `7s`.
+pub fn short(d: Duration) -> String {
+    let s = d.as_secs();
+    let (days, h, m, sec) = (s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
+    match () {
+        () if days > 0 => format!("{days}d {h}h"),
+        () if h > 0 => format!("{h}h {m}m"),
+        () if m > 0 => format!("{m}m {sec}s"),
+        () => format!("{sec}s"),
+    }
+}
+
+impl ServerListConfig {
+    pub fn motd(&self, phase: &Phase, name: &str, pilot: Option<&str>) -> String {
+        let pilot = pilot.unwrap_or("nobody");
+        let fill = |t: &str| {
+            t.replace("{name}", name)
+                .replace("{pilot}", pilot)
+                .replace("\\n", "\n")
+        };
+        match phase {
+            Phase::Offline => fill(&self.motd_offline),
+            Phase::Game { online } => fill(&self.motd_game).replace("{online}", &short(*online)),
+            Phase::Queue {
+                position,
+                eta,
+                queued,
+                online,
+            } => fill(&self.motd_queue)
+                .replace("{position}", &position.to_string())
+                .replace("{eta}", &eta.map_or_else(|| "?".to_owned(), short))
+                .replace("{queued}", &short(*queued))
+                .replace("{online}", &short(*online)),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        match self.icon.as_str() {
+            "head" | "none" => Ok(()),
+            path => icon_from_file(path)
+                .map(|_| ())
+                .map_err(|e| format!("attach.server_list.icon: {e}")),
+        }
+    }
+}
+
+type Rgba = [u8; 4];
+
+/// The skin URL in a profile's base64 `textures` property, if it's on
+/// Mojang's texture server (no other host is fetched).
+pub fn skin_url(textures: &str) -> Option<String> {
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(textures)
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    let url = v["textures"]["SKIN"]["url"].as_str()?;
+    let path = url
+        .strip_prefix("http://textures.minecraft.net/")
+        .or_else(|| url.strip_prefix("https://textures.minecraft.net/"))?;
+    Some(format!("https://textures.minecraft.net/{path}"))
+}
+
+/// The icon as a `data:` URL: the face from the skin at `skin_url` (with
+/// its hat layer), or Steve's when there's no skin or it can't be read.
+pub async fn head_icon(skin_url: Option<String>) -> String {
+    let mut face = None;
+    if let Some(url) = skin_url {
+        match fetch(&url).await {
+            Ok(png) => face = face_from_skin(&png),
+            Err(e) => println!("server list icon: can't fetch the skin: {e}"),
+        }
+    }
+    data_url(&encode(&face.unwrap_or_else(steve)))
+}
+
+/// The largest skin PNG fetched.
+const MAX_SKIN: usize = 256 * 1024;
+
+async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut r = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    // read in pieces, so a huge answer is cut off instead of held whole
+    let mut bytes = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > MAX_SKIN {
+            return Err("the skin is too big".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// RGBA pixels of a PNG, with its width and height.
+fn decode(png_bytes: &[u8]) -> Result<(Vec<Rgba>, u32, u32), String> {
+    let mut d = png::Decoder::new(Cursor::new(png_bytes));
+    d.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = d.read_info().map_err(|e| e.to_string())?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w > 1024 || h > 1024 {
+        return Err("the image is too big".to_owned());
+    }
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let buf = &buf[..info.buffer_size()];
+    let px = match info.color_type {
+        png::ColorType::Rgba => buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2], p[3]])
+            .collect(),
+        png::ColorType::Rgb => buf
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => buf.iter().map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return Err("unexpected indexed image".to_owned()),
+    };
+    Ok((px, w, h))
+}
+
+/// The 8x8 face (front of the head, with the hat layer over it) of a 64x64
+/// or 64x32 skin.
+fn face_from_skin(png_bytes: &[u8]) -> Option<[Rgba; 64]> {
+    let (px, w, h) = decode(png_bytes).ok()?;
+    if w != 64 || (h != 64 && h != 32) {
+        return None;
+    }
+    let at = |x: u32, y: u32| px[(y * w + x) as usize];
+    let mut face = [[0; 4]; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let base = at(8 + x, 8 + y);
+            let hat = at(40 + x, 8 + y);
+            let a = u16::from(hat[3]);
+            let mix = |b: u8, t: u8| ((u16::from(t) * a + u16::from(b) * (255 - a)) / 255) as u8;
+            face[(y * 8 + x) as usize] = [
+                mix(base[0], hat[0]),
+                mix(base[1], hat[1]),
+                mix(base[2], hat[2]),
+                255,
+            ];
+        }
+    }
+    Some(face)
+}
+
+/// Steve's face, for accounts without a skin (offline mode).
+fn steve() -> [Rgba; 64] {
+    const H: Rgba = [0x2f, 0x1f, 0x0f, 255]; // hair
+    const S: Rgba = [0xb4, 0x84, 0x6d, 255]; // skin
+    const D: Rgba = [0x9c, 0x69, 0x4c, 255]; // darker skin
+    const W: Rgba = [0xff, 0xff, 0xff, 255]; // eye white
+    const E: Rgba = [0x52, 0x3d, 0x89, 255]; // eye
+    const N: Rgba = [0x6a, 0x40, 0x30, 255]; // nose, mouth
+    const B: Rgba = [0x41, 0x23, 0x13, 255]; // beard
+    [
+        H, H, H, H, H, H, H, H, //
+        H, H, H, H, H, H, H, H, //
+        H, S, S, S, S, S, S, H, //
+        S, S, S, S, S, S, S, S, //
+        S, W, E, S, S, E, W, S, //
+        D, S, S, N, N, S, S, D, //
+        S, S, B, N, N, B, S, S, //
+        S, S, B, B, B, B, S, S, //
+    ]
+}
+
+/// A 64x64 PNG of an 8x8 face, each pixel 8x8.
+fn encode(face: &[Rgba; 64]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            data.extend_from_slice(&face[(y / 8) * 8 + x / 8]);
+        }
+    }
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, 64, 64);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    let mut w = e.write_header().expect("PNG header to a Vec");
+    w.write_image_data(&data).expect("PNG data to a Vec");
+    drop(w);
+    out
+}
+
+fn data_url(png_bytes: &[u8]) -> String {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png_bytes)
+    )
+}
+
+/// The icon from a 64x64 PNG file, as a `data:` URL.
+pub fn icon_from_file(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let (_, w, h) = decode(&bytes).map_err(|e| format!("{path} isn't a PNG: {e}"))?;
+    if (w, h) != (64, 64) {
+        return Err(format!("{path} is {w}x{h}, the server list needs 64x64"));
+    }
+    Ok(data_url(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_positions() {
+        assert_eq!(queue_position("Position in queue: 512"), Some(512));
+        assert_eq!(queue_position("§6Position in queue: §l42"), Some(42));
+        assert_eq!(
+            queue_position("2b2t is full\nposition in queue: 7\nETA"),
+            Some(7)
+        );
+        assert_eq!(queue_position("hello"), None);
+        assert_eq!(queue_position("POSITION IN QUEUE:\u{a7}l 9 left"), Some(9));
+        assert_eq!(queue_position("Position in queue: 99999999999"), None);
+        assert_eq!(queue_position("é position in queue: 3"), Some(3));
+        assert_eq!(
+            queue_position("position in queue unknown, try 5 minutes later"),
+            None
+        );
+    }
+
+    #[test]
+    fn phases_and_eta() {
+        let t = Instant::now();
+        let mut s = Session::default();
+        assert!(matches!(s.phase(t), Phase::Offline));
+        s.connected(t);
+        assert!(!s.had_queue());
+        assert!(matches!(s.phase(t), Phase::Game { .. }));
+        s.on_text("Position in queue: 100", t);
+        s.on_text("Position in queue: 90", t + Duration::from_secs(60));
+        let Phase::Queue {
+            position,
+            eta,
+            queued,
+            ..
+        } = s.phase(t + Duration::from_secs(60))
+        else {
+            panic!("in queue");
+        };
+        assert_eq!(position, 90);
+        // 10 per minute: 9 minutes for 90
+        assert_eq!(eta, Some(Duration::from_secs(540)));
+        assert_eq!(queued, Duration::from_secs(60));
+        s.on_text("Connected to the server.", t + Duration::from_secs(70));
+        assert!(matches!(
+            s.phase(t + Duration::from_secs(70)),
+            Phase::Game { .. }
+        ));
+        // a queue that stops talking ends too
+        s.on_text("Position in queue: 5", t + Duration::from_secs(80));
+        assert!(matches!(
+            s.phase(t + Duration::from_secs(200)),
+            Phase::Game { .. }
+        ));
+        s.disconnected();
+        assert!(matches!(s.phase(t), Phase::Offline));
+        // a reconnect queues again, so the next restart would cost a wait
+        assert!(s.had_queue());
+    }
+
+    #[test]
+    fn motd_lines() {
+        let c = ServerListConfig::default();
+        let game = Phase::Game {
+            online: Duration::from_secs(3725),
+        };
+        assert_eq!(
+            c.motd(&game, "PearlBot", None),
+            "§8[§bPearlBot§8] §aIn game §8| §7online §f1h 2m\n§7pilot: §fnobody"
+        );
+        let q = Phase::Queue {
+            position: 42,
+            eta: None,
+            queued: Duration::from_secs(65),
+            online: Duration::from_secs(70),
+        };
+        assert!(
+            c.motd(&q, "B", Some("8th"))
+                .contains("§eIn queue §f42 §8| §7ETA §f?")
+        );
+        assert!(c.motd(&Phase::Offline, "B", None).contains("Offline"));
+        assert_eq!(short(Duration::from_secs(7)), "7s");
+        assert_eq!(short(Duration::from_secs(90_000)), "1d 1h");
+    }
+
+    #[test]
+    fn icons() {
+        let steve_png = encode(&steve());
+        let (px, w, h) = decode(&steve_png).unwrap();
+        assert_eq!((w, h, px.len()), (64, 64, 4096));
+        assert_eq!(px[0], steve()[0]);
+        // a skin: face red, hat layer half-transparent blue over its top-left
+        let mut skin = vec![[0u8; 4]; 64 * 64];
+        for y in 8..16 {
+            for x in 8..16 {
+                skin[y * 64 + x] = [255, 0, 0, 255];
+            }
+        }
+        skin[8 * 64 + 40] = [0, 0, 255, 255];
+        let mut bytes = Vec::new();
+        let mut e = png::Encoder::new(&mut bytes, 64, 64);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&skin.concat())
+            .unwrap();
+        let face = face_from_skin(&bytes).unwrap();
+        assert_eq!(face[0], [0, 0, 255, 255], "the hat covers it");
+        assert_eq!(face[1], [255, 0, 0, 255]);
+        assert!(face_from_skin(b"not a png").is_none());
+        let textures = base64::engine::general_purpose::STANDARD
+            .encode(r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/abc"}}}"#);
+        assert_eq!(
+            skin_url(&textures).as_deref(),
+            Some("https://textures.minecraft.net/texture/abc")
+        );
+        let evil = base64::engine::general_purpose::STANDARD
+            .encode(r#"{"textures":{"SKIN":{"url":"http://example.com/x"}}}"#);
+        assert_eq!(skin_url(&evil), None);
+    }
+}

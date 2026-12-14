@@ -1,0 +1,477 @@
+//! Webhooks: the bot POSTs a JSON message to each configured URL when
+//! something happens (a pull is queued, done or failed, a chamber is found
+//! or forgotten, a client attaches or detaches, the bot connects or drops).
+//!
+//! Sending never blocks the bot: events go through a bounded queue to one
+//! task per URL, and when a queue is full the event is dropped (and
+//! counted in the log). The URL is never logged, since a Discord webhook
+//! URL is its own password.
+
+use std::{fmt, net::IpAddr, time::Duration};
+
+use azalea::BlockPos;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// How many events wait per URL before new ones are dropped.
+const QUEUE: usize = 64;
+/// Per request, connecting included.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Tries per event (the first send and the retries).
+const TRIES: u32 = 3;
+/// The longest a rate limit (429) may make us wait before a retry.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// Which events a webhook gets. Empty means all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Connected,
+    Disconnected,
+    PullQueued,
+    PullDone,
+    PullFailed,
+    ChamberAdded,
+    ChamberForgotten,
+    Attached,
+    Detached,
+}
+
+/// `json` sends the event as it is; `discord` sends a Discord message
+/// (`{"content": ...}`) that never pings anyone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    #[default]
+    Json,
+    Discord,
+}
+
+// no Debug: the URL is a secret
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// `https://...`, or `http://` to a loopback address (for testing).
+    pub url: String,
+    #[serde(default)]
+    pub format: Format,
+    #[serde(default)]
+    pub events: Vec<Kind>,
+    /// Send chamber coordinates. Off by default: a webhook (a Discord
+    /// channel) is easy to leak.
+    #[serde(default)]
+    pub coords: bool,
+}
+
+impl WebhookConfig {
+    /// Refuse URLs that would send events in plaintext over a network.
+    pub fn check(&self) -> Result<(), String> {
+        let url = reqwest::Url::parse(&self.url).map_err(|_| "not a valid URL".to_owned())?;
+        match url.scheme() {
+            "https" => Ok(()),
+            "http" => {
+                let host = url.host_str().unwrap_or_default();
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                let loopback =
+                    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+                if loopback {
+                    Ok(())
+                } else {
+                    Err("http:// is only allowed to a loopback address; use https://".to_owned())
+                }
+            }
+            _ => Err("the URL must start with https:// (or http:// to loopback)".to_owned()),
+        }
+    }
+
+    fn wants(&self, kind: Kind) -> bool {
+        self.events.is_empty() || self.events.contains(&kind)
+    }
+}
+
+/// Something that happened, as the webhook's JSON body.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Connected {
+        bot: String,
+    },
+    Disconnected {
+        bot: String,
+        reason: Option<String>,
+    },
+    PullQueued {
+        player: String,
+        uuid: Uuid,
+        /// 1 is next.
+        place: usize,
+        /// `whisper`, `public_chat` or `api`.
+        via: &'static str,
+    },
+    PullDone {
+        player: String,
+        uuid: Uuid,
+        trapdoor: BlockPos,
+    },
+    PullFailed {
+        player: String,
+        uuid: Uuid,
+        trapdoor: BlockPos,
+        /// A stable key, like `owner_left` or `pearl_missing`.
+        reason: &'static str,
+        /// The reason in words.
+        message: &'static str,
+    },
+    ChamberAdded {
+        owner: Uuid,
+        owner_name: Option<String>,
+        trapdoor: BlockPos,
+    },
+    ChamberForgotten {
+        owner: Uuid,
+        trapdoor: BlockPos,
+        label: Option<String>,
+        /// `forget`, `trapdoor_gone`, `pearl_gone` or `mixed_owners`.
+        why: &'static str,
+    },
+    Attached {
+        player: String,
+        uuid: Uuid,
+    },
+    Detached,
+}
+
+impl Event {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Connected { .. } => Kind::Connected,
+            Self::Disconnected { .. } => Kind::Disconnected,
+            Self::PullQueued { .. } => Kind::PullQueued,
+            Self::PullDone { .. } => Kind::PullDone,
+            Self::PullFailed { .. } => Kind::PullFailed,
+            Self::ChamberAdded { .. } => Kind::ChamberAdded,
+            Self::ChamberForgotten { .. } => Kind::ChamberForgotten,
+            Self::Attached { .. } => Kind::Attached,
+            Self::Detached => Kind::Detached,
+        }
+    }
+
+    /// The body for this format. `time` is Unix seconds. Without `coords`
+    /// the trapdoor is left out.
+    pub fn body(&self, format: Format, time: u64, coords: bool) -> Value {
+        match format {
+            Format::Json => {
+                let mut v = serde_json::to_value(self).unwrap_or_default();
+                v["time"] = json!(time);
+                if !coords && let Some(o) = v.as_object_mut() {
+                    o.remove("trapdoor");
+                }
+                v
+            }
+            // `parse: []` stops every @mention, labels and names included
+            Format::Discord => json!({
+                "content": discord_escape(&Text(self, coords).to_string()),
+                "allowed_mentions": { "parse": [] },
+            }),
+        }
+    }
+}
+
+/// An event as one line of text, with or without coordinates.
+struct Text<'a>(&'a Event, bool);
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let coords = self.1;
+        let at = |p: &BlockPos| {
+            if coords {
+                format!(" at {} {} {}", p.x, p.y, p.z)
+            } else {
+                String::new()
+            }
+        };
+        match self.0 {
+            Event::Connected { bot } => write!(f, "{bot} connected"),
+            Event::Disconnected { bot, reason } => match reason {
+                Some(r) => write!(f, "{bot} disconnected: {r}"),
+                None => write!(f, "{bot} disconnected"),
+            },
+            Event::PullQueued {
+                player, place, via, ..
+            } => write!(f, "pull for {player} queued ({via}), number {place}"),
+            Event::PullDone {
+                player, trapdoor, ..
+            } => write!(f, "pulled {player}'s pearl{}", at(trapdoor)),
+            Event::PullFailed {
+                player,
+                trapdoor,
+                message,
+                ..
+            } => write!(f, "pull for {player}{} failed: {message}", at(trapdoor)),
+            Event::ChamberAdded {
+                owner,
+                owner_name,
+                trapdoor,
+            } => {
+                let who = owner_name.clone().unwrap_or_else(|| owner.to_string());
+                write!(f, "new chamber for {who}{}", at(trapdoor))
+            }
+            Event::ChamberForgotten {
+                owner,
+                trapdoor,
+                label,
+                why,
+            } => {
+                let label = label
+                    .as_deref()
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                write!(f, "forgot chamber{label} of {owner}{}: {why}", at(trapdoor))
+            }
+            Event::Attached { player, .. } => write!(f, "{player} attached to the bot"),
+            Event::Detached => write!(f, "the attached client left"),
+        }
+    }
+}
+
+/// Escape Discord markdown so names and labels show as written.
+fn discord_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '#' | '-' | '[' | ']' | '(' | ')'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+type Hook = (WebhookConfig, mpsc::Sender<(Event, u64)>);
+
+/// The senders, one per configured URL. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Webhooks {
+    // shared: the bot's state is cloned for every event it handles
+    hooks: std::sync::Arc<[Hook]>,
+}
+
+impl Webhooks {
+    /// Start one sending task per URL. Needs a Tokio runtime.
+    pub fn start(configs: &[WebhookConfig]) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("an HTTP client with these settings always builds");
+        let hooks = configs
+            .iter()
+            .enumerate()
+            .map(|(i, cfg)| {
+                let (tx, rx) = mpsc::channel(QUEUE);
+                tokio::spawn(deliver(i, cfg.clone(), client.clone(), rx));
+                (cfg.clone(), tx)
+            })
+            .collect::<Vec<_>>();
+        Self {
+            hooks: hooks.into(),
+        }
+    }
+
+    /// Queue `event` for every webhook that wants it. Never blocks.
+    pub fn send(&self, event: Event) {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for (i, (cfg, tx)) in self.hooks.iter().enumerate() {
+            if cfg.wants(event.kind()) && tx.try_send((event.clone(), time)).is_err() {
+                println!(
+                    "webhook {i}: queue full, dropped a {:?} event",
+                    event.kind()
+                );
+            }
+        }
+    }
+}
+
+/// Send one URL's events in order. Retries a 429 (after the wait it asks
+/// for, at most [`MAX_RETRY_WAIT`]), a 5xx or a network error, [`TRIES`]
+/// times in all; any other answer is final.
+async fn deliver(
+    i: usize,
+    cfg: WebhookConfig,
+    client: reqwest::Client,
+    mut rx: mpsc::Receiver<(Event, u64)>,
+) {
+    while let Some((event, time)) = rx.recv().await {
+        let body = event.body(cfg.format, time, cfg.coords);
+        for attempt in 1..=TRIES {
+            let wait = match client.post(&cfg.url).json(&body).send().await {
+                Ok(res) if res.status().is_success() => break,
+                Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    retry_after(&res).unwrap_or(Duration::from_secs(2))
+                }
+                Ok(res) if res.status().is_server_error() => Duration::from_secs(2),
+                Ok(res) => {
+                    println!(
+                        "webhook {i}: {:?} refused with {}",
+                        event.kind(),
+                        res.status()
+                    );
+                    break;
+                }
+                // reqwest's error text can hold the URL: don't print it
+                Err(e) => {
+                    let what = if e.is_timeout() {
+                        "timed out"
+                    } else {
+                        "failed"
+                    };
+                    println!("webhook {i}: sending {:?} {what}", event.kind());
+                    Duration::from_secs(2)
+                }
+            };
+            if attempt == TRIES {
+                println!("webhook {i}: gave up on a {:?} event", event.kind());
+                break;
+            }
+            tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await;
+        }
+    }
+}
+
+/// The `Retry-After` header, in seconds.
+fn retry_after(res: &reqwest::Response) -> Option<Duration> {
+    let secs: f64 = res
+        .headers()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hook(url: &str) -> WebhookConfig {
+        WebhookConfig {
+            url: url.to_owned(),
+            format: Format::Json,
+            events: vec![],
+            coords: false,
+        }
+    }
+
+    #[test]
+    fn only_https_or_loopback_http() {
+        assert!(hook("https://discord.com/api/webhooks/1/x").check().is_ok());
+        assert!(hook("http://127.0.0.1:8096/hook").check().is_ok());
+        assert!(hook("http://localhost:8096/").check().is_ok());
+        assert!(hook("http://[::1]:8096/").check().is_ok());
+        assert!(hook("http://example.com/hook").check().is_err());
+        assert!(hook("http://10.0.0.2/hook").check().is_err());
+        assert!(hook("ftp://127.0.0.1/").check().is_err());
+        assert!(hook("not a url").check().is_err());
+    }
+
+    #[test]
+    fn event_filter() {
+        let mut h = hook("https://x.test/");
+        assert!(h.wants(Kind::PullDone), "empty means all");
+        h.events = vec![Kind::PullFailed];
+        assert!(!h.wants(Kind::PullDone));
+        assert!(h.wants(Kind::PullFailed));
+    }
+
+    #[test]
+    fn json_body_is_tagged_and_timed() {
+        let e = Event::PullDone {
+            player: "Notch".into(),
+            uuid: Uuid::from_u128(1),
+            trapdoor: BlockPos::new(1, 64, -2),
+        };
+        let v = e.body(Format::Json, 1234, true);
+        assert_eq!(v["event"], "pull_done");
+        assert_eq!(v["player"], "Notch");
+        assert_eq!(v["time"], 1234);
+        assert_eq!(v["trapdoor"], json!([1, 64, -2]));
+        assert_eq!(e.kind(), Kind::PullDone);
+        // coordinates only when asked for
+        let v = e.body(Format::Json, 1234, false);
+        assert!(v.get("trapdoor").is_none());
+        let d = e.body(Format::Discord, 0, false);
+        assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
+    }
+
+    #[test]
+    fn a_failed_pull_has_a_key_and_a_message() {
+        let e = Event::PullFailed {
+            player: "Notch".into(),
+            uuid: Uuid::from_u128(1),
+            trapdoor: BlockPos::new(1, 64, -2),
+            reason: "owner_left",
+            message: "you left",
+        };
+        let v = e.body(Format::Json, 1, false);
+        assert_eq!(v["reason"], "owner_left");
+        assert_eq!(v["message"], "you left");
+        let d = e.body(Format::Discord, 1, false);
+        assert!(d["content"].as_str().unwrap().ends_with("failed: you left"), "{d}");
+    }
+
+    #[test]
+    fn discord_body_never_pings_and_escapes_markdown() {
+        let e = Event::ChamberForgotten {
+            owner: Uuid::from_u128(1),
+            trapdoor: BlockPos::new(0, 64, 0),
+            label: Some("@everyone **hi**".into()),
+            why: "forget",
+        };
+        let v = e.body(Format::Discord, 0, true);
+        assert_eq!(v["allowed_mentions"]["parse"], json!([]));
+        let content = v["content"].as_str().unwrap();
+        assert!(content.contains(r"\*\*hi\*\*"), "{content}");
+        assert!(v.get("event").is_none());
+    }
+
+    #[test]
+    fn kinds_parse_from_config_names() {
+        let k: Vec<Kind> =
+            serde_json::from_str(r#"["pull_done", "chamber_added", "attached"]"#).unwrap();
+        assert_eq!(k, [Kind::PullDone, Kind::ChamberAdded, Kind::Attached]);
+        assert!(serde_json::from_str::<Kind>(r#""typo""#).is_err());
+    }
+
+    /// End to end against a local listener: one event, one POST, the JSON
+    /// body as `body` builds it.
+    #[tokio::test]
+    async fn posts_the_event_to_the_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let hooks = Webhooks::start(&[hook(&url)]);
+        hooks.send(Event::Detached);
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; 4096];
+        let mut got = Vec::new();
+        // read until the JSON body has arrived
+        while !String::from_utf8_lossy(&got).contains('}') {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed early");
+            got.extend_from_slice(&buf[..n]);
+        }
+        sock.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("POST /hook "), "{text}");
+        assert!(text.contains(r#""event":"detached""#), "{text}");
+    }
+}

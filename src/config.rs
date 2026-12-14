@@ -1,0 +1,591 @@
+//! Settings, read from a JSON file. Every field is optional.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+};
+
+use azalea::BlockPos;
+use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    chat::ChatConfig,
+    idle::{AntiAfk, AutoKill, AutoLook},
+    supplies::SuppliesConfig,
+    webhook::WebhookConfig,
+};
+
+// no Debug: it would print API passwords
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub server: String,
+    /// The account name (offline) or the Microsoft account's email
+    /// (`"auth": "microsoft"`).
+    pub account: String,
+    /// `offline` (default) or `microsoft`.
+    pub auth: AuthMode,
+    /// Where Microsoft login tokens are cached (`--login` writes it).
+    pub auth_cache: PathBuf,
+    /// Where the bot waits. Defaults to where it first spawns.
+    pub home: Option<BlockPos>,
+    /// How close the bot gets to a trapdoor before clicking it.
+    pub reach: f64,
+    /// Players allowed to use the bot. Empty lets everyone pull their own
+    /// chambers.
+    pub whitelist: HashSet<Uuid>,
+    /// Server ticks to wait for the pearl to go once the trapdoor flipped.
+    pub verify_ticks: u64,
+    /// Clicks per pull, 1 to 4. A retry only happens once the server has
+    /// answered the last click and the trapdoor still hasn't moved.
+    pub max_clicks: u32,
+    pub cooldown_s: u64,
+    pub queue_cap: usize,
+    pub chambers_file: PathBuf,
+    pub api: ApiConfig,
+    /// Attach a vanilla client to the bot (`azalea-attach`). Off unless set.
+    pub attach: Option<AttachConfig>,
+    /// URLs to POST events to. None by default.
+    pub webhooks: Vec<WebhookConfig>,
+    /// Pearls the bot drops to a player after pulling their pearl, so they
+    /// can stash a new one. 0 drops none.
+    pub drop_pearls: u32,
+    /// Pearls and food: a barrel to restock from, and when to eat.
+    pub supplies: SuppliesConfig,
+    /// Chambers one player may have. 0 is no limit.
+    pub pearl_limit: usize,
+    /// Swing the arm now and then while idle, so the server doesn't kick
+    /// the bot for being AFK.
+    pub anti_afk: AntiAfk,
+    /// Look at the nearest player while idle.
+    pub auto_look: AutoLook,
+    /// Keep a totem of undying in the offhand.
+    pub auto_totem: bool,
+    /// Attack hostile mobs in reach while idle.
+    pub auto_kill: AutoKill,
+    /// Command words, public chat commands, anti-spam.
+    pub chat: ChatConfig,
+    /// Things worth telling the admin at startup (old keys that were
+    /// mapped). Not a setting.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+}
+
+/// Where a vanilla 1.21.4 client can attach to the bot and take it over.
+/// Pulls pause while a client has control.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachConfig {
+    /// Loopback or private unless `allow_public_bind`.
+    pub bind: SocketAddr,
+    /// `online` (Mojang's session server) or `offline` (loopback only).
+    #[serde(default)]
+    pub client_auth: ClientAuth,
+    /// Who may attach. Everyone listed gets full control of the bot's
+    /// account. Empty lets nobody in.
+    #[serde(default)]
+    pub allow: Vec<Uuid>,
+    #[serde(default)]
+    pub allow_public_bind: bool,
+    /// `on` (the server sees two view distance changes) or `off`.
+    #[serde(default)]
+    pub refresh: RefreshMode,
+    /// What a client's server list shows for the listener.
+    #[serde(default)]
+    pub server_list: crate::server_list::ServerListConfig,
+}
+
+impl AttachConfig {
+    pub fn plugin(&self) -> AttachPlugin {
+        let refresh = match self.refresh {
+            RefreshMode::On => RefreshSettings::default(),
+            RefreshMode::Off => RefreshSettings::off(),
+        };
+        AttachPlugin::new(self.bind)
+            .client_auth(self.client_auth)
+            .allow(self.allow.iter().copied())
+            .allow_public_bind(self.allow_public_bind)
+            .refresh(refresh)
+    }
+}
+
+/// How the bot logs in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Offline,
+    Microsoft,
+}
+
+/// The optional HTTP API. Off, and only on localhost, by default.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiConfig {
+    pub enabled: bool,
+    pub bind: String,
+    /// Player UUID -> API password.
+    pub users: HashMap<Uuid, String>,
+    /// Password of the `admin` login (the management TUI): it sees the whole
+    /// bot (`GET /status`, all chambers) and may detach, but never pulls.
+    /// Empty turns it off.
+    pub admin_password: String,
+    /// A second listener for the `peer` login only (a hub acting for
+    /// players, labels and states only). Must be a Tailscale address
+    /// (100.64.0.0/10 or fd7a:115c:a1e0::/48). Empty turns it off.
+    pub peer_bind: String,
+    /// Password of the `peer` login. Needed with `peer_bind`.
+    pub peer_password: String,
+    /// Let `bind` be an address other than loopback or Tailscale. Basic
+    /// auth is plaintext: only behind a TLS proxy.
+    pub allow_public_bind: bool,
+}
+
+/// Whether `ip` is in Tailscale's address ranges.
+pub fn tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8095".to_owned(),
+            users: HashMap::new(),
+            admin_password: String::new(),
+            peer_bind: String::new(),
+            peer_password: String::new(),
+            allow_public_bind: false,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: "localhost".to_owned(),
+            account: "pearl_puller".to_owned(),
+            auth: AuthMode::Offline,
+            auth_cache: "azalea-auth.json".into(),
+            home: None,
+            reach: 4.5,
+            whitelist: HashSet::new(),
+            verify_ticks: 40,
+            max_clicks: 4,
+            cooldown_s: 30,
+            queue_cap: 8,
+            chambers_file: "chambers.json".into(),
+            api: ApiConfig::default(),
+            attach: None,
+            webhooks: Vec::new(),
+            drop_pearls: 1,
+            supplies: SuppliesConfig::default(),
+            pearl_limit: 10,
+            anti_afk: AntiAfk::default(),
+            auto_look: AutoLook::default(),
+            auto_totem: true,
+            auto_kill: AutoKill::default(),
+            chat: ChatConfig::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The longest `queue_cap`.
+const MAX_QUEUE: usize = 256;
+/// The longest cooldown or interval, in seconds.
+const MAX_SECONDS: u64 = 86_400;
+
+/// Keys that older versions read: still accepted, mapped to where the
+/// setting lives now, with a warning. Returns the warnings.
+fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
+    use serde_json::{Map, Value};
+    fn sub<'a>(map: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
+        map.entry(key)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    }
+    let mut warnings = Vec::new();
+    let Some(root) = root.as_object_mut() else {
+        return warnings;
+    };
+    if let Some(on) = root.remove("public_chat") {
+        warnings.push("\"public_chat\" is now \"chat.public_commands\"".to_owned());
+        if let Some(chat) = sub(root, "chat") {
+            chat.entry("public_commands").or_insert(on);
+        }
+    }
+    if let Some(text) = root.remove("saved_message") {
+        warnings.push("\"saved_message\" is now \"chat.messages.saved\"".to_owned());
+        let messages = sub(root, "chat").and_then(|c| sub(c, "messages"));
+        if let Some(messages) = messages {
+            messages.entry("saved").or_insert(text);
+        }
+    }
+    if let Some(chat) = root.get_mut("chat").and_then(Value::as_object_mut)
+        && let Some(on) = chat.remove("reply_public")
+    {
+        warnings.push("\"chat.reply_public\" is now \"chat.reply_to\": \"public\"".to_owned());
+        if on == Value::Bool(true) {
+            chat.entry("reply_to").or_insert(Value::String("public".to_owned()));
+        }
+    }
+    warnings
+}
+
+impl Config {
+    /// The config in `path`, or the defaults without one. Errors name the
+    /// file.
+    pub fn load(path: Option<&str>) -> eyre::Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let json = fs::read_to_string(path).map_err(|e| eyre::eyre!("can't read {path}: {e}"))?;
+        Self::parse(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
+    }
+
+    pub fn parse(json: &str) -> eyre::Result<Self> {
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        let warnings = migrate_old_keys(&mut value);
+        // the text parse gives the line and column of a mistake
+        let mut config: Self = if warnings.is_empty() {
+            serde_json::from_str(json)?
+        } else {
+            serde_json::from_value(value)?
+        };
+        config.warnings = warnings;
+        config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
+        if !(1..=4).contains(&config.max_clicks) {
+            eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
+        }
+        if !(config.reach > 0.0 && config.reach <= 6.0) {
+            eyre::bail!("reach must be over 0 and at most 6 blocks");
+        }
+        if !(1..=MAX_QUEUE).contains(&config.queue_cap) {
+            eyre::bail!("queue_cap must be 1 to {MAX_QUEUE}");
+        }
+        // added to clock readings: past this they would overflow them
+        for (key, secs) in [
+            ("cooldown_s", config.cooldown_s),
+            ("anti_afk.every_s", config.anti_afk.every_s),
+            ("supplies.restock_every_s", config.supplies.restock_every_s),
+        ] {
+            if secs > MAX_SECONDS {
+                eyre::bail!("{key} must be at most {MAX_SECONDS} (a day)");
+            }
+        }
+        let api = &config.api;
+        if api.enabled
+            && ((api.users.is_empty()
+                && api.admin_password.is_empty()
+                && api.peer_password.is_empty())
+                || api.users.values().any(String::is_empty))
+        {
+            eyre::bail!("the API is enabled but has no users or an empty password");
+        }
+        // an empty bind is no local listener (the peer one may be all there is)
+        if api.enabled && !api.allow_public_bind && !api.bind.is_empty() {
+            let addr: std::net::SocketAddr = api
+                .bind
+                .parse()
+                .map_err(|_| eyre::eyre!("api.bind: not an address:port"))?;
+            if !addr.ip().is_loopback() && !tailscale_ip(addr.ip()) {
+                eyre::bail!(
+                    "api.bind must be loopback or Tailscale (plaintext passwords); \
+                     set api.allow_public_bind behind a TLS proxy"
+                );
+            }
+        }
+        for (key, path) in [
+            ("auth_cache", &config.auth_cache),
+            ("chambers_file", &config.chambers_file),
+        ] {
+            let inside = path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !inside {
+                eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
+            }
+        }
+        if api.enabled && api.bind.is_empty() && api.peer_bind.is_empty() {
+            eyre::bail!("the API is enabled but api.bind and api.peer_bind are both empty");
+        }
+        if api.enabled && !api.peer_password.is_empty() && api.peer_bind.is_empty() {
+            eyre::bail!(
+                "api.peer_password is set but api.peer_bind is empty: nothing would listen"
+            );
+        }
+        if !api.peer_bind.is_empty() {
+            let addr: std::net::SocketAddr = api
+                .peer_bind
+                .parse()
+                .map_err(|_| eyre::eyre!("api.peer_bind: not an address:port"))?;
+            if !tailscale_ip(addr.ip()) {
+                eyre::bail!("api.peer_bind must be a Tailscale address (100.64.0.0/10)");
+            }
+            if api.peer_password.len() < 16 {
+                eyre::bail!("api.peer_password must be at least 16 characters");
+            }
+        }
+        if let Some(attach) = &config.attach {
+            attach
+                .plugin()
+                .check()
+                .map_err(|e| eyre::eyre!("attach: {e}"))?;
+            attach.server_list.check().map_err(|e| eyre::eyre!(e))?;
+        }
+        config.chat.check().map_err(|e| eyre::eyre!(e))?;
+        for (i, hook) in config.webhooks.iter().enumerate() {
+            hook.check()
+                .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
+        }
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let c = Config::parse(
+            r#"{"home": [10, 64, -3],
+                "whitelist": ["00000000-0000-0000-0000-000000000001"]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.home, Some(BlockPos::new(10, 64, -3)));
+        assert!(c.whitelist.contains(&Uuid::from_u128(1)));
+        assert_eq!(c.verify_ticks, 40);
+        assert_eq!(c.max_clicks, 4);
+        assert!(!c.api.enabled);
+        assert_eq!(c.api.bind, "127.0.0.1:8095");
+        assert!(Config::parse(r#"{"typo": 1}"#).is_err());
+        // public commands are chat.public_commands, off by default
+        assert!(!c.chat.public_commands && c.warnings.is_empty());
+        let c = Config::parse(
+            r#"{"chat": {"public_commands": true, "prefix": "!",
+                         "anti_spam": {"enabled": true, "format": " {{}}"},
+                         "commands": {"pull": ["load"]}}}"#,
+        )
+        .unwrap();
+        assert!(c.chat.public_commands && c.chat.anti_spam.enabled);
+        assert_eq!(c.chat.commands.pull, ["load"]);
+        assert!(Config::parse(r#"{"chat": {"anti_spam": {"format": "x"}}}"#).is_err());
+    }
+
+    #[test]
+    fn old_keys_are_mapped_with_a_warning() {
+        let c = Config::parse(
+            r#"{"public_chat": true, "saved_message": "kept",
+                "chat": {"reply_public": true, "prefix": "!"}}"#,
+        )
+        .unwrap();
+        assert!(c.chat.public_commands);
+        assert_eq!(c.chat.messages.saved, "kept");
+        assert_eq!(c.chat.reply_to, crate::chat::Target::Public);
+        assert_eq!(c.chat.prefix, "!");
+        assert_eq!(c.warnings.len(), 3);
+        // a new key wins over the old one; unknown keys still fail
+        let c = Config::parse(r#"{"public_chat": true, "chat": {"public_commands": false}}"#)
+            .unwrap();
+        assert!(!c.chat.public_commands);
+        assert!(Config::parse(r#"{"public_chat": true, "typo": 1}"#).is_err());
+        // old message keys are still accepted in chat.messages
+        let c = Config::parse(
+            r#"{"chat": {"messages": {"pull_cooldown": "wait", "reply_cooldown": "x"}}}"#,
+        );
+        assert!(c.is_ok());
+    }
+
+    #[test]
+    fn errors_name_the_file() {
+        let e = Config::load(Some("/nonexistent/pp.json")).err().unwrap();
+        assert!(e.to_string().contains("/nonexistent/pp.json"), "{e}");
+        let path = std::env::temp_dir().join(format!("pp_cfg_{}.json", std::process::id()));
+        fs::write(&path, r#"{"reach": 99}"#).unwrap();
+        let e = Config::load(path.to_str()).err().unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(e.to_string().contains("pp_cfg_") && e.to_string().contains("reach"), "{e}");
+    }
+
+    #[test]
+    fn numbers_in_range() {
+        for bad in [
+            r#"{"reach": 0}"#,
+            r#"{"reach": 7.5}"#,
+            r#"{"queue_cap": 0}"#,
+            r#"{"queue_cap": 100000}"#,
+            r#"{"cooldown_s": 18446744073709551615}"#,
+            r#"{"anti_afk": {"every_s": 99999999999}}"#,
+            r#"{"supplies": {"restock_every_s": 86401}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let c = Config::parse(r#"{"reach": 4.5, "queue_cap": 256, "cooldown_s": 86400}"#);
+        assert!(c.is_ok());
+    }
+
+    #[test]
+    fn max_clicks_range() {
+        assert!(Config::parse(r#"{"max_clicks": 0}"#).is_err());
+        assert_eq!(Config::parse(r#"{"max_clicks": 4}"#).unwrap().max_clicks, 4);
+        assert!(Config::parse(r#"{"max_clicks": 5}"#).is_err());
+    }
+
+    #[test]
+    fn enabled_api_needs_users_with_passwords() {
+        let user = "00000000-0000-0000-0000-000000000001";
+        assert!(Config::parse(r#"{"api": {"enabled": true}}"#).is_err());
+        let empty = format!(r#"{{"api": {{"enabled": true, "users": {{"{user}": ""}}}}}}"#);
+        assert!(Config::parse(&empty).is_err());
+        let ok = format!(r#"{{"api": {{"enabled": true, "users": {{"{user}": "pw"}}}}}}"#);
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(c.api.users[&Uuid::from_u128(1)], "pw");
+        // disabled with no users is fine
+        assert!(Config::parse(r#"{"api": {"enabled": false}}"#).is_ok());
+        // an admin alone is enough
+        let c = Config::parse(r#"{"api": {"enabled": true, "admin_password": "x"}}"#).unwrap();
+        assert_eq!(c.api.admin_password, "x");
+    }
+
+    #[test]
+    fn auth_mode() {
+        let c = Config::parse("{}").unwrap();
+        assert_eq!(c.auth, AuthMode::Offline);
+        assert_eq!(c.auth_cache, PathBuf::from("azalea-auth.json"));
+        let c = Config::parse(r#"{"auth": "microsoft", "account": "a@b.c"}"#).unwrap();
+        assert_eq!(c.auth, AuthMode::Microsoft);
+        assert!(Config::parse(r#"{"auth": "mojang"}"#).is_err());
+    }
+
+    #[test]
+    fn messages_drops_and_supplies() {
+        let c = Config::parse("{}").unwrap();
+        assert_eq!(c.chat.messages.saved, "pearl saved");
+        assert_eq!(c.drop_pearls, 1);
+        assert_eq!(c.supplies.barrel, None);
+        let c = Config::parse(
+            r#"{"chat": {"messages": {"saved": ""}}, "drop_pearls": 0,
+                "supplies": {"barrel": [5, -49, 3], "keep_pearls": 8, "eat_below": 0}}"#,
+        )
+        .unwrap();
+        assert!(c.chat.messages.saved.is_empty());
+        assert_eq!(c.drop_pearls, 0);
+        assert_eq!(c.supplies.barrel, Some(BlockPos::new(5, -49, 3)));
+        assert_eq!((c.supplies.keep_pearls, c.supplies.eat_below), (8, 0));
+        assert!(Config::parse(r#"{"supplies": {"barell": [0, 0, 0]}}"#).is_err());
+        let c = Config::parse(
+            r#"{"pearl_limit": 3, "anti_afk": {"every_s": 30}, "auto_look": {"enabled": false},
+                "auto_totem": false, "auto_kill": {"enabled": true, "range": 3.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.pearl_limit, 3);
+        assert_eq!(c.anti_afk.every_s, 30);
+        assert!(c.anti_afk.enabled && !c.auto_look.enabled && !c.auto_totem);
+        assert!(c.auto_kill.enabled);
+    }
+
+    #[test]
+    fn webhooks_are_checked() {
+        assert!(Config::parse("{}").unwrap().webhooks.is_empty());
+        let c = Config::parse(
+            r#"{"webhooks": [{"url": "https://discord.com/api/webhooks/1/x", "format": "discord",
+                              "events": ["pull_done", "pull_failed"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.webhooks.len(), 1);
+        let e = Config::parse(r#"{"webhooks": [{"url": "http://example.com/"}]}"#)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("webhooks[0]"), "{e}");
+        assert!(
+            Config::parse(r#"{"webhooks": [{"url": "https://x.test/", "events": ["typo"]}]}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn attach_is_off_by_default_and_checked() {
+        assert!(Config::parse("{}").unwrap().attach.is_none());
+        let user = "00000000-0000-0000-0000-000000000001";
+        let c = Config::parse(&format!(
+            r#"{{"attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"], "refresh": "off"}}}}"#
+        ))
+        .unwrap();
+        let a = c.attach.unwrap();
+        assert_eq!(a.client_auth, ClientAuth::Online);
+        assert_eq!(a.allow, [Uuid::from_u128(1)]);
+        assert_eq!(a.refresh, RefreshMode::Off);
+        // public binds need the switch, offline auth needs loopback
+        let e = Config::parse(r#"{"attach": {"bind": "8.8.8.8:25570"}}"#)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("not loopback or private"), "{e}");
+        assert!(
+            Config::parse(r#"{"attach": {"bind": "8.8.8.8:25570", "allow_public_bind": true}}"#)
+                .is_ok()
+        );
+        let e =
+            Config::parse(r#"{"attach": {"bind": "10.0.0.2:25570", "client_auth": "offline"}}"#)
+                .err()
+                .unwrap();
+        assert!(e.to_string().contains("offline needs a loopback"), "{e}");
+        assert!(Config::parse(r#"{"attach": {"bind": "127.0.0.1:1", "typo": 1}}"#).is_err());
+    }
+
+    #[test]
+    fn peer_bind_is_tailscale_only() {
+        let with = |bind: &str, pw: &str| {
+            Config::parse(&format!(
+                r#"{{"api": {{"enabled": true, "peer_bind": "{bind}", "peer_password": "{pw}"}}}}"#
+            ))
+        };
+        let pw = "0123456789abcdef";
+        assert!(with("100.101.102.103:8097", pw).is_ok());
+        assert!(with("[fd7a:115c:a1e0::1]:8097", pw).is_ok());
+        assert!(with("0.0.0.0:8097", pw).is_err());
+        assert!(with("192.168.1.2:8097", pw).is_err());
+        assert!(with("100.128.0.1:8097", pw).is_err());
+        assert!(with("100.101.102.103:8097", "short").is_err());
+    }
+
+    #[test]
+    fn local_files_and_binds_only() {
+        assert!(Config::parse(r#"{"chambers_file": "/etc/passwd"}"#).is_err());
+        assert!(Config::parse(r#"{"auth_cache": "../x.json"}"#).is_err());
+        assert!(Config::parse(r#"{"chambers_file": "data/chambers.json"}"#).is_ok());
+        let api = |bind: &str, public: bool| {
+            Config::parse(&format!(
+                r#"{{"api": {{"enabled": true, "bind": "{bind}", "admin_password": "x", "allow_public_bind": {public}}}}}"#
+            ))
+        };
+        assert!(api("127.0.0.1:8095", false).is_ok());
+        assert!(api("100.64.0.1:8095", false).is_ok());
+        assert!(api("0.0.0.0:8095", false).is_err());
+        assert!(api("0.0.0.0:8095", true).is_ok());
+        // no local listener is allowed when the peer one is there
+        let peer = r#""peer_bind": "100.101.102.103:8097", "peer_password": "0123456789abcdef""#;
+        let only_peer = format!(r#"{{"api": {{"enabled": true, "bind": "", {peer}}}}}"#);
+        assert!(Config::parse(&only_peer).is_ok());
+        // but not none at all, and a peer password needs its listener
+        let none = r#"{"api": {"enabled": true, "bind": "", "admin_password": "x"}}"#;
+        assert!(Config::parse(none).is_err());
+        let no_listener = r#"{"api": {"enabled": true, "admin_password": "x",
+                                      "peer_password": "0123456789abcdef"}}"#;
+        assert!(Config::parse(no_listener).is_err());
+    }
+}
