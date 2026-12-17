@@ -1,7 +1,7 @@
 //! Spotting stasis chambers. Pure logic: the caller feeds it entity ids,
 //! ticks and world lookups, so it tests without a server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use azalea::{
     BlockPos,
@@ -50,10 +50,11 @@ pub struct Pearl {
 #[derive(Default)]
 pub struct Tracker {
     pearls: HashMap<i32, Pearl>,
-    /// Pearls with no trapdoor yet, and with an owner still `Pending`:
-    /// counted as they change, so a tick with none of either scans nothing.
-    loose: usize,
-    pending: usize,
+    /// Ids of pearls with no trapdoor yet, and with an owner still
+    /// `Pending`: kept as they change, so a tick with none of either scans
+    /// nothing.
+    loose_ids: HashSet<i32>,
+    pending_ids: HashSet<i32>,
 }
 
 impl Tracker {
@@ -73,7 +74,7 @@ impl Tracker {
         lookup: impl Fn(i32) -> Option<Uuid>,
     ) -> bool {
         if !self.pearls.contains_key(&id)
-            && (self.pearls.len() >= MAX_TRACKED_ALL || self.loose >= MAX_TRACKED)
+            && (self.pearls.len() >= MAX_TRACKED_ALL || self.loose_ids.len() >= MAX_TRACKED)
         {
             return false;
         }
@@ -89,27 +90,35 @@ impl Tracker {
             trapdoor: None,
             last_try: None,
         };
-        self.count(&pearl, true);
-        if let Some(old) = self.pearls.insert(id, pearl) {
-            self.count(&old, false);
+        if let Some(old) = self.pearls.remove(&id) {
+            self.count(id, &old, false);
         }
+        self.count(id, &pearl, true);
+        self.pearls.insert(id, pearl);
         true
     }
 
-    /// Add `pearl` to the counts, or take it out.
-    fn count(&mut self, pearl: &Pearl, add: bool) {
-        let step = |n: &mut usize| *n = if add { *n + 1 } else { n.saturating_sub(1) };
+    /// Add `pearl`'s id to the sets, or take it out.
+    fn count(&mut self, id: i32, pearl: &Pearl, add: bool) {
         if pearl.trapdoor.is_none() {
-            step(&mut self.loose);
+            if add {
+                self.loose_ids.insert(id);
+            } else {
+                self.loose_ids.remove(&id);
+            }
         }
         if matches!(pearl.owner, Owner::Pending(_)) {
-            step(&mut self.pending);
+            if add {
+                self.pending_ids.insert(id);
+            } else {
+                self.pending_ids.remove(&id);
+            }
         }
     }
 
     pub fn remove(&mut self, id: i32) -> Option<Pearl> {
         let pearl = self.pearls.remove(&id)?;
-        self.count(&pearl, false);
+        self.count(id, &pearl, false);
         Some(pearl)
     }
 
@@ -117,8 +126,8 @@ impl Tracker {
     /// unique within one world, so everything we tracked is stale.
     pub fn clear(&mut self) {
         self.pearls.clear();
-        self.loose = 0;
-        self.pending = 0;
+        self.loose_ids.clear();
+        self.pending_ids.clear();
     }
 
     #[cfg(test)]
@@ -130,10 +139,14 @@ impl Tracker {
     /// packets can arrive in either order). Gives up after
     /// [`OWNER_LOOKUP_TICKS`] instead of retrying forever.
     pub fn resolve_owners(&mut self, tick: u64, lookup: impl Fn(i32) -> Option<Uuid>) {
-        if self.pending == 0 {
+        if self.pending_ids.is_empty() {
             return;
         }
-        for pearl in self.pearls.values_mut() {
+        let mut resolved = Vec::new();
+        for &id in &self.pending_ids {
+            let Some(pearl) = self.pearls.get_mut(&id) else {
+                continue;
+            };
             if let Owner::Pending(thrower) = pearl.owner {
                 if let Some(uuid) = lookup(thrower) {
                     pearl.owner = Owner::Known(uuid);
@@ -142,8 +155,11 @@ impl Tracker {
                 } else {
                     continue;
                 }
-                self.pending -= 1;
+                resolved.push(id);
             }
+        }
+        for id in resolved {
+            self.pending_ids.remove(&id);
         }
     }
 
@@ -154,10 +170,13 @@ impl Tracker {
     pub fn take_settled(&mut self, tick: u64) -> Vec<(i32, Uuid)> {
         let mut out = Vec::new();
         // only a pearl with no trapdoor yet can be due
-        if self.loose == 0 {
+        if self.loose_ids.is_empty() {
             return out;
         }
-        for (id, pearl) in &mut self.pearls {
+        for &id in &self.loose_ids {
+            let Some(pearl) = self.pearls.get_mut(&id) else {
+                continue;
+            };
             let age = tick.saturating_sub(pearl.first_seen);
             let due = pearl
                 .last_try
@@ -168,7 +187,7 @@ impl Tracker {
                 && !matches!(pearl.owner, Owner::Pending(_))
             {
                 pearl.last_try = Some(tick);
-                out.push((*id, pearl.uuid));
+                out.push((id, pearl.uuid));
             }
         }
         out
@@ -177,7 +196,7 @@ impl Tracker {
     pub fn set_trapdoor(&mut self, id: i32, trapdoor: BlockPos) {
         if let Some(pearl) = self.pearls.get_mut(&id) {
             if pearl.trapdoor.is_none() {
-                self.loose = self.loose.saturating_sub(1);
+                self.loose_ids.remove(&id);
             }
             pearl.trapdoor = Some(trapdoor);
         }
@@ -188,7 +207,7 @@ impl Tracker {
     pub fn set_owner(&mut self, id: i32, owner: Uuid) {
         if let Some(pearl) = self.pearls.get_mut(&id) {
             if matches!(pearl.owner, Owner::Pending(_)) {
-                self.pending = self.pending.saturating_sub(1);
+                self.pending_ids.remove(&id);
             }
             pearl.owner = Owner::Known(owner);
         }
@@ -272,15 +291,21 @@ mod tests {
         Uuid::from_u128(n)
     }
 
-    /// The counts the scans are skipped by match the pearls.
+    /// The id sets the scans are skipped by match the pearls.
     fn counts_hold(t: &Tracker) {
-        let loose = t.pearls.values().filter(|p| p.trapdoor.is_none()).count();
-        let pending = t
+        let loose_ids: HashSet<i32> = t
             .pearls
-            .values()
-            .filter(|p| matches!(p.owner, Owner::Pending(_)))
-            .count();
-        assert_eq!((t.loose, t.pending), (loose, pending));
+            .iter()
+            .filter(|(_, p)| p.trapdoor.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        let pending_ids: HashSet<i32> = t
+            .pearls
+            .iter()
+            .filter(|(_, p)| matches!(p.owner, Owner::Pending(_)))
+            .map(|(&id, _)| id)
+            .collect();
+        assert_eq!((&t.loose_ids, &t.pending_ids), (&loose_ids, &pending_ids));
     }
 
     #[test]
@@ -290,21 +315,21 @@ mod tests {
         t.add(2, uuid(101), 8, None, 0, |_| None);
         t.add(3, uuid(102), 0, None, 0, |_| None);
         counts_hold(&t);
-        assert_eq!((t.loose, t.pending), (3, 2));
+        assert_eq!((t.loose_ids.len(), t.pending_ids.len()), (3, 2));
         t.set_trapdoor(3, BlockPos::new(0, 64, 0));
         t.set_trapdoor(3, BlockPos::new(1, 64, 0));
         t.set_owner(2, uuid(9));
         counts_hold(&t);
         t.resolve_owners(1, |id| (id == 7).then(|| uuid(1)));
         counts_hold(&t);
-        assert_eq!((t.loose, t.pending), (2, 0));
+        assert_eq!((t.loose_ids.len(), t.pending_ids.len()), (2, 0));
         // the same id again replaces the pearl
         t.add(1, uuid(103), 5, None, 2, |_| None);
         counts_hold(&t);
         t.remove(1);
         t.remove(99);
         counts_hold(&t);
-        assert_eq!((t.loose, t.pending), (1, 0));
+        assert_eq!((t.loose_ids.len(), t.pending_ids.len()), (1, 0));
         // a pearl waiting to settle is still found; none loose: no scan
         assert_eq!(t.take_settled(SETTLE_TICKS), [(2, uuid(101))]);
         t.clear();

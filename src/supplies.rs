@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Player inventory menu slots: main inventory then hotbar.
-const INVENTORY: std::ops::RangeInclusive<usize> = 9..=44;
+pub(crate) const INVENTORY: std::ops::RangeInclusive<usize> = 9..=44;
 const HOTBAR_START: usize = 36;
 /// The hotbar slot food is moved to for eating, when none is in the hotbar.
 const EAT_SLOT: u8 = 8;
@@ -78,12 +78,6 @@ pub trait Slots {
 }
 
 impl Slots for [ItemStack] {
-    fn at(&self, i: usize) -> Option<&ItemStack> {
-        self.get(i)
-    }
-}
-
-impl Slots for Vec<ItemStack> {
     fn at(&self, i: usize) -> Option<&ItemStack> {
         self.get(i)
     }
@@ -169,8 +163,22 @@ pub fn pearls(bot: &Client) -> u32 {
     with_inventory(bot, |m| count(m, is_pearl))
 }
 
-pub fn food(bot: &Client) -> u32 {
-    with_inventory(bot, |m| count(m, is_food))
+/// Pearls and food carried, in one pass.
+pub fn counts(bot: &Client) -> (u32, u32) {
+    with_inventory(bot, |m| {
+        let (mut pearls, mut food) = (0, 0);
+        for i in INVENTORY {
+            let Some(s) = m.slot(i) else { continue };
+            let n = s.count().max(0) as u32;
+            if is_pearl(s) {
+                pearls += n;
+            }
+            if is_food(s) {
+                food += n;
+            }
+        }
+        (pearls, food)
+    })
 }
 
 /// Whether the bot should eat now and has something to eat.
@@ -182,9 +190,16 @@ pub fn wants_to_eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
 
 /// Whether a trip to the barrel would help.
 pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bool {
-    cfg.barrel.is_some()
-        && ((drop_pearls > 0 && pearls(bot) < cfg.keep_pearls)
-            || (cfg.eat_below > 0 && food(bot) < cfg.keep_food))
+    if cfg.barrel.is_none() {
+        return false;
+    }
+    let needs_pearls = drop_pearls > 0;
+    let needs_food = cfg.eat_below > 0;
+    if !needs_pearls && !needs_food {
+        return false;
+    }
+    let (pearls, food) = counts(bot);
+    (needs_pearls && pearls < cfg.keep_pearls) || (needs_food && food < cfg.keep_food)
 }
 
 /// Eat one food item. Returns whether the food bar went up.
@@ -249,7 +264,7 @@ pub async fn restock(
         return Err("couldn't reach the barrel");
     }
     // what the bot carries before it takes anything
-    let (have_pearls, have_food) = (pearls(bot), food(bot));
+    let (have_pearls, have_food) = counts(bot);
     let opened = tokio::time::timeout_at(deadline, bot.open_container_at(barrel)).await;
     let Ok(Ok(Some(handle))) = opened else {
         return Err("couldn't open the barrel");
@@ -269,7 +284,7 @@ pub async fn restock(
     handle.close();
     // the inventory menu is back once the close went through
     tokio::time::sleep(Duration::from_millis(200)).await;
-    Ok((pearls(bot), food(bot)))
+    Ok(counts(bot))
 }
 
 #[cfg(test)]
@@ -308,11 +323,11 @@ mod tests {
             (40, ItemKind::EnderPearl, 2),
             (12, ItemKind::Bread, 5),
         ]);
-        assert_eq!(count(&slots, is_pearl), 6);
-        assert_eq!(count(&slots, is_food), 5);
-        assert_eq!(find(&slots, is_pearl), Some(40), "hotbar first");
-        assert_eq!(find(&slots, is_food), Some(12));
-        assert_eq!(find(&slots, |s| s.kind() == ItemKind::Stone), None);
+        assert_eq!(count(&slots[..], is_pearl), 6);
+        assert_eq!(count(&slots[..], is_food), 5);
+        assert_eq!(find(&slots[..], is_pearl), Some(40), "hotbar first");
+        assert_eq!(find(&slots[..], is_food), Some(12));
+        assert_eq!(find(&slots[..], |s| s.kind() == ItemKind::Stone), None);
     }
 
     #[test]

@@ -309,8 +309,15 @@ async fn deliver(
 ) {
     while let Some((event, time)) = rx.recv().await {
         let body = event.body(cfg.format, time, cfg.coords);
+        let bytes = serde_json::to_vec(&body).unwrap_or_default();
         for attempt in 1..=TRIES {
-            let wait = match client.post(&cfg.url).json(&body).send().await {
+            let wait = match client
+                .post(&cfg.url)
+                .header("content-type", "application/json")
+                .body(bytes.clone())
+                .send()
+                .await
+            {
                 Ok(res) if res.status().is_success() => break,
                 Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
                     retry_after(&res).unwrap_or(Duration::from_secs(2))

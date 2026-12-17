@@ -187,9 +187,17 @@ const WEAPONS: [ItemKind; 12] = [
 
 /// The best weapon's inventory slot (hotbar preferred among equals).
 pub fn best_weapon(slots: &(impl supplies::Slots + ?Sized)) -> Option<usize> {
-    WEAPONS
-        .iter()
-        .find_map(|w| supplies::find(slots, |s| s.kind() == *w))
+    let mut best: Option<(usize, usize)> = None;
+    for slot in (HOTBAR_START..=*supplies::INVENTORY.end())
+        .chain(*supplies::INVENTORY.start()..HOTBAR_START)
+    {
+        let Some(item) = slots.at(slot) else { continue };
+        let Some(rank) = WEAPONS.iter().position(|w| *w == item.kind()) else { continue };
+        if best.is_none_or(|(r, _)| rank < r) {
+            best = Some((rank, slot));
+        }
+    }
+    best.map(|(_, slot)| slot)
 }
 
 pub fn swing(bot: &Client) {
@@ -244,7 +252,7 @@ pub fn attack_nearest(bot: &Client, kill: &AutoKill) -> bool {
     // living entities only: attacking an item, an XP orb or an arrow gets
     // the bot kicked, and they never die, so a listed one would be hit
     // forever. Everything is decided in the one query, no lookups per mob.
-    let near = bot.nearest_entities_by::<(
+    let near = bot.nearest_entity_by::<(
         &Position,
         &EntityKindComponent,
         Has<AbstractMonster>,
@@ -260,7 +268,7 @@ pub fn attack_nearest(bot: &Client, kill: &AutoKill) -> bool {
                 && me.distance_to(**p) <= kill.range
         },
     );
-    let Some(target) = near.ok().and_then(|t| t.into_iter().next()) else {
+    let Some(target) = near.ok().flatten() else {
         return false;
     };
     if let Some(slot) = supplies::find_to_click(bot, best_weapon) {
@@ -293,10 +301,10 @@ mod tests {
         let mut slots = vec![ItemStack::Empty; 46];
         slots[10] = ItemStack::new(ItemKind::IronSword, 1);
         slots[38] = ItemStack::new(ItemKind::StoneSword, 1);
-        assert_eq!(best_weapon(&slots), Some(10), "iron beats stone");
+        assert_eq!(best_weapon(&slots[..]), Some(10), "iron beats stone");
         slots[40] = ItemStack::new(ItemKind::IronSword, 1);
-        assert_eq!(best_weapon(&slots), Some(40), "same kind: the hotbar one");
-        assert_eq!(best_weapon(&vec![ItemStack::Empty; 46]), None);
+        assert_eq!(best_weapon(&slots[..]), Some(40), "same kind: the hotbar one");
+        assert_eq!(best_weapon(&vec![ItemStack::Empty; 46][..]), None);
     }
 
     #[test]

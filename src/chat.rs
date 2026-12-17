@@ -291,8 +291,10 @@ impl ChatConfig {
             String::new()
         };
         let room = MAX_CHAT.saturating_sub(tag.chars().count());
-        let body: String = text.chars().take(room).collect();
-        format!("{body}{tag}")
+        let mut out = String::with_capacity(MAX_CHAT);
+        push_truncated(&mut out, text, room);
+        out.push_str(&tag);
+        out
     }
 
     fn tag(&self) -> String {
@@ -319,13 +321,37 @@ impl ChatConfig {
         } else {
             &self.whisper_format
         };
-        let filled = format.replace("{player}", player);
-        let (head, tail) = filled.split_once("{message}").unwrap_or((&filled, ""));
-        let body = format!("{text}{tail}");
-        let room = MAX_CHAT.saturating_sub(head.chars().count() + tag.chars().count());
-        let body: String = body.chars().take(room).collect();
-        format!("{head}{body}{tag}")
+        let (pre, post) = format.split_once("{message}").unwrap_or((format, ""));
+        let mut out = String::with_capacity(MAX_CHAT);
+        for (i, seg) in pre.split("{player}").enumerate() {
+            if i > 0 {
+                out.push_str(player);
+            }
+            out.push_str(seg);
+        }
+        let head = out.chars().count();
+        let room = MAX_CHAT.saturating_sub(head + tag.chars().count());
+        let taken = push_truncated(&mut out, text, room);
+        let mut left = room - taken;
+        for (i, seg) in post.split("{player}").enumerate() {
+            if i > 0 {
+                left -= push_truncated(&mut out, player, left);
+            }
+            left -= push_truncated(&mut out, seg, left);
+        }
+        out.push_str(&tag);
+        out
     }
+}
+
+/// Push at most `room` chars of `text`; returns how many were pushed.
+fn push_truncated(out: &mut String, text: &str, room: usize) -> usize {
+    let mut taken = 0;
+    for c in text.chars().take(room) {
+        out.push(c);
+        taken += 1;
+    }
+    taken
 }
 
 #[cfg(test)]

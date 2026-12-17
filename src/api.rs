@@ -232,10 +232,7 @@ pub enum Listener {
     Peer,
 }
 
-/// The authenticated player or admin, or 401 (no, malformed or wrong
-/// credentials) or 403 (right password, not on the whitelist). With an
-/// admin password set, the user name `admin` is always the admin (a player
-/// called admin logs in with their UUID).
+/// The authenticated player or admin, or 401/403.
 pub fn authenticate(
     header: Option<&str>,
     auth: &Auth,
@@ -311,12 +308,18 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
     let (mut authorization, mut length, mut browser) = (None, 0usize, false);
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
-        match name.trim().to_ascii_lowercase().as_str() {
-            "authorization" => authorization = Some(value.trim().to_owned()),
-            "content-length" => length = value.trim().parse().map_err(|_| 400u16)?,
-            "transfer-encoding" => return Err(501),
-            n if n == "origin" || n.starts_with("sec-fetch-") => browser = true,
-            _ => {}
+        let name = name.trim();
+        let name_bytes = name.as_bytes();
+        if name.eq_ignore_ascii_case("authorization") {
+            authorization = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().map_err(|_| 400u16)?;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(501);
+        } else if name.eq_ignore_ascii_case("origin")
+            || (name_bytes.len() >= 10 && name_bytes[..10].eq_ignore_ascii_case(b"sec-fetch-"))
+        {
+            browser = true;
         }
     }
     if length > MAX_BODY {

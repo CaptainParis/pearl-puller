@@ -20,14 +20,11 @@ use azalea::{
 };
 use parking_lot::Mutex;
 use tokio::{
-    sync::broadcast::{Receiver, error::RecvError},
+    sync::broadcast::error::RecvError,
     time::Instant,
 };
 
-use crate::{
-    combat::{Combat, Gate, Moment},
-    request::{Hold, Job},
-};
+use crate::request::{Hold, Job};
 
 /// Whether `player` is in the tab list, read in place (`Client::tab_list`
 /// copies the whole map).
@@ -80,7 +77,8 @@ pub enum Reason {
     NoChange,
     /// The server didn't answer in time.
     Stuck,
-    /// The combat hook said to abort.
+    /// Kept for the config message key.
+    #[allow(dead_code)]
     Combat,
     /// The pearl went, but so did its owner: a logout, not our pull.
     OwnerLeft,
@@ -283,9 +281,7 @@ impl<S: PartialEq + Copy> Verify<S> {
         self.pearl_gone = true;
     }
 
-    /// `gate` is the combat hook's answer for this tick. A pause is just
-    /// waiting, so it counts toward the wall-clock cap.
-    pub fn poll(&self, elapsed: Duration, gate: Gate) -> Step {
+    pub fn poll(&self, elapsed: Duration) -> Step {
         if self.pearl_gone {
             // a pull only if the owner is still online about 20 server ticks
             // later (counted from the first time update after the removal);
@@ -304,11 +300,6 @@ impl<S: PartialEq + Copy> Verify<S> {
         }
         if elapsed >= WALL_CAP {
             return Step::Done(Outcome::Failed(Reason::Stuck));
-        }
-        match gate {
-            Gate::Go => {}
-            Gate::Pause => return Step::Wait,
-            Gate::Abort => return Step::Done(Outcome::Failed(Reason::Combat)),
         }
         if self.clicks == 0 {
             return Step::Click;
@@ -405,8 +396,6 @@ pub struct ServerView {
     pub game_time: Option<u64>,
     pub last_ack: Option<u32>,
     pub watch: Option<Watch>,
-    /// The server said we took damage since the job last looked.
-    pub hit: bool,
 }
 
 impl ServerView {
@@ -417,7 +406,6 @@ impl ServerView {
         self.game_time = None;
         self.last_ack = None;
         self.watch = None;
-        self.hit = false;
     }
 
     /// Returns true if the packet replaced our world.
@@ -522,45 +510,6 @@ pub struct PullOpts {
     pub verify_ticks: u64,
 }
 
-/// Asks the combat hook about one chamber.
-struct Hooks<'a> {
-    combat: &'a dyn Combat,
-    chamber: BlockPos,
-    server: &'a Mutex<ServerView>,
-}
-
-impl Hooks<'_> {
-    fn check(&self, moment: Moment) -> Gate {
-        self.combat.check(moment, self.chamber)
-    }
-
-    /// The per-tick answer: threats near the chamber, plus a hit if the
-    /// server reported one since the last tick.
-    fn tick(&self) -> Gate {
-        let hit = std::mem::take(&mut self.server.lock().hit);
-        let gate = self.check(Moment::ThreatNearChamber);
-        if hit {
-            gate.max(self.check(Moment::Hit))
-        } else {
-            gate
-        }
-    }
-
-    /// Wait for the first tick whose answer isn't `Go`.
-    async fn until_not_go(&self, ticks: &mut Receiver<()>) -> Gate {
-        loop {
-            if let Err(RecvError::Closed) = ticks.recv().await {
-                // disconnected: the generation check reports it
-                return std::future::pending().await;
-            }
-            let gate = self.tick();
-            if gate != Gate::Go {
-                return gate;
-            }
-        }
-    }
-}
-
 /// Resolves on the first tick our world is no longer the one of
 /// `generation` (or the connection is gone).
 async fn world_changed(bot: &Client, server: &Mutex<ServerView>, generation: u64) {
@@ -575,47 +524,25 @@ async fn world_changed(bot: &Client, server: &Mutex<ServerView>, generation: u64
     }
 }
 
-/// Walk to the chamber, stopping while the combat hook says pause. Fails
-/// `Disconnected` if our world changes on the way.
+/// Walk to the chamber. Fails `Disconnected` if our world changes on the way.
 async fn walk(
     bot: &Client,
-    hooks: &Hooks<'_>,
+    server: &Mutex<ServerView>,
+    chamber: BlockPos,
     generation: u64,
     reach: f64,
     deadline: Instant,
 ) -> Result<(), Reason> {
-    let mut ticks = bot.get_tick_broadcaster();
-    let mut gate = hooks.check(Moment::BeforeWalk).max(hooks.tick());
-    loop {
-        if hooks.server.lock().generation != generation {
-            return Err(Reason::Disconnected);
+    if server.lock().generation != generation {
+        return Err(Reason::Disconnected);
+    }
+    tokio::select! {
+        arrived = goto_near(bot, chamber, reach, deadline) => {
+            if arrived { Ok(()) } else { Err(Reason::Unreachable) }
         }
-        while gate == Gate::Pause {
-            let next = tokio::time::timeout_at(deadline, ticks.recv()).await;
-            match next {
-                Err(_) => return Err(Reason::Stuck),
-                Ok(Err(RecvError::Closed)) => return Err(Reason::Disconnected),
-                Ok(_) if hooks.server.lock().generation != generation => {
-                    return Err(Reason::Disconnected);
-                }
-                Ok(_) => gate = hooks.tick(),
-            }
-        }
-        if gate == Gate::Abort {
-            return Err(Reason::Combat);
-        }
-        tokio::select! {
-            arrived = goto_near(bot, hooks.chamber, reach, deadline) => {
-                return if arrived { Ok(()) } else { Err(Reason::Unreachable) };
-            }
-            g = hooks.until_not_go(&mut ticks) => {
-                bot.stop_pathfinding();
-                gate = g;
-            }
-            () = world_changed(bot, hooks.server, generation) => {
-                bot.stop_pathfinding();
-                return Err(Reason::Disconnected);
-            }
+        () = world_changed(bot, server, generation) => {
+            bot.stop_pathfinding();
+            Err(Reason::Disconnected)
         }
     }
 }
@@ -654,25 +581,15 @@ async fn wait_for_pearl(
     }
 }
 
-/// An armed pull or standby at its chamber: wait for the owner to join
-/// and their pearl to come back, and return it on the first client tick both
-/// are seen. A standby doesn't click while its owner is online until it is
-/// fired; if the owner is seen offline it turns into an armed pull. The
-/// hold's end is read every tick (the API may extend it). Fails `Expired`
-/// when the hold runs out, `Cancelled` when the owner cancels,
-/// `PearlMissing` if the owner is online (and wants the pull) and the pearl
-/// doesn't show up within [`ARRIVAL_WAIT_TICKS`], `Combat` if the combat
-/// hook aborts.
+/// Held job at its chamber: wait for owner and pearl; the hold's end is read every tick.
 async fn wait_for_owner(
     bot: &Client,
     job: &Job,
     hold: &Hold,
-    hooks: &Hooks<'_>,
+    server: &Mutex<ServerView>,
     generation: u64,
 ) -> Result<MinecraftEntityId, Reason> {
-    let server = hooks.server;
     let mut ticks = bot.get_tick_broadcaster();
-    // started once the owner is seen online and wanting the pull
     let mut arrival: Option<ArrivalWait> = None;
     loop {
         let time = {
@@ -682,9 +599,6 @@ async fn wait_for_owner(
             }
             s.game_time
         };
-        if hooks.tick() == Gate::Abort {
-            return Err(Reason::Combat);
-        }
         let h = hold.get();
         if h.cancelled {
             return Err(Reason::Cancelled);
@@ -757,29 +671,18 @@ pub async fn before_attach<T>(
     }
 }
 
-/// Run one job. A held job (`job.hold`: an armed pull or a standby) may
-/// start with the owner offline: it walks over and holds at the chamber
-/// until they join (and, for a standby, until it is fired), then clicks on
-/// the first tick their pearl is seen; it can be cancelled until then.
-/// `phase` hears each step.
+/// Run one job; a held job holds at the chamber until owner/pearl/fire allow the click.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     bot: &Client,
     job: &Job,
     opts: &PullOpts,
-    combat: &dyn Combat,
     server: &Mutex<ServerView>,
     deadline: Instant,
     phase: &(dyn Fn(Phase) + Sync),
 ) -> Outcome {
     use Outcome::Failed;
     let generation = server.lock().generation;
-    server.lock().hit = false;
-    let hooks = Hooks {
-        combat,
-        chamber: job.trapdoor,
-        server,
-    };
     let online = |bot: &Client| online(bot, job.uuid);
     let hold = job.hold.as_deref();
     let expired = |h: &Hold| std::time::Instant::now() >= h.get().until;
@@ -796,13 +699,13 @@ pub async fn run(
     phase(Phase::Walking);
     let walked = match hold {
         Some(h) => tokio::select! {
-            walked = walk(bot, &hooks, generation, opts.reach, deadline) => walked,
+            walked = walk(bot, server, job.trapdoor, generation, opts.reach, deadline) => walked,
             () = cancelled(bot, h) => {
                 bot.stop_pathfinding();
                 Err(Reason::Cancelled)
             }
         },
-        None => walk(bot, &hooks, generation, opts.reach, deadline).await,
+        None => walk(bot, server, job.trapdoor, generation, opts.reach, deadline).await,
     };
     if let Err(reason) = walked {
         let lost = reason == Reason::Stuck || reason == Reason::Unreachable;
@@ -813,7 +716,7 @@ pub async fn run(
     }
     phase(Phase::Ready);
     let pearl = match hold {
-        Some(h) => wait_for_owner(bot, job, h, &hooks, generation).await,
+        Some(h) => wait_for_owner(bot, job, h, server, generation).await,
         None => wait_for_pearl(bot, job, server, generation).await,
     };
     let pearl = match pearl {
@@ -856,10 +759,8 @@ pub async fn run(
         });
     }
     phase(Phase::Pulling);
-    // a hit from before (the walk, the wait) isn't about this click
-    server.lock().hit = false;
     let verify = Verify::new(before, opts.max_clicks, opts.verify_ticks);
-    let outcome = click_and_confirm(bot, job, verify, &hooks, generation, deadline).await;
+    let outcome = click_and_confirm(bot, job, verify, server, generation, deadline).await;
     server.lock().watch = None;
     outcome
 }
@@ -868,11 +769,10 @@ async fn click_and_confirm(
     bot: &Client,
     job: &Job,
     mut verify: Verify<BlockState>,
-    hooks: &Hooks<'_>,
+    server: &Mutex<ServerView>,
     generation: u64,
     deadline: Instant,
 ) -> Outcome {
-    let server = hooks.server;
     let start = Instant::now();
     let mut ticks = bot.get_tick_broadcaster();
     loop {
@@ -902,22 +802,17 @@ async fn click_and_confirm(
         } else {
             now - start
         };
-        match verify.poll(elapsed, hooks.tick()) {
+        match verify.poll(elapsed) {
             Step::Wait => {}
-            // paused: ask again next tick
-            Step::Click => match hooks.check(Moment::BeforeClick) {
-                Gate::Pause => {}
-                Gate::Abort => return Outcome::Failed(Reason::Combat),
-                Gate::Go => {
-                    let floor = bot.query_self::<&BlockStatePredictionHandler, _>(|h| h.seq());
-                    let Ok(floor) = floor else {
-                        return Outcome::Failed(Reason::Disconnected);
-                    };
-                    bot.look_at(job.trapdoor.center());
-                    bot.block_interact(job.trapdoor);
-                    verify.clicked(floor);
-                }
-            },
+            Step::Click => {
+                let floor = bot.query_self::<&BlockStatePredictionHandler, _>(|h| h.seq());
+                let Ok(floor) = floor else {
+                    return Outcome::Failed(Reason::Disconnected);
+                };
+                bot.look_at(job.trapdoor.center());
+                bot.block_interact(job.trapdoor);
+                verify.clicked(floor);
+            }
             Step::Done(outcome) => return outcome,
         }
         // client ticks only wake us up; the timeout keeps the wall-clock
@@ -971,7 +866,7 @@ mod tests {
     fn clicked_once() -> Verify<u32> {
         let mut v = Verify::new(CLOSED, 2, 40);
         v.on_server_time(1000);
-        assert_eq!(v.poll(Duration::ZERO, Gate::Go), Step::Click);
+        assert_eq!(v.poll(Duration::ZERO), Step::Click);
         v.clicked(5);
         v
     }
@@ -985,7 +880,7 @@ mod tests {
         let v = clicked_once();
         // no ack and no server time for 3+ seconds of our own clock
         for s in 0..30 {
-            assert_eq!(v.poll(secs(s), Gate::Go), Step::Wait);
+            assert_eq!(v.poll(secs(s)), Step::Wait);
         }
     }
 
@@ -995,7 +890,7 @@ mod tests {
         v.on_ack(5); // stale: from before our click
         for t in (1000..1200).step_by(20) {
             v.on_server_time(t);
-            assert_eq!(v.poll(secs(5), Gate::Go), Step::Wait);
+            assert_eq!(v.poll(secs(5)), Step::Wait);
         }
     }
 
@@ -1006,13 +901,13 @@ mod tests {
         // acked after the last time update: that update doesn't count
         v.on_ack(6);
         v.on_server_time(1019);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_server_time(1020); // first update after the ack
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_server_time(1029);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_server_time(1030);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
+        assert_eq!(v.poll(secs(1)), Step::Click);
     }
 
     #[test]
@@ -1021,15 +916,15 @@ mod tests {
         v.on_ack(6);
         v.on_server_time(1020);
         v.on_server_time(1040);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
+        assert_eq!(v.poll(secs(1)), Step::Click);
         v.clicked(6);
         // the retry is unanswered: wait, however much server time passes
         v.on_server_time(1100);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(2)), Step::Wait);
         v.on_ack(7);
         v.on_server_time(1120);
         v.on_server_time(1140);
-        assert_eq!(v.poll(secs(3), Gate::Go), failed(Reason::NoChange));
+        assert_eq!(v.poll(secs(3)), failed(Reason::NoChange));
         assert_eq!(v.clicks(), 2);
     }
 
@@ -1041,13 +936,13 @@ mod tests {
         v.on_server_time(1020);
         v.on_server_time(1035);
         // opened: never clicked again
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_pearl_removed();
         v.on_server_time(1040);
         v.on_owner_online(true);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_server_time(1060);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Done(Outcome::Pulled));
+        assert_eq!(v.poll(secs(2)), Step::Done(Outcome::Pulled));
         assert_eq!(v.clicks(), 1);
     }
 
@@ -1066,9 +961,9 @@ mod tests {
         let mut v = removed_after_click();
         v.on_owner_online(true);
         v.on_server_time(1059);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(2)), Step::Wait);
         v.on_server_time(1060);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Done(Outcome::Pulled));
+        assert_eq!(v.poll(secs(2)), Step::Done(Outcome::Pulled));
     }
 
     /// Half a second of client ticks confirms it without waiting for the
@@ -1080,15 +975,15 @@ mod tests {
         for _ in 1..OWNER_CONFIRM_CLIENT_TICKS {
             v.on_client_tick();
         }
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
         v.on_client_tick();
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Done(Outcome::Pulled));
+        assert_eq!(v.poll(secs(1)), Step::Done(Outcome::Pulled));
         let mut v = removed_after_click();
         for _ in 0..OWNER_CONFIRM_CLIENT_TICKS {
             v.on_client_tick();
         }
         v.on_owner_online(false);
-        assert_eq!(v.poll(secs(1), Gate::Go), failed(Reason::OwnerLeft));
+        assert_eq!(v.poll(secs(1)), failed(Reason::OwnerLeft));
         // ticks before the removal don't count
         let mut v = clicked_once();
         for _ in 0..OWNER_CONFIRM_CLIENT_TICKS {
@@ -1096,7 +991,7 @@ mod tests {
         }
         v.on_ack(6);
         v.on_pearl_removed();
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(1)), Step::Wait);
     }
 
     #[test]
@@ -1104,13 +999,13 @@ mod tests {
         let mut v = removed_after_click();
         v.on_owner_online(true);
         v.on_server_time(1050);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(2)), Step::Wait);
         v.on_owner_online(false);
-        assert_eq!(v.poll(secs(2), Gate::Go), failed(Reason::OwnerLeft));
+        assert_eq!(v.poll(secs(2)), failed(Reason::OwnerLeft));
         // and rejoining doesn't undo it
         v.on_owner_online(true);
         v.on_server_time(1100);
-        assert_eq!(v.poll(secs(3), Gate::Go), failed(Reason::OwnerLeft));
+        assert_eq!(v.poll(secs(3)), failed(Reason::OwnerLeft));
     }
 
     #[test]
@@ -1120,73 +1015,21 @@ mod tests {
         v.on_ack(6);
         v.on_server_time(1020);
         v.on_server_time(1059);
-        assert_eq!(v.poll(secs(2), Gate::Go), Step::Wait);
+        assert_eq!(v.poll(secs(2)), Step::Wait);
         v.on_server_time(1060);
-        assert_eq!(v.poll(secs(2), Gate::Go), failed(Reason::Flipped));
+        assert_eq!(v.poll(secs(2)), failed(Reason::Flipped));
     }
 
     #[test]
     fn wall_cap_is_stuck_and_never_clicks() {
         let mut v = clicked_once();
-        assert_eq!(v.poll(WALL_CAP, Gate::Go), failed(Reason::Stuck));
+        assert_eq!(v.poll(WALL_CAP), failed(Reason::Stuck));
         // even when a retry would otherwise be due
         v.on_ack(6);
         v.on_server_time(1020);
         v.on_server_time(1040);
-        assert_eq!(v.poll(secs(1), Gate::Go), Step::Click);
-        assert_eq!(v.poll(WALL_CAP, Gate::Go), failed(Reason::Stuck));
-    }
-
-    #[test]
-    fn combat_pause_holds_clicks_and_counts_toward_the_cap() {
-        let mut v = Verify::new(CLOSED, 2, 40);
-        assert_eq!(v.poll(Duration::ZERO, Gate::Pause), Step::Wait);
-        assert_eq!(v.poll(Duration::ZERO, Gate::Go), Step::Click);
-        v.clicked(5);
-        v.on_ack(6);
-        v.on_server_time(1020);
-        v.on_server_time(1040);
-        // a retry is due, but not while paused
-        assert_eq!(v.poll(secs(29), Gate::Pause), Step::Wait);
-        assert_eq!(v.poll(WALL_CAP, Gate::Pause), failed(Reason::Stuck));
-        // the pearl going still counts while paused
-        v.on_pearl_removed();
-        v.on_server_time(1060);
-        v.on_server_time(1080);
-        assert_eq!(v.poll(secs(1), Gate::Pause), Step::Done(Outcome::Pulled));
-    }
-
-    #[test]
-    fn combat_abort_fails_before_or_after_clicking() {
-        let v = Verify::new(CLOSED, 2, 40);
-        assert_eq!(v.poll(Duration::ZERO, Gate::Abort), failed(Reason::Combat));
-        let v = clicked_once();
-        assert_eq!(v.poll(secs(1), Gate::Abort), failed(Reason::Combat));
-    }
-
-    #[test]
-    fn hits_are_reported_once() {
-        struct AbortOnHit;
-        impl Combat for AbortOnHit {
-            fn check(&self, m: Moment, _: BlockPos) -> Gate {
-                if m == Moment::Hit {
-                    Gate::Abort
-                } else {
-                    Gate::Go
-                }
-            }
-        }
-        let server = Mutex::new(ServerView::default());
-        let hooks = Hooks {
-            combat: &AbortOnHit,
-            chamber: BlockPos::new(0, 65, 0),
-            server: &server,
-        };
-        assert_eq!(hooks.tick(), Gate::Go);
-        server.lock().hit = true;
-        assert_eq!(hooks.tick(), Gate::Abort);
-        assert_eq!(hooks.tick(), Gate::Go);
-        assert_eq!(hooks.check(Moment::BeforeClick), Gate::Go);
+        assert_eq!(v.poll(secs(1)), Step::Click);
+        assert_eq!(v.poll(WALL_CAP), failed(Reason::Stuck));
     }
 
     #[test]
@@ -1216,7 +1059,7 @@ mod tests {
         let mut v = Verify::new(CLOSED, 2, 40);
         v.on_pearl_removed();
         assert_eq!(
-            v.poll(Duration::ZERO, Gate::Go),
+            v.poll(Duration::ZERO),
             failed(Reason::PearlMissing)
         );
         assert_eq!(v.clicks(), 0);
@@ -1234,7 +1077,7 @@ mod tests {
             if v.clicks() >= gone_after {
                 v.on_pearl_removed();
             }
-            match v.poll(Duration::from_millis(tick * 50), Gate::Go) {
+            match v.poll(Duration::from_millis(tick * 50)) {
                 Step::Wait => {}
                 Step::Click => {
                     v.clicked(seq);

@@ -262,13 +262,8 @@ impl Registry {
         }
     }
 
-    /// Drop chambers whose trapdoor is no longer a pullable trapdoor
-    /// (`trapdoor_ok` returns `Some(false)`; `None` means the chunk isn't
-    /// loaded), and chambers whose pearl was removed at least
-    /// [`REMOVAL_CONFIRM_TICKS`] ago while the owner is still online. A
-    /// removal whose owner went offline was a logout: it's forgotten.
-    /// Only chambers in `dimension` (the bot's) are looked at: the same
-    /// coordinates in another world say nothing about them.
+    /// Drop chambers in `dimension` whose trapdoor is gone, or whose pearl was removed long ago with owner online.
+    /// `trapdoor_ok`: `None` (chunk unloaded) keeps the chamber; only `Some(false)` drops it.
     pub fn sweep(
         &mut self,
         tick: u64,
@@ -346,11 +341,7 @@ impl Registry {
             .min_by_key(|c| dist2(c.trapdoor, from))
     }
 
-    /// The chamber a pull picks: as [`Self::choose`], but a label none of
-    /// the owner's chambers has picks their nearest one (players used to
-    /// other pearl bots say `load <base>`, `load pls` and the like; they can
-    /// only ever pull their own pearls). Not for `forget`: a wrong name never
-    /// drops a pearl.
+    /// Chamber a pull picks: `choose`, falling back to nearest for an unknown label.
     pub fn choose_to_pull(
         &self,
         owner: Uuid,

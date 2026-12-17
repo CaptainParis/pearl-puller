@@ -1,0 +1,277 @@
+use std::future::Future;
+use std::time::Duration;
+
+use azalea::{BlockPos, prelude::*};
+use tokio::time::Instant;
+
+use crate::pull::Outcome;
+use crate::request::Job;
+use crate::webhook::Event as Hook;
+use crate::{messages, pull, supplies};
+use super::{
+    BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, State, announce, attach_active, attach_started,
+    job_queued, notify, record_outcome, unix_now,
+};
+
+pub(super) async fn run_job(bot: Client, state: State, job: Job) {
+    let _busy = BusyGuard(state.inner.clone());
+    // the walk there and the clicking; a hold's wait has its own end (the
+    // API can extend it), and the clicking after it gets its own time
+    let deadline = Instant::now() + JOB_DEADLINE;
+    let kind = match job.hold.as_ref().map(|h| h.get().standby) {
+        None => "pulling",
+        Some(false) => "armed pull",
+        Some(true) => "standby",
+    };
+    println!("{kind} for {} at {}", job.player, job.trapdoor);
+    settle_home_here(&bot, &state);
+    let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
+    let opts = pull::PullOpts {
+        reach: state.cfg.reach,
+        max_clicks: state.cfg.max_clicks,
+        verify_ticks: state.cfg.verify_ticks,
+    };
+    let outcome = pull::unless_attached(
+        pull::run(&bot, &job, &opts, &state.server, deadline, &phase),
+        attach_started(bot.clone(), state.clone()),
+    )
+    .await;
+    if outcome == Outcome::Failed(pull::Reason::Attached) {
+        // the person has the bot now: no walking
+        bot.stop_pathfinding();
+    }
+    println!("pull for {}: {outcome:?}", job.player);
+    {
+        let attached = attach_active(&bot, &state);
+        let mut inner = state.inner.lock();
+        finish(&bot, &state, &mut inner, attached, &job, outcome);
+        // the job is over for the player (the walk home isn't theirs): a new
+        // request may queue, and /status no longer says in_queue
+        inner.running_job = None;
+    }
+    // no pearls to hand over (no supply barrel, or it ran dry): no wait;
+    // someone else waiting goes first too: their pull beats a courtesy
+    let next_waiting = !state.inner.lock().queue.is_empty();
+    if outcome == Outcome::Pulled
+        && state.cfg.drop_pearls > 0
+        && !next_waiting
+        && supplies::pearls(&bot) > 0
+    {
+        // the owner arrives at the chamber, next to the bot
+        let drop = async {
+            bot.wait_ticks(20).await;
+            supplies::drop_pearls(&bot, job.uuid, state.cfg.drop_pearls).await
+        };
+        match pull::before_attach(drop, attach_started(bot.clone(), state.clone())).await {
+            Some(n) if n < state.cfg.drop_pearls => {
+                println!(
+                    "out of pearls: dropped {n} of {} for {}",
+                    state.cfg.drop_pearls, job.player
+                );
+            }
+            Some(n) => println!("dropped {n} pearls for {}", job.player),
+            None => {}
+        }
+    }
+    let (home, more_jobs) = {
+        let inner = state.inner.lock();
+        (inner.home, !inner.queue.is_empty())
+    };
+    if let Some(home) = home_to_walk(outcome, home, more_jobs) {
+        let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
+        match walk_home_stoppable(&bot, &state, walk).await {
+            Home::Arrived | Home::NewJob => {}
+            Home::Failed => println!("couldn't get back home to {home}"),
+            Home::Attached => println!("a client attached: not walking home"),
+        }
+    }
+}
+
+/// Report a job's outcome: tell the owner, update the chambers, the
+/// webhooks, the API's state and anyone waiting on it.
+pub(super) fn finish(
+    bot: &Client,
+    state: &State,
+    inner: &mut Inner,
+    attached: bool,
+    job: &Job,
+    outcome: Outcome,
+) {
+    let text = state.cfg.chat.messages.outcome(outcome);
+    // an arm made while they were offline has no name yet; a whisper to
+    // someone offline goes nowhere; a cancel was their own doing
+    if outcome != Outcome::Failed(pull::Reason::Cancelled)
+        && let Some(name) = pull::name_of(bot, job.uuid)
+    {
+        notify(bot, inner, attached, &name, &text);
+    }
+    let public = &state.cfg.chat.messages.pulled_public;
+    if outcome == Outcome::Pulled && !public.is_empty() {
+        let text = messages::fill(public, &[("player", &job.player)]);
+        let delay = state.cfg.chat.messages.public_after_pull_delay_s;
+        if delay > 0.0 {
+            let (bot, state, session) = (bot.clone(), state.clone(), inner.online_since);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                let attached = attach_active(&bot, &state);
+                let mut inner = state.inner.lock();
+                // a disconnect (or a new login) in between drops the line
+                if inner.online_since.is_some() && inner.online_since == session {
+                    announce(&bot, &mut inner, attached, &text);
+                }
+            });
+        } else {
+            announce(bot, inner, attached, &text);
+        }
+    }
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    record_outcome(
+        &mut inner.registry,
+        job.trapdoor,
+        dimension.as_deref(),
+        outcome,
+    );
+    state.hooks.send(match outcome {
+        Outcome::Pulled => Hook::PullDone {
+            player: job.player.clone(),
+            uuid: job.uuid,
+            trapdoor: job.trapdoor,
+        },
+        Outcome::Failed(r) => Hook::PullFailed {
+            player: job.player.clone(),
+            uuid: job.uuid,
+            trapdoor: job.trapdoor,
+            reason: r.key(),
+            message: outcome.text(),
+        },
+    });
+    match outcome {
+        Outcome::Pulled => inner.last_failure.remove(&job.uuid),
+        Outcome::Failed(r) => inner.last_failure.insert(job.uuid, r),
+    };
+    inner.last_pull = Some((job.player.clone(), outcome, unix_now()));
+    let (done, reason) = match outcome {
+        Outcome::Pulled => ("pulled", None),
+        Outcome::Failed(r @ (pull::Reason::Expired | pull::Reason::StandbyExpired)) => {
+            ("expired", Some(r))
+        }
+        Outcome::Failed(r) => ("failed", Some(r)),
+    };
+    inner.set_pull(job.uuid, None, done);
+    if let Some(p) = inner.pull_states.get_mut(&job.uuid) {
+        p.reason = reason;
+    }
+    match outcome {
+        Outcome::Pulled => inner.pulls.0 += 1,
+        Outcome::Failed(_) => inner.pulls.1 += 1,
+    }
+    if let Some(waiter) = inner.waiters.remove(&job.uuid) {
+        let _ = waiter.send(outcome);
+    }
+}
+
+
+fn near_xz(a: BlockPos, b: BlockPos) -> bool {
+    (a.x - b.x).abs() <= HOME_MAX && (a.z - b.z).abs() <= HOME_MAX
+}
+
+/// Settles home once, near chambers, on first job/restock out.
+/// Not at spawn: on 2b2t that can be the queue, far from any chamber.
+pub(super) fn settle_home_here(bot: &Client, state: &State) {
+    if state.inner.lock().home.is_some() {
+        return;
+    }
+    let Ok(here) = bot.position() else { return };
+    let dim = bot.world_name().ok().map(|w| w.to_string());
+    settle_home(&mut state.inner.lock(), state.cfg.home, BlockPos::from(here), dim.as_deref());
+}
+
+pub(super) fn settle_home(
+    inner: &mut Inner,
+    configured: Option<BlockPos>,
+    here: BlockPos,
+    dimension: Option<&str>,
+) {
+    if inner.home.is_some() {
+        return;
+    }
+    let mut traps = inner
+        .registry
+        .chambers
+        .iter()
+        .filter(|c| c.in_dimension(dimension))
+        .map(|c| c.trapdoor);
+    if !traps.clone().any(|t| near_xz(t, here)) {
+        return;
+    }
+    inner.home = Some(match configured {
+        Some(home) if near_xz(home, here) || traps.any(|t| near_xz(t, home)) => home,
+        Some(home) => {
+            println!(
+                "home {home} is far from here and from every chamber: home is here, {here}, \
+                 instead (fix \"home\" in the config)"
+            );
+            here
+        }
+        None => {
+            println!("home is here, {here}");
+            here
+        }
+    });
+}
+
+/// Where to walk after a job: home, unless more jobs wait or an attach
+/// ended the job (the person has, or just had, the bot: no walk is started
+/// or re-issued for it).
+pub(super) fn home_to_walk(outcome: Outcome, home: Option<BlockPos>, more_jobs: bool) -> Option<BlockPos> {
+    if more_jobs || outcome == Outcome::Failed(pull::Reason::Attached) {
+        return None;
+    }
+    home
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Home {
+    Arrived,
+    Failed,
+    /// A client attached on the way: the walk was dropped and the
+    /// pathfinder stopped (so it doesn't walk on under the client, or after
+    /// the detach).
+    Attached,
+    /// A new job came in on the way: the walk was dropped (and the
+    /// pathfinder stopped) so the job starts from where the bot is.
+    NewJob,
+}
+
+/// The walk home, cut by an attach like a job is, and by a new job.
+pub(super) async fn walk_home(
+    walk: impl Future<Output = bool>,
+    attached: impl Future<Output = ()>,
+    queued: impl Future<Output = ()>,
+    stop_pathfinding: impl FnOnce(),
+) -> Home {
+    let home = tokio::select! {
+        biased;
+        () = attached => Home::Attached,
+        () = queued => Home::NewJob,
+        arrived = walk => return if arrived { Home::Arrived } else { Home::Failed },
+    };
+    stop_pathfinding();
+    home
+}
+
+/// [`walk_home`] stopped by an attach or a queued job.
+pub(super) async fn walk_home_stoppable(
+    bot: &Client,
+    state: &State,
+    walk: impl Future<Output = bool>,
+) -> Home {
+    walk_home(
+        walk,
+        attach_started(bot.clone(), state.clone()),
+        job_queued(bot.clone(), state.clone()),
+        || bot.stop_pathfinding(),
+    )
+    .await
+}
+

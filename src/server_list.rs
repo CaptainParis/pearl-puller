@@ -97,7 +97,11 @@ impl Session {
     /// A chat line or tab list header: queue positions in it count, and
     /// 2b2t's "Connected to the server" ends the queue.
     pub fn on_text(&mut self, text: &str, now: Instant) {
-        if let Some(position) = queue_position(text) {
+        self.on_text_with(text, now, queue_position(text));
+    }
+
+    pub fn on_text_with(&mut self, text: &str, now: Instant, position: Option<u32>) {
+        if let Some(position) = position {
             self.connected(now);
             self.had_queue = true;
             let q = self.queue.get_or_insert_with(|| Queue {
@@ -166,11 +170,13 @@ impl Queue {
 pub fn queue_position(text: &str) -> Option<u32> {
     // every chat line, action bar and tab list header comes here: no copies
     const KEY: &[u8] = b"position in queue";
-    let at = text
-        .as_bytes()
+    let bytes = text.as_bytes();
+    let found = bytes
         .windows(KEY.len())
-        .position(|w| w.eq_ignore_ascii_case(KEY))?
-        + KEY.len();
+        .enumerate()
+        .find(|(_, w)| (w[0] == b'p' || w[0] == b'P') && w.eq_ignore_ascii_case(KEY))
+        .map(|(i, _)| i)?;
+    let at = found + KEY.len();
     let rest = &text.as_bytes()[at..];
     let start = rest.iter().position(u8::is_ascii_digit)?;
     if start > 8 {

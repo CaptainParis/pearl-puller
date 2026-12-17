@@ -130,9 +130,7 @@ pub struct ApiConfig {
     pub bind: String,
     /// Player UUID -> API password.
     pub users: HashMap<Uuid, String>,
-    /// Password of the `admin` login (the management TUI): it sees the whole
-    /// bot (`GET /status`, all chambers) and may detach, but never pulls.
-    /// Empty turns it off.
+    /// Password of the `admin` login (management TUI).
     pub admin_password: String,
     /// A second listener for the `peer` login only (a hub acting for
     /// players, labels and states only). Must be a Tailscale address

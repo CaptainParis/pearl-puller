@@ -235,14 +235,6 @@ attached, also during pulls.
 Releases tagged `pearl-puller-v*` ship ready-made Linux binaries of this example
 (`pearl_puller-ARCH-linux.tar.gz` with its `.sha256`) for x86_64 and aarch64.
 
-## Combat hooks
-
-`combat.rs` has a `Combat` trait the bot asks before walking, before each click, every tick
-during a job, and when the server says the bot was hit. It answers `Go`, `Pause` or `Abort`.
-The example ships `NoCombat`, which always says go. Put your own in `State::combat`. Paused
-time still counts toward the 30 second click limit and the job deadline, and an abort fails
-the pull.
-
 The example uses an offline-mode account. See the other examples for Microsoft accounts.
 
 ## Credits

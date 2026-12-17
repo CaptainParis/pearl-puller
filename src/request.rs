@@ -62,27 +62,20 @@ pub enum Deny {
 }
 
 impl Deny {
-    /// Stable name for the API.
-    pub fn key(&self) -> &'static str {
+    fn row(&self) -> (&'static str, &'static str, u16) {
         match self {
-            Deny::AlreadyQueued => "already_queued",
-            Deny::QueueFull => "queue_full",
-            Deny::TooManyArmed => "too_many_holds",
-            Deny::TooSoon => "too_soon",
-            Deny::HoldLimit => "hold_limit",
+            Deny::AlreadyQueued => ("already_queued", "already queued", 409),
+            Deny::QueueFull => ("queue_full", "queue full, try later", 503),
+            Deny::TooManyArmed => ("too_many_holds", "too many holds waiting, try later", 503),
+            Deny::TooSoon => ("too_soon", "too soon", 429),
+            Deny::HoldLimit => ("hold_limit", "hold limit", 409),
         }
     }
 }
 
 impl fmt::Display for Deny {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Deny::AlreadyQueued => write!(f, "already queued"),
-            Deny::QueueFull => write!(f, "queue full, try later"),
-            Deny::TooManyArmed => write!(f, "too many holds waiting, try later"),
-            Deny::TooSoon => write!(f, "too soon"),
-            Deny::HoldLimit => write!(f, "hold limit"),
-        }
+        f.write_str(self.row().1)
     }
 }
 
@@ -100,58 +93,41 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    fn row(&self) -> (&'static str, &'static str, u16) {
+        match self {
+            Refusal::NotOnline => ("not_online", "you must be online", 409),
+            Refusal::NoChamber => ("no_chamber", "you own no pearl here", 404),
+            Refusal::OtherWorld => ("other_world", "your pearls are in another world", 404),
+            Refusal::Denied(deny) => deny.row(),
+            Refusal::Busy => ("busy", "busy", 503),
+        }
+    }
+
     /// Stable name for the API.
     pub fn key(&self) -> &'static str {
-        match self {
-            Refusal::NotOnline => "not_online",
-            Refusal::NoChamber => "no_chamber",
-            Refusal::OtherWorld => "other_world",
-            Refusal::Denied(deny) => deny.key(),
-            Refusal::Busy => "busy",
-        }
+        self.row().0
     }
 
     /// The HTTP status the API answers with.
     pub fn status(&self) -> u16 {
-        match self {
-            Refusal::NotOnline | Refusal::Denied(Deny::AlreadyQueued | Deny::HoldLimit) => 409,
-            Refusal::NoChamber | Refusal::OtherWorld => 404,
-            Refusal::Denied(Deny::TooSoon) => 429,
-            Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) | Refusal::Busy => 503,
-        }
+        self.row().2
     }
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Refusal::NotOnline => write!(f, "you must be online"),
-            Refusal::NoChamber => write!(f, "you own no pearl here"),
-            Refusal::OtherWorld => write!(f, "your pearls are in another world"),
-            Refusal::Denied(deny) => deny.fmt(f),
-            Refusal::Busy => write!(f, "busy"),
-        }
+        f.write_str(self.row().1)
     }
 }
 
 /// Queue a pull of `player`'s chamber (the one `pull [label]` picks). The
 /// one path for whispers and the API. Returns the queue position.
-/// Pull requests made while a person is attached to the bot are refused.
-pub fn not_attached(attach_active: bool) -> Result<(), Refusal> {
-    if attach_active {
-        Err(Refusal::Busy)
-    } else {
-        Ok(())
-    }
-}
-
 pub fn request_pull(
     registry: &Registry,
     queue: &mut Queue,
     (player, name): (Uuid, String),
     label: Option<&str>,
     (from, dimension): (BlockPos, Option<&str>),
-    now: Instant,
     hold: Option<Arc<Hold>>,
 ) -> Result<usize, Refusal> {
     // the bot pulls where it stands: chambers elsewhere can't be reached
@@ -170,7 +146,7 @@ pub fn request_pull(
         label: c.label.clone(),
         hold,
     };
-    queue.push(job, now).map_err(Refusal::Denied)
+    queue.push(job).map_err(Refusal::Denied)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,7 +285,7 @@ impl Queue {
     }
 
     /// Queue a job. Returns its 1-based position.
-    pub fn push(&mut self, job: Job, _now: Instant) -> Result<usize, Deny> {
+    pub fn push(&mut self, job: Job) -> Result<usize, Deny> {
         if self.jobs.iter().any(|j| j.uuid == job.uuid) {
             return Err(Deny::AlreadyQueued);
         }
@@ -539,9 +515,9 @@ mod tests {
             hold: Some(Hold::new(t0, w, standby)),
             ..job(n)
         };
-        q.push(job(1), t0).unwrap();
-        q.push(held(2, false), t0).unwrap();
-        q.push(held(3, true), t0).unwrap();
+        q.push(job(1)).unwrap();
+        q.push(held(2, false)).unwrap();
+        q.push(held(3, true)).unwrap();
         assert!(q.take_expired(t0 + secs(119.)).is_empty());
         // one of them was extended: it stays
         let extended = q.find(Uuid::from_u128(3)).unwrap().1.hold.clone().unwrap();
@@ -563,11 +539,10 @@ mod tests {
 
     #[test]
     fn queue_finds_and_removes_one_player() {
-        let t0 = Instant::now();
         let mut q = Queue::new(8);
-        q.push(job(1), t0).unwrap();
-        q.push(job(2), t0).unwrap();
-        q.push(job(3), t0).unwrap();
+        q.push(job(1)).unwrap();
+        q.push(job(2)).unwrap();
+        q.push(job(3)).unwrap();
         assert_eq!(q.find(Uuid::from_u128(2)).map(|(i, _)| i), Some(2));
         assert_eq!(
             q.remove(Uuid::from_u128(2)).map(|j| j.uuid),
@@ -641,12 +616,11 @@ mod tests {
 
     #[test]
     fn queue_is_fifo_and_capped() {
-        let t0 = Instant::now();
         let mut q = Queue::new(2);
-        assert_eq!(q.push(job(1), t0), Ok(1));
-        assert_eq!(q.push(job(1), t0), Err(Deny::AlreadyQueued));
-        assert_eq!(q.push(job(2), t0), Ok(2));
-        assert_eq!(q.push(job(3), t0), Err(Deny::QueueFull));
+        assert_eq!(q.push(job(1)), Ok(1));
+        assert_eq!(q.push(job(1)), Err(Deny::AlreadyQueued));
+        assert_eq!(q.push(job(2)), Ok(2));
+        assert_eq!(q.push(job(3)), Err(Deny::QueueFull));
         assert_eq!(q.pop().unwrap().uuid, Uuid::from_u128(1));
         assert_eq!(q.pop().unwrap().uuid, Uuid::from_u128(2));
         assert_eq!(q.pop(), None);
@@ -660,12 +634,11 @@ mod tests {
     /// No cooldown between pulls: the next request is queued at once.
     #[test]
     fn no_pull_cooldown() {
-        let t0 = Instant::now();
         let mut q = Queue::new(8);
-        q.push(job(1), t0).unwrap();
-        assert_eq!(q.push(job(1), t0), Err(Deny::AlreadyQueued));
+        q.push(job(1)).unwrap();
+        assert_eq!(q.push(job(1)), Err(Deny::AlreadyQueued));
         q.pop();
-        assert_eq!(q.push(job(1), t0), Ok(1));
+        assert_eq!(q.push(job(1)), Ok(1));
     }
 
     /// One reply of a kind per cooldown per player, then nothing until it's
@@ -716,31 +689,29 @@ mod tests {
             dimension: None,
             removed_at: None,
         });
-        let t0 = Instant::now();
         let mut q = Queue::new(1);
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&registry, &mut q, other_req.clone(), None, (from, None), t0, None);
+        let r = request_pull(&registry, &mut q, other_req.clone(), None, (from, None), None);
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
-            request_pull(&registry, &mut q, me_req.clone(), None, (from, None), t0, None),
+            request_pull(&registry, &mut q, me_req.clone(), None, (from, None), None),
             Ok(1)
         );
         assert!(q.contains(me) && q.len() == 1);
-        let again = request_pull(&registry, &mut q, me_req.clone(), None, (from, None), t0, None);
+        let again = request_pull(&registry, &mut q, me_req.clone(), None, (from, None), None);
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let soon = t0 + secs(1.);
-        let at_once = request_pull(&registry, &mut q, me_req, None, (from, None), soon, None);
+        let at_once = request_pull(&registry, &mut q, me_req, None, (from, None), None);
         assert_eq!(at_once, Ok(1), "no cooldown between pulls");
         q.pop();
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
         assert_eq!(Refusal::NotOnline.status(), 409);
         // a label from someone with no chambers: none here; from an owner
         // whose chambers have other labels (and someone else's has it): theirs
-        let none = request_pull(&registry, &mut q, other_req, Some("base"), (from, None), t0, None);
+        let none = request_pull(&registry, &mut q, other_req, Some("base"), (from, None), None);
         assert_eq!(none, Err(Refusal::NoChamber));
         registry.upsert(Chamber {
             pos: BlockPos::new(9, 64, 0),
@@ -753,9 +724,8 @@ mod tests {
             removed_at: None,
         });
         let me_req = (me, "me".to_owned());
-        let later = t0 + secs(60.);
         let label = Some("base");
-        let named = request_pull(&registry, &mut q, me_req, label, (from, None), later, None);
+        let named = request_pull(&registry, &mut q, me_req, label, (from, None), None);
         assert_eq!(named, Ok(1));
         assert_eq!(q.last().map(|j| j.trapdoor.x), Some(0));
         // chambers only in another world: a refusal of its own
@@ -766,7 +736,7 @@ mod tests {
         c.dimension = Some("minecraft:overworld".into());
         elsewhere.upsert(c);
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&elsewhere, &mut q, me_req, None, (from, end), t0, None);
+        let r = request_pull(&elsewhere, &mut q, me_req, None, (from, end), None);
         assert_eq!(r, Err(Refusal::OtherWorld));
         assert_eq!(r.unwrap_err().status(), 404);
     }
