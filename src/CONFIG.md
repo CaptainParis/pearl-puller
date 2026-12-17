@@ -127,7 +127,7 @@ with a warning at startup.
   the tab list. ZenithProxy's Pearl+ plugin does the same. Off by default, because a server
   or plugin message, a nickname or a chat bridge showing `<Name>` passes as that player
   (who can still only load their own pearls). Use it only where public chat isn't signed
-  and names can't be changed. dripleaf-setup turns it on for bots that had Pearl+.
+  and names can't be changed.
 - `strict` (default `false`): words after `word [label]` are ignored, by whisper and in
   public, so players can add random text to get past a repeated-message filter:
   `load crew xk3j9` pulls with the label `crew`, as Pearl+ does. In public chat `load it up`

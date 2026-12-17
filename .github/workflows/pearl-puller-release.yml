@@ -1,12 +1,10 @@
 # Builds the pearl_puller example for Linux (x86_64, aarch64) when a
-# pearl-puller-v* tag is pushed, and attaches it to the GitHub release.
-# vps/dripleaf_setup.py and its updater download these
-# (pearl_puller-ARCH-linux.tar.gz and its .sha256) instead of building on
-# the VPS.
+# pearl-puller-v* tag is pushed, and attaches it to the GitHub release
+# (pearl_puller-ARCH-linux.tar.gz and its .sha256).
 #
 # The release starts as a draft and is published only after every build
-# uploaded its files: the updater skips drafts, so it never sees a release
-# without the program in it. A failed build leaves the draft for a rerun.
+# uploaded its files, so a published release always has the program in it.
+# A failed build leaves the draft for a rerun.
 name: pearl_puller release
 
 on:
@@ -29,7 +27,7 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
               --title "$GITHUB_REF_NAME" \
-              --notes "pearl_puller for Linux (x86_64 and aarch64, glibc 2.35+). Install or update with dripleaf-setup; see azalea/examples/pearl_puller/README.md."
+              --notes "pearl_puller for Linux (x86_64 and aarch64, glibc 2.35+)."
 
   build:
     needs: draft

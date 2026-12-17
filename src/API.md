@@ -1,6 +1,6 @@
 # pearl_puller API
 
-HTTP API, hub and webhooks for [pearl_puller](README.md).
+HTTP API and webhooks for [pearl_puller](README.md).
 
 ## HTTP API
 
@@ -74,9 +74,8 @@ errors: `bad_request`, `bad_label`, `bad_name`, `bad_text`, `slow_down`, `not_wh
 Players and peers never get coordinates. Chambers are labels only. Only the admin login sees
 positions.
 
-With `api.admin_password` set, the user name `admin` with that password is the admin login
-(the [admin screen](README.md#the-admin-screen) uses it). It sees the whole bot and never pulls,
-arms, holds or cancels (403). A player named `admin` logs in with their UUID. The API can run
+With `api.admin_password` set, the user name `admin` with that password is the admin login.
+It sees the whole bot and never pulls, arms, holds or cancels (403). A player named `admin` logs in with their UUID. The API can run
 with only an admin and no `users`.
 
 ```sh
@@ -114,7 +113,7 @@ time, 8 from one address.
 **No browser may use the API.** A request with an `Origin` header or any `Sec-Fetch-*`
 header gets a bare 403 before its login is checked, so a web page you visit can't make your
 browser pull, arm or cancel through the bot (no cross-site requests, no DNS rebinding).
-curl, scripts, the client mod and the hub don't send those headers. Every answer is JSON, errors
+curl, scripts and the client mod don't send those headers. Every answer is JSON, errors
 too (`{"result":"failed","reason":"unauthorized","message":"Unauthorized"}` for a bare 401),
 with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
@@ -123,65 +122,16 @@ address. `"allow_public_bind": true` lifts that, only for a TLS reverse proxy in
 it. Behind a reverse proxy every client shares the proxy's IP, so the failed-login lockout
 locks them all out together.
 
+## Peer listener
 
-## Hub
-
-The hub puts many bots behind one endpoint.
-
-Run `sudo dripleaf-setup --hub` on each VPS (Tailscale must be up). Every bot gets a second
-listener, `api.peer_bind`, on the VPS's Tailscale address (100.x; the config refuses any
-other) with a random `api.peer_password`. That listener takes only the `peer` login, and the
-`peer` login works nowhere else. The command writes `/opt/dripleaf/hub-peers.json`. It is
-secret; copy it over SSH only.
-
-On the VPS that runs the hub, run `sudo dripleaf-setup --hub --peers other-vps.json`. That
-VPS needs no bots of its own, and needs systemd 247 or newer. Peers are named `HOST.BOT`,
-with the host part shortened to keep the name within 32 characters.
-
-The hub (`vps/dripleaf_hub.py`, standard library, `dripleaf-hub.service`) runs as its own
-throwaway user (`DynamicUser`, config passed by systemd, the bots' folder hidden) and
-listens on 127.0.0.1:8098. Give players HTTPS with `sudo tailscale funnel --bg 8098`.
-
-Players log in with their Minecraft account, the same check a server does:
-
-```sh
-POST /auth/start  {"name":"Notch"}                 # {"nonce":"<32 hex>"}, one use, 60 s
-# client: serverId = mcHexDigest(sha1("dripleaf-hub|" + nonce)), then a
-# Mojang session join with that serverId (the token stays with Mojang)
-POST /auth/finish {"name":"Notch","nonce":...}     # {"token":...,"uuid":...,"expires_in":3600}
-GET  /pearls   Authorization: Bearer TOKEN   # {"pearls":[{bot,server,label,seen_at,online}],"unreachable":0}
-POST /pull     {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"queued","place":1}
-POST /arm      {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"armed","place":1,"expires_in":120}
-POST /standby  {"bot":"vps1.zenbot","label":"base"}   # 202 {"result":"standby","place":1,"expires_in":120}
-POST /cancel   {}                                     # 200 {"result":"cancelled"}
-GET  /status   # {"pulls":[{bot,kind,label,state,reason,expires_in,updated}]}
-```
-
-`mcHexDigest` is how Minecraft prints a server id: the SHA-1 read as a signed number in hex
-(Java's `new BigInteger(digest).toString(16)`, a `-` in front when negative, no leading
-zeros). The hub never picks the server id itself, so a hub run by someone else can't hand
-your client a real server's login to pass on. `name` in `/auth/start` is optional. If given,
-the nonce works only for that name.
-
-`bot` may be left out. `/pull` and `/cancel` then go to the bot holding your armed pull or
-standby (as its `/status` says). Otherwise the request goes to the one bot with a chamber of
-yours by that label (409 `say which bot` if several have one). Extending, firing and
-cancelling work through the hub as described under [HTTP API](#http-api).
-
-The hub:
-
-- passes on only these fields, never coordinates;
-- keeps only token hashes and logs paths without queries;
-- rate-limits per IP (logins 10/min, reads 120/min, logins 600/min in all) and per player
-  (pulls, arms, standbys and cancels 6/min);
-- caps connections (32 in all, 8 from one non-loopback address);
-- closes any request still open after 20 s;
-- refuses browsers (any `Origin` or `Sec-Fetch-*` header: 403) like the bot.
-
-Peer API (what the hub calls; `peer` login, peer listener only): `GET /info`,
-`GET /status?player=UUID`, `GET /chambers?player=UUID`, `POST /pull?player=UUID&label=L`,
-`POST /arm?player=UUID&name=NAME&label=L`, `POST /standby?player=UUID&name=NAME&label=L`,
-`POST /cancel?player=UUID`. The whitelist still applies. Requests answer at once (202).
+With `api.peer_bind` set, the bot opens a second listener on a Tailscale address
+(`100.64.0.0/10` only; the config refuses any other) using `api.peer_password` (at least 16
+characters). That listener takes only the `peer` login, and the `peer` login works nowhere
+else. Peer requests name the player by UUID: `GET /info`, `GET /status?player=UUID`,
+`GET /chambers?player=UUID`, `POST /pull?player=UUID&label=L`,
+`POST /arm?player=UUID&name=NAME&label=L`, `POST /standby?player=UUID&name=NAME&label=L` and
+`POST /cancel?player=UUID`. The whitelist still applies, and peer requests answer at once
+(202 for a pull, arm or standby).
 
 ## Webhooks
 
