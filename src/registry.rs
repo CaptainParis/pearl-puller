@@ -133,10 +133,14 @@ impl Registry {
     pub fn upsert(&mut self, mut c: Chamber) -> bool {
         // the same pearl saved under another trapdoor (the chamber got a
         // second trapdoor since) is this chamber now
-        let before = self.chambers.len();
-        self.chambers
-            .retain(|old| old.pearl_uuid != c.pearl_uuid || old.trapdoor == c.trapdoor);
-        self.dirty |= self.chambers.len() != before;
+        if let Some(i) = self
+            .chambers
+            .iter()
+            .position(|old| old.pearl_uuid == c.pearl_uuid && old.trapdoor != c.trapdoor)
+        {
+            self.chambers.remove(i);
+            self.dirty = true;
+        }
         let dimension = c.dimension.clone();
         match self
             .chambers
@@ -212,13 +216,17 @@ impl Registry {
         pearl: Uuid,
         pos: BlockPos,
     ) -> Option<Uuid> {
-        if self.chambers.iter().any(|c| c.pearl_uuid == pearl) {
-            return None;
+        let mut target = None;
+        for (i, c) in self.chambers.iter().enumerate() {
+            if c.pearl_uuid == pearl {
+                return None;
+            }
+            if target.is_none() && c.is_at(trapdoor, dimension) && c.pearl_uuid.is_nil()
+            {
+                target = Some(i);
+            }
         }
-        let c = self
-            .chambers
-            .iter_mut()
-            .find(|c| c.is_at(trapdoor, dimension) && c.pearl_uuid.is_nil())?;
+        let c = &mut self.chambers[target?];
         c.pearl_uuid = pearl;
         c.pos = pos;
         self.dirty = true;
@@ -247,7 +255,7 @@ impl Registry {
 
     /// The pearl is back in view, so an unconfirmed removal was not the end.
     pub fn pearl_seen(&mut self, pearl: Uuid) {
-        for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
+        if let Some(c) = self.chambers.iter_mut().find(|c| c.pearl_uuid == pearl) {
             c.removed_at = None;
         }
     }
@@ -255,10 +263,10 @@ impl Registry {
     /// The server sent `RemoveEntities` for this pearl. Only counts if the
     /// bot is near its chamber; [`Self::sweep`] decides later.
     pub fn pearl_removed(&mut self, pearl: Uuid, tick: u64, near: impl Fn(&Chamber) -> bool) {
-        for c in self.chambers.iter_mut().filter(|c| c.pearl_uuid == pearl) {
-            if near(c) {
-                c.removed_at.get_or_insert(tick);
-            }
+        if let Some(c) = self.chambers.iter_mut().find(|c| c.pearl_uuid == pearl)
+            && near(c)
+        {
+            c.removed_at.get_or_insert(tick);
         }
     }
 
@@ -307,12 +315,7 @@ impl Registry {
         from: BlockPos,
         dimension: Option<&str>,
     ) -> Option<Chamber> {
-        let c = self.choose(owner, label, from, dimension)?;
-        let (trapdoor, dimension) = (c.trapdoor, c.dimension.clone());
-        let i = self
-            .chambers
-            .iter()
-            .position(|c| c.trapdoor == trapdoor && c.dimension == dimension)?;
+        let i = self.choose_idx(owner, label, from, dimension)?;
         self.dirty = true;
         Some(self.chambers.remove(i))
     }
@@ -327,7 +330,18 @@ impl Registry {
         from: BlockPos,
         dimension: Option<&str>,
     ) -> Option<&Chamber> {
-        let label_ok = |c: &&Chamber| {
+        self.choose_idx(owner, label, from, dimension)
+            .map(|i| &self.chambers[i])
+    }
+
+    fn choose_idx(
+        &self,
+        owner: Uuid,
+        label: Option<&str>,
+        from: BlockPos,
+        dimension: Option<&str>,
+    ) -> Option<usize> {
+        let label_ok = |c: &Chamber| {
             label.is_none_or(|want| {
                 c.label
                     .as_deref()
@@ -336,9 +350,10 @@ impl Registry {
         };
         self.chambers
             .iter()
-            .filter(|c| c.owner == owner && c.in_dimension(dimension))
-            .filter(label_ok)
-            .min_by_key(|c| dist2(c.trapdoor, from))
+            .enumerate()
+            .filter(|(_, c)| c.owner == owner && c.in_dimension(dimension) && label_ok(c))
+            .min_by_key(|(_, c)| dist2(c.trapdoor, from))
+            .map(|(i, _)| i)
     }
 
     /// Chamber a pull picks: `choose`, falling back to nearest for an unknown label.
@@ -879,6 +894,19 @@ mod tests {
         assert_eq!(r.forget(me, Some("far"), origin, None).unwrap().trapdoor.x, 9);
         assert_eq!(r.forget(me, None, origin, None).unwrap().trapdoor.x, 5);
         assert!(r.forget(me, None, origin, None).is_none());
+        assert_eq!(r.chambers.len(), 1);
+        assert_eq!(r.chambers[0].owner, other);
+    }
+
+    #[test]
+    fn forget_ignores_another_owners_chamber_at_the_same_trapdoor() {
+        let mut r = registry("forget_dup");
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        r.chambers.push(chamber(0, 2, 100));
+        r.chambers.push(chamber(0, 1, 101));
+        let origin = BlockPos::new(0, 64, 0);
+        let gone = r.forget(me, None, origin, None).unwrap();
+        assert_eq!((gone.owner, gone.pearl_uuid), (me, Uuid::from_u128(101)));
         assert_eq!(r.chambers.len(), 1);
         assert_eq!(r.chambers[0].owner, other);
     }

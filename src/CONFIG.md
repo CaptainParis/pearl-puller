@@ -188,7 +188,7 @@ with a warning at startup.
 
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from `messages.reasons`:
   `owner_offline`, `unreachable`, `pearl_missing`, `disconnected`, `flipped`, `no_change`,
-  `stuck`, `combat`, `owner_left`, `attached`, `expired`, `standby_expired` (a standby nobody fired), `cancelled` (a cancel
+  `stuck`, `owner_left`, `attached`, `expired`, `standby_expired` (a standby nobody fired), `cancelled` (a cancel
   isn't whispered, since you asked for it). The HTTP API and webhooks ignore `messages` and
   use the default English text in `message`. Scripts should go by the `reason` keys, not
   this text.

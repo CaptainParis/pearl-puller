@@ -559,22 +559,24 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Chat(chat) => {
             let mut text = chat.message().to_string();
             let queue_position = is_server_line(&chat, &text);
-            let mut inner = state.inner.lock();
+            let now = unix_now();
             if let Some(position) = queue_position {
-                inner
+                state
+                    .inner
+                    .lock()
                     .session
                     .on_text_with(&text, std::time::Instant::now(), position);
             }
+            on_chat(&bot, &state, &chat, &text);
             // a server may send huge system messages: keep the start
             text.truncate(text.floor_char_boundary(CHAT_LINE_BYTES));
+            let mut inner = state.inner.lock();
             inner.chat_seq += 1;
             let seq = inner.chat_seq;
-            inner.chat_log.push_back((seq, unix_now(), text));
+            inner.chat_log.push_back((seq, now, text));
             if inner.chat_log.len() > CHAT_LOG_LINES {
                 inner.chat_log.pop_front();
             }
-            drop(inner);
-            on_chat(&bot, &state, &chat);
         }
         _ => {}
     }
@@ -643,9 +645,15 @@ fn player_uuid(bot: &Client, id: i32) -> Option<Uuid> {
 }
 
 fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
-    let new_world = {
-        let mut server = state.server.lock();
-        server.on_packet(packet)
+    let new_world = match packet {
+        ClientboundGamePacket::Login(_)
+        | ClientboundGamePacket::Respawn(_)
+        | ClientboundGamePacket::SetTime(_)
+        | ClientboundGamePacket::BlockChangedAck(_)
+        | ClientboundGamePacket::BlockUpdate(_)
+        | ClientboundGamePacket::SectionBlocksUpdate(_)
+        | ClientboundGamePacket::RemoveEntities(_) => state.server.lock().on_packet(packet),
+        _ => false,
     };
     let text = match packet {
         ClientboundGamePacket::TabList(p) => Some(p.header.to_string()),
@@ -744,13 +752,19 @@ fn on_tick(bot: &Client, state: &State) {
         let dimension = eligible
             .then(|| bot.world_name().ok().map(|w| w.to_string()))
             .flatten();
+        let need_online = dimension.as_deref().is_some_and(|dim| {
+            inner.registry.chambers.iter().any(|c| {
+                c.removed_at.is_some()
+                    && c.dimension.as_deref().unwrap_or(registry::DEFAULT_DIMENSION) == dim
+            })
+        });
         let online: HashSet<Uuid> = bot
             .component::<azalea::local_player::TabList>()
             .map(|tab| {
                 remember_names(&mut inner.known_names, &state.cfg.api.users, |u| {
                     tab.get(&u).map(|e| e.profile.name.as_str())
                 });
-                if eligible {
+                if need_online {
                     tab.keys().copied().collect()
                 } else {
                     HashSet::new()
@@ -1222,17 +1236,16 @@ fn throttled_once(key: &str) -> bool {
     true
 }
 
-fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
+fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     let words = &state.cfg.chat.commands;
     let strict = state.cfg.chat.strict;
     let (name, content, public) = chat::split(chat);
-    let (Some(name), content) = (name, content) else {
-        let text = chat.content();
+    let Some(name) = name else {
         if matches!(chat, ChatPacket::System(_))
-            && unknown_whisper(&text, words)
+            && unknown_whisper(&content, words)
             && throttled_once("unknown format")
         {
-            let start: String = text.chars().take(80).collect();
+            let start: String = content.chars().take(80).collect();
             println!("ignored a whisper in a format I don't know: {start}");
         }
         return;
@@ -1272,7 +1285,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket) {
     // "<Name> text" line counts, the name looked up in the tab list
     let system_public = public && !matches!(chat, ChatPacket::Player(_));
     if system_public
-        && state.cfg.chat.system_sender(&chat.message().to_string()) != Some(name.as_str())
+        && state.cfg.chat.system_sender(text) != Some(name.as_str())
     {
         log_ignored(
             &name,
@@ -1459,11 +1472,12 @@ fn remember_names<'a>(
 ) {
     for &u in users.keys() {
         let Some(name) = name_of(u) else { continue };
-        let key = name.to_ascii_lowercase();
-        if known.get(&key) != Some(&u) {
-            known.retain(|_, v| *v != u);
-            known.insert(key, u);
+        if known.iter().any(|(k, v)| *v == u && k.eq_ignore_ascii_case(name)) {
+            continue;
         }
+        let key = name.to_ascii_lowercase();
+        known.retain(|_, v| *v != u);
+        known.insert(key, u);
     }
 }
 

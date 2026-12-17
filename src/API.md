@@ -60,7 +60,7 @@ make 12 pulls, arms, standbys and cancels a minute in all
 `pull.kind` in `/status` is `pull`, `arm` or `standby`. `pull.state` is `queued`, `walking`,
 `ready` (at the chamber; an armed pull waits here), `pulling`, `pulled`, `failed` (with a
 `reason`: `owner_offline`, `unreachable`, `pearl_missing`, `disconnected`, `flipped`,
-`no_change`, `stuck`, `combat`, `owner_left`, `attached`, `cancelled`) or `expired`.
+`no_change`, `stuck`, `owner_left`, `attached`, `cancelled`) or `expired`.
 `message` is the reason in words. `last_failure` and `last_failure_message` are the player's
 last failed pull.
 

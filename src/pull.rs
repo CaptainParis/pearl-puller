@@ -77,9 +77,6 @@ pub enum Reason {
     NoChange,
     /// The server didn't answer in time.
     Stuck,
-    /// Kept for the config message key.
-    #[allow(dead_code)]
-    Combat,
     /// The pearl went, but so did its owner: a logout, not our pull.
     OwnerLeft,
     /// A person attached to the bot and took control.
@@ -136,7 +133,6 @@ impl Reason {
             Reason::Flipped => "flipped",
             Reason::NoChange => "no_change",
             Reason::Stuck => "stuck",
-            Reason::Combat => "combat",
             Reason::OwnerLeft => "owner_left",
             Reason::Attached => "attached",
             Reason::Expired => "expired",
@@ -163,7 +159,6 @@ impl Outcome {
                 Reason::Flipped => "failed: trapdoor flipped, pearl didn't go",
                 Reason::NoChange => "failed: trapdoor didn't respond, ask an admin",
                 Reason::Stuck => "failed: server didn't answer in time",
-                Reason::Combat => "failed: stopped for a fight",
                 Reason::OwnerLeft => "failed: you left",
                 Reason::Attached => "failed: bot is being controlled",
                 Reason::Expired => "failed: you didn't rejoin in time",
@@ -426,7 +421,9 @@ impl ServerView {
                 }
             }
             ClientboundGamePacket::SectionBlocksUpdate(p) => {
-                if let Some(w) = watch {
+                if let Some(w) = watch
+                    .filter(|w| azalea::core::position::ChunkSectionPos::from(w.trapdoor) == p.section_pos)
+                {
                     for s in p
                         .states
                         .iter()

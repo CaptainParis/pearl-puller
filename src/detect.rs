@@ -55,6 +55,7 @@ pub struct Tracker {
     /// nothing.
     loose_ids: HashSet<i32>,
     pending_ids: HashSet<i32>,
+    next_scan: u64,
 }
 
 impl Tracker {
@@ -95,6 +96,7 @@ impl Tracker {
         }
         self.count(id, &pearl, true);
         self.pearls.insert(id, pearl);
+        self.next_scan = self.next_scan.min(tick.saturating_add(SETTLE_TICKS));
         true
     }
 
@@ -128,6 +130,7 @@ impl Tracker {
         self.pearls.clear();
         self.loose_ids.clear();
         self.pending_ids.clear();
+        self.next_scan = 0;
     }
 
     #[cfg(test)]
@@ -170,26 +173,41 @@ impl Tracker {
     pub fn take_settled(&mut self, tick: u64) -> Vec<(i32, Uuid)> {
         let mut out = Vec::new();
         // only a pearl with no trapdoor yet can be due
-        if self.loose_ids.is_empty() {
+        if self.loose_ids.is_empty() || tick < self.next_scan {
             return out;
         }
+        let mut next = u64::MAX;
         for &id in &self.loose_ids {
             let Some(pearl) = self.pearls.get_mut(&id) else {
                 continue;
             };
             let age = tick.saturating_sub(pearl.first_seen);
+            if age > SETTLE_GIVE_UP_TICKS {
+                continue;
+            }
+            let pending = matches!(pearl.owner, Owner::Pending(_));
             let due = pearl
                 .last_try
                 .is_none_or(|t| tick >= t + SETTLE_RETRY_TICKS);
             if (SETTLE_TICKS..=SETTLE_GIVE_UP_TICKS).contains(&age)
                 && due
                 && pearl.trapdoor.is_none()
-                && !matches!(pearl.owner, Owner::Pending(_))
+                && !pending
             {
                 pearl.last_try = Some(tick);
                 out.push((id, pearl.uuid));
+                next = next.min(tick.saturating_add(SETTLE_RETRY_TICKS));
+            } else if pending && age >= SETTLE_TICKS {
+                next = next.min(tick.saturating_add(1));
+            } else {
+                let settle_due = pearl.first_seen.saturating_add(SETTLE_TICKS);
+                let due_at = pearl.last_try.map_or(settle_due, |t| {
+                    t.saturating_add(SETTLE_RETRY_TICKS).max(settle_due)
+                });
+                next = next.min(due_at);
             }
         }
+        self.next_scan = next;
         out
     }
 

@@ -293,7 +293,8 @@ impl ChatConfig {
         let room = MAX_CHAT.saturating_sub(tag.chars().count());
         let mut out = String::with_capacity(MAX_CHAT);
         push_truncated(&mut out, text, room);
-        out.push_str(&tag);
+        let room = MAX_CHAT.saturating_sub(out.chars().count());
+        push_truncated(&mut out, &tag, room);
         out
     }
 
@@ -323,23 +324,22 @@ impl ChatConfig {
         };
         let (pre, post) = format.split_once("{message}").unwrap_or((format, ""));
         let mut out = String::with_capacity(MAX_CHAT);
+        let mut room = MAX_CHAT.saturating_sub(tag.chars().count());
         for (i, seg) in pre.split("{player}").enumerate() {
             if i > 0 {
-                out.push_str(player);
+                room -= push_truncated(&mut out, player, room);
             }
-            out.push_str(seg);
+            room -= push_truncated(&mut out, seg, room);
         }
-        let head = out.chars().count();
-        let room = MAX_CHAT.saturating_sub(head + tag.chars().count());
-        let taken = push_truncated(&mut out, text, room);
-        let mut left = room - taken;
+        room -= push_truncated(&mut out, text, room);
         for (i, seg) in post.split("{player}").enumerate() {
             if i > 0 {
-                left -= push_truncated(&mut out, player, left);
+                room -= push_truncated(&mut out, player, room);
             }
-            left -= push_truncated(&mut out, seg, left);
+            room -= push_truncated(&mut out, seg, room);
         }
-        out.push_str(&tag);
+        let room = MAX_CHAT.saturating_sub(out.chars().count());
+        push_truncated(&mut out, &tag, room);
         out
     }
 }
@@ -511,5 +511,20 @@ mod tests {
         let line = c.line("8th", &"x".repeat(400), true);
         assert_eq!(line.chars().count(), MAX_CHAT);
         assert!(line.ends_with(']'), "the tag survives the cut");
+    }
+
+    #[test]
+    fn over_long_templates_still_fit_one_message() {
+        let mut c = ChatConfig::default();
+        c.public_format = format!("{}{{player}} {{message}}", "x".repeat(300));
+        assert!(c.line("8th", "hi", true).chars().count() <= MAX_CHAT);
+        c.public_format = "{player}{player}{player}{player}{message}".into();
+        assert!(c.line(&"p".repeat(200), "hi", true).chars().count() <= MAX_CHAT);
+        c.whisper_format = format!("/msg {{player}} {}", "y".repeat(300)) + "{message}";
+        assert!(c.line("8th", "hi", false).chars().count() <= MAX_CHAT);
+        c.anti_spam.enabled = true;
+        c.anti_spam.format = format!("{}[{{}}]", "z".repeat(300));
+        assert!(c.line("8th", "hi", true).chars().count() <= MAX_CHAT);
+        assert!(c.announce("hi").chars().count() <= MAX_CHAT);
     }
 }

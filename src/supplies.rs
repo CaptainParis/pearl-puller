@@ -163,22 +163,9 @@ pub fn pearls(bot: &Client) -> u32 {
     with_inventory(bot, |m| count(m, is_pearl))
 }
 
-/// Pearls and food carried, in one pass.
+/// Pearls and food carried.
 pub fn counts(bot: &Client) -> (u32, u32) {
-    with_inventory(bot, |m| {
-        let (mut pearls, mut food) = (0, 0);
-        for i in INVENTORY {
-            let Some(s) = m.slot(i) else { continue };
-            let n = s.count().max(0) as u32;
-            if is_pearl(s) {
-                pearls += n;
-            }
-            if is_food(s) {
-                food += n;
-            }
-        }
-        (pearls, food)
-    })
+    with_inventory(bot, |m| (count(m, is_pearl), count(m, is_food)))
 }
 
 /// Whether the bot should eat now and has something to eat.
