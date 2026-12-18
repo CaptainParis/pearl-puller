@@ -1,4 +1,4 @@
-# Builds the pearl_puller example for Linux (x86_64, aarch64) when a
+# Builds pearl_puller for Linux (x86_64, aarch64) when a
 # pearl-puller-v* tag is pushed, and attaches it to the GitHub release
 # (pearl_puller-ARCH-linux.tar.gz and its .sha256).
 #
@@ -26,7 +26,7 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-              --title "$GITHUB_REF_NAME" \
+              --title "Pearl puller $GITHUB_REF_NAME" \
               --notes "pearl_puller for Linux (x86_64 and aarch64, glibc 2.35+)."
 
   build:
@@ -43,16 +43,16 @@ jobs:
       - uses: actions/checkout@v4
       # rust-toolchain.toml pins the nightly; rustup installs it here
       - name: Build
-        run: cargo build --profile dist --locked -p azalea --example pearl_puller
+        run: cargo build --profile dist --locked
       - name: Check that it runs
         run: |
-          out=$(target/dist/examples/pearl_puller --check /nonexistent/probe.json 2>&1 || true)
+          out=$(target/dist/pearl_puller --check /nonexistent/probe.json 2>&1 || true)
           echo "$out"
           if echo "$out" | grep -qE 'GLIBC|error while loading'; then exit 1; fi
       - name: Package
         run: |
           name=pearl_puller-${{ matrix.arch }}-linux.tar.gz
-          tar -C target/dist/examples -czf "$name" pearl_puller
+          tar -C target/dist -czf "$name" pearl_puller
           sha256sum "$name" | cut -d' ' -f1 > "$name.sha256"
       - name: Upload
         env:

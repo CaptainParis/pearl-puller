@@ -1,7 +1,7 @@
 //! A bot that pulls ender pearls out of stasis chambers when their owners
-//! ask, so they teleport back. See `README.md` in this directory.
+//! ask, so they teleport back. See `README.md` in the repository root.
 //!
-//! Run with `cargo run --example pearl_puller -- [config.json]`.
+//! Run with `cargo run --release -- [config.json]`.
 
 mod api;
 mod bot_api;

@@ -384,8 +384,10 @@ mod tests {
         let mut c = ChatConfig::default();
         c.commands.pull = vec!["two words".into()];
         assert!(c.check().is_err());
-        let mut c = ChatConfig::default();
-        c.public_format = "{player}".into();
+        let c = ChatConfig {
+            public_format: "{player}".into(),
+            ..Default::default()
+        };
         assert!(c.check().is_err());
         let mut c = ChatConfig::default();
         c.messages.pulled_public = " /kill".into();
@@ -400,8 +402,10 @@ mod tests {
         assert_eq!(c.announce("Member of divinity has been pulled!"), "Member of divinity has been pulled!");
         c.anti_spam.enabled = true;
         assert_eq!(c.announce(&"x".repeat(300)).chars().count(), MAX_CHAT);
-        let mut c = ChatConfig::default();
-        c.whisper_format = "msg {player} {message}".into();
+        let mut c = ChatConfig {
+            whisper_format: "msg {player} {message}".into(),
+            ..Default::default()
+        };
         assert!(c.check().is_err(), "not a command");
         c.whisper_format = "/msg {message}".into();
         assert!(c.check().is_err(), "no player");
@@ -515,8 +519,10 @@ mod tests {
 
     #[test]
     fn over_long_templates_still_fit_one_message() {
-        let mut c = ChatConfig::default();
-        c.public_format = format!("{}{{player}} {{message}}", "x".repeat(300));
+        let mut c = ChatConfig {
+            public_format: format!("{}{{player}} {{message}}", "x".repeat(300)),
+            ..Default::default()
+        };
         assert!(c.line("8th", "hi", true).chars().count() <= MAX_CHAT);
         c.public_format = "{player}{player}{player}{player}{message}".into();
         assert!(c.line(&"p".repeat(200), "hi", true).chars().count() <= MAX_CHAT);

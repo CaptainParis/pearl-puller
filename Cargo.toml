@@ -1,0 +1,54 @@
+[package]
+name = "pearl_puller"
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+resolver = "3"
+
+[[bin]]
+name = "pearl_puller"
+path = "src/main.rs"
+
+[dependencies]
+azalea = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+azalea-attach = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+azalea-inventory = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+azalea-registry = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+base64 = "0.23.1"
+eyre = "0.6.14"
+parking_lot = "0.12.5"
+png = "0.17"
+rand = "0.10.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+uuid = { version = "1.28.0", features = ["serde"] }
+
+[patch.crates-io]
+simdnbt = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs_dep)'] }
+
+[lints.clippy]
+str_to_string = "warn"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
+
+[profile.dev.package.azalea-crypto]
+opt-level = 3
+[profile.dev.package.cfb8]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3

@@ -1098,14 +1098,15 @@ mod tests {
     }
 
     fn watching() -> ServerView {
-        let mut s = ServerView::default();
-        s.watch = Some(Watch {
-            trapdoor: BlockPos::new(0, 65, 0),
-            pearl: MinecraftEntityId(42),
-            state: None,
-            pearl_removed: false,
-        });
-        s
+        ServerView {
+            watch: Some(Watch {
+                trapdoor: BlockPos::new(0, 65, 0),
+                pearl: MinecraftEntityId(42),
+                state: None,
+                pearl_removed: false,
+            }),
+            ..Default::default()
+        }
     }
 
     fn remove(ids: &[i32]) -> ClientboundGamePacket {

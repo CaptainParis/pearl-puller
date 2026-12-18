@@ -3,8 +3,10 @@
 A bot that waits next to your stasis chambers and pulls your ender pearl when you ask, so
 you teleport back to it from anywhere.
 
+Built on [Dripleaf](https://github.com/CaptainParis/dripleaf).
+
 ```sh
-cargo run --example pearl_puller -- config.json
+cargo run --release -- config.json
 ```
 
 ## Using it
@@ -111,7 +113,7 @@ loopback or a Tailscale address.
 
 ## Attach
 
-With an `attach` section the bot runs an [`azalea-attach`](../../../azalea-attach) listener.
+With an `attach` section the bot runs an [`azalea-attach`](https://github.com/CaptainParis/dripleaf) listener.
 A vanilla 1.21.4 client can connect to it, take the bot over without the server seeing a
 reconnect, and hand it back by disconnecting.
 
@@ -232,10 +234,10 @@ attached, also during pulls.
 
 ## Releases
 
-Releases tagged `pearl-puller-v*` ship ready-made Linux binaries of this example
+Releases tagged `pearl-puller-v*` ship ready-made Linux binaries
 (`pearl_puller-ARCH-linux.tar.gz` with its `.sha256`) for x86_64 and aarch64.
 
-The example uses an offline-mode account. See the other examples for Microsoft accounts.
+It uses an offline-mode account by default; see [CONFIG.md](CONFIG.md) for Microsoft accounts.
 
 ## Credits
 

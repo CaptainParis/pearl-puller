@@ -317,9 +317,11 @@ fn pearlplus_trailing_text_is_ignored_unless_strict() {
     // Pearl+ takes "load crew xk3j9" by whisper and in public chat (what
     // players add to get past 2b2t's repeated-message filter). So do we,
     // unless `chat.strict` is on.
-    let mut cfg = chat::ChatConfig::default();
-    cfg.public_commands = true;
-    cfg.public_system_chat = true;
+    let mut cfg = chat::ChatConfig {
+        public_commands: true,
+        public_system_chat: true,
+        ..Default::default()
+    };
     let lines = [
         "Bob whispers: load Spawn xk3j9",
         "Bob whispers: load Spawn random trailing noise",
@@ -378,9 +380,11 @@ fn pearlplus_public_forms_need_the_switches() {
 
 #[test]
 fn pearlplus_has_no_public_label_or_forget_and_no_yes_no() {
-    let mut cfg = chat::ChatConfig::default();
-    cfg.public_commands = true;
-    cfg.public_system_chat = true;
+    let cfg = chat::ChatConfig {
+        public_commands: true,
+        public_system_chat: true,
+        ..Default::default()
+    };
     // label and forget are whisper-only here (Pearl+ has neither)
     assert_eq!(heard(&cfg, "<Bob> label base"), None);
     assert_eq!(heard(&cfg, "<Bob> forget"), None);
