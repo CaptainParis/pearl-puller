@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "azalea"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -203,7 +203,7 @@ dependencies = [
 [[package]]
 name = "azalea-attach"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea",
  "azalea-auth",
@@ -226,7 +226,7 @@ dependencies = [
 [[package]]
 name = "azalea-auth"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf",
  "azalea-crypto",
@@ -247,7 +247,7 @@ dependencies = [
 [[package]]
 name = "azalea-block"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-block-macros",
  "azalea-buf",
@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "azalea-block-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -267,7 +267,7 @@ dependencies = [
 [[package]]
 name = "azalea-brigadier"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
@@ -277,7 +277,7 @@ dependencies = [
 [[package]]
 name = "azalea-buf"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf-macros",
  "byteorder",
@@ -292,7 +292,7 @@ dependencies = [
 [[package]]
 name = "azalea-buf-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -302,7 +302,7 @@ dependencies = [
 [[package]]
 name = "azalea-chat"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf",
  "azalea-language",
@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "azalea-client"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "async-compat",
  "azalea-auth",
@@ -355,7 +355,7 @@ dependencies = [
 [[package]]
 name = "azalea-core"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "azalea-crypto"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "aes",
  "azalea-buf",
@@ -394,7 +394,7 @@ dependencies = [
 [[package]]
 name = "azalea-entity"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -418,7 +418,7 @@ dependencies = [
 [[package]]
 name = "azalea-inventory"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-auth",
  "azalea-buf",
@@ -436,7 +436,7 @@ dependencies = [
 [[package]]
 name = "azalea-inventory-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "azalea-language"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "compact_str",
  "serde_json",
@@ -455,7 +455,7 @@ dependencies = [
 [[package]]
 name = "azalea-physics"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-block",
  "azalea-core",
@@ -472,7 +472,7 @@ dependencies = [
 [[package]]
 name = "azalea-protocol"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -488,7 +488,6 @@ dependencies = [
  "azalea-world",
  "bevy_ecs",
  "flate2",
- "futures",
  "futures-lite",
  "hickory-resolver",
  "indexmap",
@@ -508,7 +507,7 @@ dependencies = [
 [[package]]
 name = "azalea-protocol-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -518,7 +517,7 @@ dependencies = [
 [[package]]
 name = "azalea-registry"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-buf",
  "azalea-registry-macros",
@@ -529,7 +528,7 @@ dependencies = [
 [[package]]
 name = "azalea-registry-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -538,7 +537,7 @@ dependencies = [
 [[package]]
 name = "azalea-world"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -3006,7 +3005,7 @@ dependencies = [
 [[package]]
 name = "simdnbt"
 version = "0.10.0"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#5edfb3b0bcc176eccdae59be625151ca4a8e9d6a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#da2eb70eaaec75e88443a44ffc62a4ad4169bb9e"
 dependencies = [
  "byteorder",
  "flate2",
