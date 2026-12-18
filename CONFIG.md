@@ -68,30 +68,46 @@ A JSON file, every field optional:
 }
 ```
 
+- `server`: the server address. If the connection drops, the bot rejoins after 5 s. Each
+  quick disconnect in a row doubles the wait, up to 10 minutes. A session of 5 minutes or
+  more starts over at 5 s.
 - `auth_cache`, `chambers_file`: file names inside the bot's folder (no absolute paths, no
   `..`).
+- `chambers_file`: the saved chambers, readable by the bot's user only. The bot won't start
+  if it is corrupt. A chamber is forgotten when it was pulled, when its trapdoor is no
+  longer a wooden or copper trapdoor, when the server removes its pearl while the bot is
+  within 16 blocks and you stay online, or when you whisper `forget`. A pearl removed
+  because you logged out doesn't count: since 1.21.2 your pearl leaves the world while
+  you're offline and comes back when you log in. An entry with the nil UUID
+  (`00000000-0000-0000-0000-000000000000`) as `pearl_uuid` is an imported chamber: the first
+  pearl without a known thrower that settles at its trapdoor becomes its pearl.
 - `auth`: `offline` (default; `account` is the name) or `microsoft` (`account` is the
   account's email, used only to tell cached logins apart). A Microsoft login is cached in
   `auth_cache` and refreshed automatically. Run `pearl_puller config.json --login` once to
   log in: it prints a link and a code to enter at microsoft.com/link, then exits. If the
   cached login stops working, the bot prints the same link in its log and waits.
-  `--check` only checks the config and the chambers file.
 - `home`: where the bot waits and walks back to after a pull. Without it, home is where the
   bot stands when it first goes out to pull, once it stands near one of its chambers. It is
   not the spawn point: on a server with a queue, like 2b2t, that is the queue. A `home`
   more than 100 blocks (in x or z) from that spot and from every chamber is replaced by that
-  spot, with a log line, because the bot would walk off after each pull.
+  spot, with a log line, because the bot would walk off after each pull. The bot skips the
+  walk home when another pull is waiting, and a pull that comes in during the walk starts
+  from where the bot is.
 - `whitelist`: player UUIDs. If not empty, only these players may use the bot. Everyone can
   only ever pull their own chambers. Someone not on it gets no answer at all, not even
   `pearl saved`. The log says so (`... but they aren't on the whitelist`, `ignored a
   command from ...`). The list controls only who may use the bot, not who joins anything.
-- `cooldown_s`: per-player time between answers of the same kind, in wall-clock time (it
-  runs on while the bot is offline). Pulls have no cooldown. Maximum 86400, as for `anti_afk.every_s` and
-  `supplies.restock_every_s`.
-- `queue_cap` (1 to 256, default 8): jobs waiting at once.
+  A player who isn't in the tab list never gets an answer either.
+- `cooldown_s`: per-player time between answers of the same kind (queued, named, forgot,
+  refused), in wall-clock time (it runs on while the bot is offline). A command inside that
+  time still works but gets no answer. Pulls have no cooldown. Maximum 86400, as for
+  `anti_afk.every_s` and `supplies.restock_every_s`.
+- `queue_cap` (1 to 256, default 8): jobs waiting at once. The bot runs one job at a time.
+  The place in line (`{place}`) counts the running job.
 - `reach` (over 0, at most 6, default 4.5, vanilla's block reach): how close the bot's eyes
-  get to a trapdoor or barrel. A chamber already in reach is clicked without a step, so
-  park `home` within 4.5 blocks of your chambers for the fastest pulls.
+  get to a trapdoor or barrel. A chamber already in reach is clicked without a step, also
+  through another trapdoor or glass, so park `home` within 4.5 blocks of your chambers for
+  the fastest pulls.
 - `max_clicks` (1 to 4, default 4): clicks per pull. The bot clicks again only after the
   server has acked the last click and the trapdoor it reports still hasn't moved 10 server
   ticks later, so a lagging server never gets a second click that would shut the trapdoor
@@ -99,18 +115,80 @@ A JSON file, every field optional:
   after the ack, so a retry comes 20 to 40 server ticks after the ack.
 - `drop_pearls`: pearls the bot drops to you after a pull, so you can stash a new one right
   away. 0 drops none. Skipped when another pull is waiting, so that one starts at once.
-- `supplies`: see [Supplies](README.md#supplies).
+- `supplies`: the bot's own pearls (to drop after pulls) and food. A barrel is optional;
+  without one the bot uses what it carries, and with no pearls left it skips the drop.
+  - `barrel`: a barrel or chest the bot can reach. When idle, the bot walks to it if it has
+    fewer than `keep_pearls` pearls (only if `drop_pearls` is above 0) or fewer than
+    `keep_food` food items (only if `eat_below` is above 0), takes whole stacks until it
+    has enough, and walks home.
+  - `restock_every_s`: at most one trip in this time. A trip that fails or brings nothing
+    doubles the wait, up to 1 hour; a good trip resets it.
+  - `eat_below`: the bot eats when its food bar (0 to 20) is below this. 0 never eats. It
+    eats anything with food value except chorus fruit, rotten flesh, spider eyes, poisonous
+    potatoes, pufferfish, suspicious stew and golden apples. If the food bar doesn't go up,
+    it tries again after 10 s, doubling up to 5 minutes.
+
+  Restocking and eating happen only while no pull is queued or running and nobody is
+  attached. An attach or a new pull stops a trip or a meal where it is. On a Hard server
+  give the bot food, or it can starve over a long uptime.
 - `pearl_limit`: chambers one player may have (0 is no limit). A pearl past the limit isn't
   saved and its owner is told.
-- `anti_afk`, `auto_look`, `auto_totem`, `auto_kill`: see [Between pulls](README.md#between-pulls).
+- `anti_afk`, `auto_look`, `auto_kill`: what the bot does while nothing is queued or running
+  and nobody is attached. Once a minute it also walks back home if it is more than `reach`
+  (and at most 100 blocks) away.
+  - `anti_afk`: swings its arm every `every_s` seconds so the server doesn't kick it for
+    being AFK.
+  - `auto_look`: looks at the nearest player within `range` blocks.
+  - `auto_kill` (off by default): attacks the nearest mob within `range` blocks (at most 6;
+    vanilla reach is 3) with its best sword or axe, one full-strength hit each time its
+    attack cooldown runs out. `mobs` picks the targets: entity ids such as
+    `"zombified_piglin"`, plus `"hostile"` for every hostile mob except endermen and
+    zombified piglins. Empty means `["hostile"]`. An unknown id stops the bot at startup.
+    Players and non-living entities are never attacked. With `skip_named` (on by default)
+    mobs with a name tag are left alone. For a gold farm, set `home` to the kill spot, give
+    the bot a sword and food, and keep `auto_totem` on:
+
+    ```json
+    "home": [100, 128, -40],
+    "auto_kill": { "enabled": true, "range": 3.0, "mobs": ["zombified_piglin"] }
+    ```
+- `auto_totem` (on by default): keeps a totem of undying in the offhand whenever nobody is
+  attached, also during pulls.
 - `verify_ticks`: server ticks to wait for the pearl once the trapdoor flipped, counted from
   the server's time updates, not the bot's clock. After 30 seconds the bot gives up and
-  tells you it's stuck.
-- `api`: see [API.md](API.md). `bind` may be empty if `peer_bind` is set; both empty is an
-  error. `peer_password` needs `peer_bind`.
+  tells you it's stuck. A pull is done when the server removes the pearl and you are still
+  online half a second later. If you logged out instead, the pearl went with you and the
+  chamber is kept. If the pearl isn't there when the bot arrives, it waits up to 40 server
+  ticks, then tells you and keeps the chamber (`forget` drops it). A whole job (walk there,
+  click, walk back) takes at most 90 seconds, and fails if the bot is kicked, respawns or
+  changes dimension.
+- `api`, `webhooks`: see [API.md](API.md). `api.bind` may be empty if `peer_bind` is set;
+  both empty is an error. `peer_password` needs `peer_bind`.
+- `attach`: see [Attach](README.md#attach). Whisper replies made while someone is attached
+  are held, at most 8, and sent after the detach, one a second. `attach.server_list` sets
+  what the listener shows in a client's multiplayer list. Every field is optional:
+
+  ```json
+  "server_list": {
+    "motd_game": "§8[§b{name}§8] §aIn game §8| §7online §f{online}\n§7pilot: §f{pilot}",
+    "motd_queue": "§8[§b{name}§8] §eIn queue §f{position} §8| §7ETA §f{eta}\n§7queued §f{queued} §8| §7online §f{online}",
+    "motd_offline": "§8[§b{name}§8] §cOffline §8| §7reconnecting",
+    "icon": "head"
+  }
+  ```
+
+  `§` color codes work and `\n` starts the second line. `{name}` is the bot, `{online}` the
+  time since it connected, `{pilot}` who is attached (`nobody` if no one). `motd_queue` is
+  used while the server says `Position in queue: N` (2b2t; in chat, the action bar or the
+  tab list header), until `Connected to the server` or 90 s without a position. It also has
+  `{position}`, `{queued}` (time in the queue) and `{eta}`, estimated from how fast the
+  position went down over the last 20 minutes (`?` until it has moved). `icon`: `"head"` is
+  the bot's face from its skin (Steve's face without one), `"none"`, or the path of a 64x64
+  PNG.
 - `chat`: see [Chat](#chat).
 
-Errors name the config file. Old keys `public_chat`, `saved_message` and `chat.reply_public`
+Errors name the config file. `pearl_puller config.json --check` checks the config and the
+chambers file and exits. Old keys `public_chat`, `saved_message` and `chat.reply_public`
 still load, mapped to `chat.public_commands`, `chat.messages.saved` and `chat.reply_to`,
 with a warning at startup.
 
@@ -120,14 +198,15 @@ with a warning at startup.
   player chat counts (a chat packet that carries the sender's UUID, checked against the
   name). `/say`, server broadcasts and plugin-formatted chat that arrives as a system
   message are ignored, so nobody can pass as you. Use it only on servers where display
-  names can't be faked. Only `pull` commands work in public chat. Without a `prefix`, any
-  line that starts with a pull word (`home`, `tp`) is a command, and the bot warns at startup.
+  names can't be faked. Only `pull` commands work in public chat, and only for players
+  with a chamber in the bot's world. Without a `prefix`, any line that starts with a pull
+  word (`home`, `tp`) is a command, and the bot warns at startup.
 - `public_system_chat`: on servers that send public chat as plain `<Name> text` lines
-  instead of signed player chat (2b2t does), also take those (`<Name> text` or `<[Rank] Name> text`), with the name looked up in
-  the tab list. ZenithProxy's Pearl+ plugin does the same. Off by default, because a server
-  or plugin message, a nickname or a chat bridge showing `<Name>` passes as that player
-  (who can still only load their own pearls). Use it only where public chat isn't signed
-  and names can't be changed.
+  instead of signed player chat (2b2t does), also take those (`<Name> text` or
+  `<[Rank] Name> text`), with the name looked up in the tab list. ZenithProxy's Pearl+
+  plugin does the same. Off by default, because a server or plugin message, a nickname or a
+  chat bridge showing `<Name>` passes as that player (who can still only load their own
+  pearls). Use it only where public chat isn't signed and names can't be changed.
 - `strict` (default `false`): words after `word [label]` are ignored, by whisper and in
   public, so players can add random text to get past a repeated-message filter:
   `load crew xk3j9` pulls with the label `crew`, as Pearl+ does. In public chat `load it up`
@@ -135,7 +214,8 @@ with a warning at startup.
 - `unknown_label`: what `load <word>` does when the word names none of your chambers.
   `"nearest"` (default) pulls your nearest. `"refuse"` answers with `messages.unknown_chamber`
   and pulls nothing, like Pearl+ with an unassigned keyword; then a pull needs a label you
-  have (a bare `load` still pulls the nearest).
+  have (a bare `load` still pulls the nearest). In public chat such a word pulls only if
+  you have one chamber, so `pull up` said to a friend doesn't spend a pearl.
 - `prefix`: a public command must start with this, for example `"!"` for `!load base`.
   Whispers never need it. No spaces.
 - `reply_to`: where answers to commands go. `"whisper"` (default) always whispers, even for
@@ -147,13 +227,15 @@ with a warning at startup.
   and some in public).
 - `whisper_format`: how the bot whispers. A command with `{player}` and `{message}`, for
   example `"/w {player} {message}"` or `"/tell {player} {message}"` for servers where `/msg`
-  is taken.
+  is taken. Incoming whispers are read in these forms: `Bob whispers: x`,
+  `Bob whispers to you: x`, `[Bob -> me] x`, `From Bob: x`, `Bob -> me: x` and
+  `Bob whispered to you: x`. A whisper in another form is ignored, with a log line.
 - `public_format`: how a public answer looks. It must contain `{message}` and may contain
   `{player}`.
 - `anti_spam`: appends a random tag to every line the bot sends, so a server's
   repeated-message filter doesn't block it. `length` (1 to 64) characters are picked from
   `chars` and put where `{}` is in `format` (exactly one `{}`). For example `" [{}]"` gives
-  `on my way [mrqtl7b71hj4]`. `whispers`: tag whispers too. Lines are cut to 256
+  `on my way [mrqtl7b7]` with `length` 8. `whispers`: tag whispers too. Lines are cut to 256
   characters, keeping the tag.
 - `commands`: the words for each command. Single words without spaces; no word in two
   lists. Matching ignores case.
@@ -188,7 +270,7 @@ with a warning at startup.
 
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from `messages.reasons`:
   `owner_offline`, `unreachable`, `pearl_missing`, `disconnected`, `flipped`, `no_change`,
-  `stuck`, `owner_left`, `attached`, `expired`, `standby_expired` (a standby nobody fired), `cancelled` (a cancel
-  isn't whispered, since you asked for it). The HTTP API and webhooks ignore `messages` and
-  use the default English text in `message`. Scripts should go by the `reason` keys, not
-  this text.
+  `stuck`, `owner_left`, `attached`, `expired`, `standby_expired` (a standby nobody fired),
+  `cancelled` (a cancel isn't whispered, since you asked for it). The HTTP API and webhooks
+  ignore `messages` and use the default English text in `message`. Scripts should go by the
+  `reason` keys, not this text.

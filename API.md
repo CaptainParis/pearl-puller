@@ -5,11 +5,11 @@ HTTP API and webhooks for [pearl_puller](README.md).
 ## HTTP API
 
 Off by default. With `api.enabled` the bot listens on `api.bind` (localhost by default; it
-may be empty if `api.peer_bind` is set). It refuses to start without users or with an empty
-password. Log in with HTTP Basic auth: your
-UUID (or your name while you're in the tab list) and the password from `api.users`. The
-whitelist still applies. The API is another way to queue a pull, with the same ownership
-checks, queue and safety rules as a whisper.
+may be empty if `api.peer_bind` is set). It refuses to start with no login at all (no
+`users`, admin or peer password) or with an empty user password. Log in with HTTP Basic
+auth: your UUID (or your name while you're in the tab list) and the password from
+`api.users`. The whitelist still applies. The API is another way to queue a pull, with the
+same ownership checks, queue and safety rules as a whisper.
 
 ```sh
 # pull (optionally by label); waits for the result
@@ -42,20 +42,19 @@ Armed pulls and standbys both hold the bot at your chamber. At most two can wait
 (queued or running). While yours is held and hasn't started clicking:
 
 - Another `/arm` or `/standby` extends it to 120 s from now:
-  `202 {"result":"extended","expires_in":120}`. There is no cooldown, but at most one
-  extension every 10 s (`429`, reason `too_soon`). Nothing is held more
-  than 15 minutes after it was first made (`409`, reason `hold_limit`).
-- `/pull` (no label, or the same chamber's) pulls a standby straight away, with no cooldown
-  and no "already queued". The reply is a normal pull reply.
+  `202 {"result":"extended","expires_in":120}`, at most once every 10 s (`429`, reason
+  `too_soon`). Nothing is held more than 15 minutes after it was first made (`409`, reason
+  `hold_limit`).
+- `/pull` or a whispered `pull` (no label, or the same chamber's) pulls a standby straight
+  away. The reply is a normal pull reply.
 - If you go offline during a standby, it becomes an armed pull: the bot pulls the moment
   you're back and your pearl is there. `/status` then says `"kind":"arm"`.
 - `/cancel` ends it. `/status` shows `"state":"failed","reason":"cancelled"`.
 
 If nothing happens before the time runs out, it ends as `"state":"expired"`, with reason
 `expired` (an armed pull whose owner didn't come) or `standby_expired` (a standby nobody
-fired). Each player may
-make 12 pulls, arms, standbys and cancels a minute in all
-(`429`, reason `slow_down`).
+fired). Each player may make 12 pulls, arms, standbys and cancels a minute in all (`429`,
+reason `slow_down`).
 
 `pull.kind` in `/status` is `pull`, `arm` or `standby`. `pull.state` is `queued`, `walking`,
 `ready` (at the chamber; an armed pull waits here), `pulling`, `pulled`, `failed` (with a
@@ -75,8 +74,8 @@ Players and peers never get coordinates. Chambers are labels only. Only the admi
 positions.
 
 With `api.admin_password` set, the user name `admin` with that password is the admin login.
-It sees the whole bot and never pulls, arms, holds or cancels (403). A player named `admin` logs in with their UUID. The API can run
-with only an admin and no `users`.
+It sees the whole bot and never pulls, arms, holds or cancels (403). A player named `admin`
+logs in with their UUID. The API can run with only an admin and no `users`.
 
 ```sh
 curl -u admin:password http://127.0.0.1:8095/status
@@ -99,7 +98,7 @@ again.
 Errors:
 
 - 401: bad or missing login
-- 403: not whitelisted
+- 403: not whitelisted, the admin tried to pull, or a browser
 - 404: no such chamber
 - 409: already queued or running, not online, or the pull ran and failed
 - 429: a hold extended too soon, or too many failed logins (5 less than 30 s apart lock that
@@ -125,10 +124,10 @@ locks them all out together.
 ## Peer listener
 
 With `api.peer_bind` set, the bot opens a second listener on a Tailscale address
-(`100.64.0.0/10` only; the config refuses any other) using `api.peer_password` (at least 16
-characters). That listener takes only the `peer` login, and the `peer` login works nowhere
-else. Peer requests name the player by UUID: `GET /info`, `GET /status?player=UUID`,
-`GET /chambers?player=UUID`, `POST /pull?player=UUID&label=L`,
+(`100.64.0.0/10` or `fd7a:115c:a1e0::/48`; the config refuses any other) using
+`api.peer_password` (at least 16 characters). That listener takes only the `peer` login,
+and the `peer` login works nowhere else. Peer requests name the player by UUID:
+`GET /info`, `GET /status?player=UUID`, `GET /chambers?player=UUID`, `POST /pull?player=UUID&label=L`,
 `POST /arm?player=UUID&name=NAME&label=L`, `POST /standby?player=UUID&name=NAME&label=L` and
 `POST /cancel?player=UUID`. The whitelist still applies, and peer requests answer at once
 (202 for a pull, arm or standby).
