@@ -78,12 +78,21 @@ fn a_public_unknown_word_is_talk_with_more_than_one_chamber() {
     };
     let from = BlockPos::new(0, 64, 0);
     let mut r = Registry::default();
-    assert!(!public_word_is_talk(&r, me, "up", (from, None)), "none: refused as before");
+    assert!(
+        !public_word_is_talk(&r, me, "up", (from, None)),
+        "none: refused as before"
+    );
     r.chambers.push(chamber(0, None));
-    assert!(!public_word_is_talk(&r, me, "up", (from, None)), "one: pulls it");
+    assert!(
+        !public_word_is_talk(&r, me, "up", (from, None)),
+        "one: pulls it"
+    );
     r.chambers.push(chamber(4, Some("base")));
     assert!(public_word_is_talk(&r, me, "up", (from, None)));
-    assert!(!public_word_is_talk(&r, me, "Base", (from, None)), "a real label");
+    assert!(
+        !public_word_is_talk(&r, me, "Base", (from, None)),
+        "a real label"
+    );
     // another player's chambers don't count as theirs
     let mut r = Registry::default();
     r.chambers.push(chamber(0, None));
@@ -113,10 +122,16 @@ fn a_held_job_takes_no_label_an_unknown_word_or_its_own_label() {
     let held = BlockPos::new(4, 65, 0);
     let from = BlockPos::new(0, 64, 0);
     assert!(label_fits_held(&r, me, None, (from, None), held));
-    assert!(label_fits_held(&r, me, Some("pls"), (from, None), held), "unknown word");
+    assert!(
+        label_fits_held(&r, me, Some("pls"), (from, None), held),
+        "unknown word"
+    );
     assert!(label_fits_held(&r, me, Some("BASE"), (from, None), held));
     r.chambers[0].label = Some("farm".into());
-    assert!(!label_fits_held(&r, me, Some("farm"), (from, None), held), "another chamber");
+    assert!(
+        !label_fits_held(&r, me, Some("farm"), (from, None), held),
+        "another chamber"
+    );
 }
 
 #[test]
@@ -153,14 +168,24 @@ fn home_settles_near_the_chambers_once() {
     let mut inner = Inner::default();
     let configured = Some(home);
     inner.registry.chambers.push(chamber(1_000_000));
-    settle_home(&mut inner, configured, BlockPos::new(1_000_090, 64, 0), None);
+    settle_home(
+        &mut inner,
+        configured,
+        BlockPos::new(1_000_090, 64, 0),
+        None,
+    );
     assert_eq!(inner.home, Some(home));
     // a configured home by the bot's spot stays, however far the chambers
     let home = BlockPos::new(1_000_150, 64, 0);
     let mut inner = Inner::default();
     let configured = Some(home);
     inner.registry.chambers.push(chamber(1_000_000));
-    settle_home(&mut inner, configured, BlockPos::new(1_000_090, 64, 0), None);
+    settle_home(
+        &mut inner,
+        configured,
+        BlockPos::new(1_000_090, 64, 0),
+        None,
+    );
     assert_eq!(inner.home, Some(home));
     // a chamber in another world doesn't make the queue spot home
     let mut inner = Inner::default();
@@ -274,7 +299,11 @@ fn pearlplus_whisper_forms_are_understood() {
         "From Bob: load",
         "From [MVP+] Bob: load",
     ] {
-        assert_eq!(heard(&cfg, line), Some(("Bob".into(), false, pull(None))), "{line}");
+        assert_eq!(
+            heard(&cfg, line),
+            Some(("Bob".into(), false, pull(None))),
+            "{line}"
+        );
     }
     assert_eq!(
         heard(&cfg, "Bob whispers to you: load Spawn"),
@@ -282,7 +311,11 @@ fn pearlplus_whisper_forms_are_understood() {
     );
     // vanilla-ish and plugin forms
     for line in ["Bob -> me: load", "Bob whispered to you: load"] {
-        assert_eq!(heard(&cfg, line), Some(("Bob".into(), false, pull(None))), "{line}");
+        assert_eq!(
+            heard(&cfg, line),
+            Some(("Bob".into(), false, pull(None))),
+            "{line}"
+        );
     }
     // public chat can't spoof them, signed-style or plain
     assert_eq!(heard(&cfg, "<Eve> Bob -> me: load"), None);
@@ -300,15 +333,31 @@ fn pearlplus_keyword_is_case_blind_and_space_blind() {
         ("  LoAd   SpAwN  ", Some("SpAwN")),
     ] {
         let line = format!("Bob whispers: {text}");
-        assert_eq!(heard(&cfg, &line), Some(("Bob".into(), false, pull(label))), "{text:?}");
+        assert_eq!(
+            heard(&cfg, &line),
+            Some(("Bob".into(), false, pull(label))),
+            "{text:?}"
+        );
     }
 }
 
 #[test]
 fn pearlplus_command_boundary_is_exact() {
     let cfg = chat::ChatConfig::default();
-    for text in ["loader", "loading Spawn", "!load Spawn", "load,", "unload", "reload Spawn", "loa"] {
-        assert_eq!(heard(&cfg, &format!("Bob whispers: {text}")), None, "{text}");
+    for text in [
+        "loader",
+        "loading Spawn",
+        "!load Spawn",
+        "load,",
+        "unload",
+        "reload Spawn",
+        "loa",
+    ] {
+        assert_eq!(
+            heard(&cfg, &format!("Bob whispers: {text}")),
+            None,
+            "{text}"
+        );
     }
 }
 
@@ -338,7 +387,10 @@ fn pearlplus_trailing_text_is_ignored_unless_strict() {
         heard(&cfg, "Bob whispers: load crew ide,ldejnfrkl"),
         Some(("Bob".into(), false, pull(Some("crew"))))
     );
-    assert_eq!(heard(&cfg, "Bob whispers: load"), Some(("Bob".into(), false, pull(None))));
+    assert_eq!(
+        heard(&cfg, "Bob whispers: load"),
+        Some(("Bob".into(), false, pull(None)))
+    );
     assert_eq!(
         heard(&cfg, "Bob whispers: label a b"),
         Some(("Bob".into(), false, Command::Label("a".into())))
@@ -357,7 +409,11 @@ fn pearlplus_public_forms_need_the_switches() {
     // switches, because plain "<Name>" lines can be faked
     assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "public_commands off");
     cfg.public_commands = true;
-    assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "public_system_chat off");
+    assert_eq!(
+        heard(&cfg, "<Bob> load Spawn"),
+        None,
+        "public_system_chat off"
+    );
     cfg.public_system_chat = true;
     let bob = |label| Some(("Bob".to_owned(), true, pull(label)));
     assert_eq!(heard(&cfg, "<Bob> load"), bob(None));
@@ -368,7 +424,11 @@ fn pearlplus_public_forms_need_the_switches() {
     assert_eq!(heard(&cfg, "<Bob> !load Spawn"), None);
     cfg.prefix = "!".into();
     assert_eq!(heard(&cfg, "<Bob> !load Spawn"), bob(Some("Spawn")));
-    assert_eq!(heard(&cfg, "<Bob> load Spawn"), None, "prefix required once set");
+    assert_eq!(
+        heard(&cfg, "<Bob> load Spawn"),
+        None,
+        "prefix required once set"
+    );
     cfg.prefix.clear();
     // a ranked name counts too, the name after the rank is the sender
     assert_eq!(heard(&cfg, "<[VIP] Bob> load"), bob(None));
@@ -417,21 +477,38 @@ fn pearlplus_keyword_selection_differs_for_an_unknown_word() {
     let mut r = Registry::default();
     r.chambers = vec![chamber(5, None), chamber(30, Some("Spawn"))];
     let at = (BlockPos::new(0, 64, 0), None);
-    let picked = |label| r.choose_to_pull(me, label, at.0, at.1).map(|c| c.trapdoor.x);
+    let picked = |label| {
+        r.choose_to_pull(me, label, at.0, at.1)
+            .map(|c| c.trapdoor.x)
+    };
     assert_eq!(picked(None), Some(5), "bare load: the nearest");
     assert_eq!(picked(Some("spawn")), Some(30), "keyword is case-blind");
-    assert_eq!(picked(Some("Forbidden")), Some(5), "unknown word: the nearest");
+    assert_eq!(
+        picked(Some("Forbidden")),
+        Some(5),
+        "unknown word: the nearest"
+    );
     assert!(public_word_is_talk(&r, me, "Forbidden", at));
     assert!(!public_word_is_talk(&r, me, "Spawn", at));
     // chat.unknown_label "refuse": the word must name a chamber
     assert!(r.choose(me, Some("Forbidden"), at.0, at.1).is_none());
-    assert_eq!(r.choose(me, Some("spawn"), at.0, at.1).map(|c| c.trapdoor.x), Some(30));
+    assert_eq!(
+        r.choose(me, Some("spawn"), at.0, at.1)
+            .map(|c| c.trapdoor.x),
+        Some(30)
+    );
     let c: chat::ChatConfig = serde_json::from_str(r#"{"unknown_label": "refuse"}"#).unwrap();
     assert_eq!(c.unknown_label, chat::UnknownLabel::Refuse);
-    assert_eq!(chat::ChatConfig::default().unknown_label, chat::UnknownLabel::Nearest);
+    assert_eq!(
+        chat::ChatConfig::default().unknown_label,
+        chat::UnknownLabel::Nearest
+    );
     assert!(serde_json::from_str::<chat::ChatConfig>(r#"{"unknown_label": "x"}"#).is_err());
     r.chambers.pop();
-    assert!(!public_word_is_talk(&r, me, "Forbidden", at), "one chamber: pulls it");
+    assert!(
+        !public_word_is_talk(&r, me, "Forbidden", at),
+        "one chamber: pulls it"
+    );
 }
 
 #[test]
@@ -456,7 +533,6 @@ fn names_of_api_users_are_remembered_one_each() {
     remember_names(&mut known, &users, |_| None);
     assert_eq!(known.len(), 1);
 }
-
 
 /// A pull whose pearl the server removes while we're next to it; the
 /// owner either stays or logs out within 20 server ticks.
@@ -592,26 +668,50 @@ async fn an_attach_cuts_the_walk_home_and_stops_the_pathfinder() {
     // stopped
     let walking = std::future::pending::<bool>();
     assert_eq!(
-        walk_home(walking, std::future::ready(()), std::future::pending(), stop).await,
+        walk_home(
+            walking,
+            std::future::ready(()),
+            std::future::pending(),
+            stop
+        )
+        .await,
         Home::Attached
     );
     assert_eq!(stopped.get(), 1);
     // a new job on the way: dropped too, so the job starts from here
     let stop = || stopped.set(stopped.get() + 1);
     assert_eq!(
-        walk_home(std::future::pending::<bool>(), std::future::pending(), std::future::ready(()), stop).await,
+        walk_home(
+            std::future::pending::<bool>(),
+            std::future::pending(),
+            std::future::ready(()),
+            stop
+        )
+        .await,
         Home::NewJob
     );
     assert_eq!(stopped.get(), 2);
     // no attach: the walk's own result, the pathfinder left alone
     let stop = || stopped.set(stopped.get() + 1);
     assert_eq!(
-        walk_home(std::future::ready(true), std::future::pending(), std::future::pending(), stop).await,
+        walk_home(
+            std::future::ready(true),
+            std::future::pending(),
+            std::future::pending(),
+            stop
+        )
+        .await,
         Home::Arrived
     );
     let stop = || stopped.set(stopped.get() + 1);
     assert_eq!(
-        walk_home(std::future::ready(false), std::future::pending(), std::future::pending(), stop).await,
+        walk_home(
+            std::future::ready(false),
+            std::future::pending(),
+            std::future::pending(),
+            stop
+        )
+        .await,
         Home::Failed
     );
     assert_eq!(stopped.get(), 2);

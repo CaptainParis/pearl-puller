@@ -953,7 +953,11 @@ mod tests {
     async fn routes_need_auth_first() {
         let b = Fake::default();
         let denied = call("GET", "/status", None, &b).await;
-        assert_eq!(denied, (401, failed("unauthorized", "Unauthorized")), "JSON, not empty");
+        assert_eq!(
+            denied,
+            (401, failed("unauthorized", "Unauthorized")),
+            "JSON, not empty"
+        );
         assert_eq!(call("GET", "/nope", None, &b).await.0, 401);
         let bob = Some(basic(&BOB.to_string(), "bobpw"));
         assert_eq!(call("GET", "/status", bob, &b).await.0, 403);
@@ -1213,7 +1217,10 @@ mod tests {
         let (status, body) = call("POST", "/cancel", alice(), &b).await;
         assert_eq!((status, body.as_str()), (200, r#"{"result":"cancelled"}"#));
         let (status, body) = call("POST", "/cancel", alice(), &b).await;
-        assert_eq!((status, body), (409, failed("nothing_to_cancel", "nothing to cancel")));
+        assert_eq!(
+            (status, body),
+            (409, failed("nothing_to_cancel", "nothing to cancel"))
+        );
         assert_eq!(call("GET", "/cancel", alice(), &b).await.0, 405);
         assert_eq!(call("GET", "/standby", alice(), &b).await.0, 405);
         // bad labels never reach the bot
@@ -1327,7 +1334,10 @@ mod tests {
             statuses.push(exchange_from(raw.as_bytes(), None, &a, &b).await);
         }
         assert!(statuses[..MAX_ACTS as usize].iter().all(|s| s.0 == 200));
-        assert_eq!(statuses.last().unwrap(), &(429, failed("slow_down", "slow down")));
+        assert_eq!(
+            statuses.last().unwrap(),
+            &(429, failed("slow_down", "slow down"))
+        );
         // reads aren't acts
         let raw = format!(
             "GET /status HTTP/1.1\r\nAuthorization: {}\r\n\r\n",

@@ -6,13 +6,15 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::{ARM_WINDOW, Inner, MAX_ARMED, PullState, State, attach_active, label_fits_held};
 use crate::{
-    api, pull, request, server_list, supplies,
+    api, pull,
     pull::Outcome,
+    request,
     request::{Hold, Refusal, request_pull},
+    server_list, supplies,
     webhook::Event as Hook,
 };
-use super::{ARM_WINDOW, Inner, MAX_ARMED, PullState, State, attach_active, label_fits_held};
 
 /// The API's view of the bot: the same queue and checks as a whisper.
 pub(super) struct BotApi {
@@ -340,4 +342,3 @@ impl api::Backend for BotApi {
 fn waiting(inner: &Inner, player: Uuid) -> bool {
     inner.waiters.get(&player).is_some_and(|w| !w.is_closed())
 }
-

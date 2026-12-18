@@ -238,7 +238,8 @@ fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
     {
         warnings.push("\"chat.reply_public\" is now \"chat.reply_to\": \"public\"".to_owned());
         if on == Value::Bool(true) {
-            chat.entry("reply_to").or_insert(Value::String("public".to_owned()));
+            chat.entry("reply_to")
+                .or_insert(Value::String("public".to_owned()));
         }
     }
     warnings
@@ -398,8 +399,8 @@ mod tests {
         assert_eq!(c.chat.prefix, "!");
         assert_eq!(c.warnings.len(), 3);
         // a new key wins over the old one; unknown keys still fail
-        let c = Config::parse(r#"{"public_chat": true, "chat": {"public_commands": false}}"#)
-            .unwrap();
+        let c =
+            Config::parse(r#"{"public_chat": true, "chat": {"public_commands": false}}"#).unwrap();
         assert!(!c.chat.public_commands);
         assert!(Config::parse(r#"{"public_chat": true, "typo": 1}"#).is_err());
         // old message keys are still accepted in chat.messages
@@ -417,7 +418,10 @@ mod tests {
         fs::write(&path, r#"{"reach": 99}"#).unwrap();
         let e = Config::load(path.to_str()).err().unwrap();
         let _ = fs::remove_file(&path);
-        assert!(e.to_string().contains("pp_cfg_") && e.to_string().contains("reach"), "{e}");
+        assert!(
+            e.to_string().contains("pp_cfg_") && e.to_string().contains("reach"),
+            "{e}"
+        );
     }
 
     #[test]

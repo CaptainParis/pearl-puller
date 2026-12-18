@@ -377,7 +377,11 @@ impl Replies {
             self.last.retain(|_, t| now < *t + cooldown);
         }
         let key = (player, kind);
-        if self.last.get(&key).is_some_and(|&last| now < last + self.cooldown) {
+        if self
+            .last
+            .get(&key)
+            .is_some_and(|&last| now < last + self.cooldown)
+        {
             return false;
         }
         self.last.insert(key, now);
@@ -693,7 +697,14 @@ mod tests {
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&registry, &mut q, other_req.clone(), None, (from, None), None);
+        let r = request_pull(
+            &registry,
+            &mut q,
+            other_req.clone(),
+            None,
+            (from, None),
+            None,
+        );
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
@@ -711,7 +722,14 @@ mod tests {
         assert_eq!(Refusal::NotOnline.status(), 409);
         // a label from someone with no chambers: none here; from an owner
         // whose chambers have other labels (and someone else's has it): theirs
-        let none = request_pull(&registry, &mut q, other_req, Some("base"), (from, None), None);
+        let none = request_pull(
+            &registry,
+            &mut q,
+            other_req,
+            Some("base"),
+            (from, None),
+            None,
+        );
         assert_eq!(none, Err(Refusal::NoChamber));
         registry.upsert(Chamber {
             pos: BlockPos::new(9, 64, 0),

@@ -430,7 +430,10 @@ mod tests {
         assert_eq!(v["reason"], "owner_left");
         assert_eq!(v["message"], "you left");
         let d = e.body(Format::Discord, 1, false);
-        assert!(d["content"].as_str().unwrap().ends_with("failed: you left"), "{d}");
+        assert!(
+            d["content"].as_str().unwrap().ends_with("failed: you left"),
+            "{d}"
+        );
     }
 
     #[test]

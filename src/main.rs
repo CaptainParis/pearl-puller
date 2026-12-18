@@ -37,15 +37,13 @@ use azalea::{
 };
 use azalea_attach::{AttachHandle, Controller};
 use bot_api::{BotApi, held_job};
-use job::{Home, finish, run_job, settle_home_here, walk_home_stoppable};
 use config::{AuthMode, Config};
 use detect::{Cell, Tracker, find_trapdoor, is_pull_trapdoor, single_owner};
+use job::{Home, finish, run_job, settle_home_here, walk_home_stoppable};
 use parking_lot::Mutex;
 use pull::Outcome;
 use registry::{Chamber, LabelError, NEAR_DISTANCE, Registry};
-use request::{
-    Command, Hold, Job, Outbox, Queue, Refusal, Replies, request_pull, whitelisted,
-};
+use request::{Command, Hold, Job, Outbox, Queue, Refusal, Replies, request_pull, whitelisted};
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -93,7 +91,11 @@ impl Backoff {
             .logged_in
             .take()
             .is_some_and(|t| now.duration_since(t) >= STABLE_SESSION);
-        self.quick = if stable { 1 } else { self.quick.saturating_add(1) };
+        self.quick = if stable {
+            1
+        } else {
+            self.quick.saturating_add(1)
+        };
         let shift = (self.quick - 1).min(16);
         (RECONNECT_BASE * 2u32.pow(shift)).min(RECONNECT_MAX)
     }
@@ -117,7 +119,8 @@ const EAT_WAIT_MAX: Duration = Duration::from_secs(300);
 
 /// `base` doubled once per failure in a row, up to `max`.
 fn retry_wait(base: Duration, fails: u32, max: Duration) -> Duration {
-    base.saturating_mul(2u32.saturating_pow(fails.min(16))).min(max)
+    base.saturating_mul(2u32.saturating_pow(fails.min(16)))
+        .min(max)
 }
 
 /// A player's latest pull or arm, for the API. Labels and states only,
@@ -342,11 +345,7 @@ fn attach_active(bot: &Client, state: &State) -> bool {
             .is_ok_and(|c| *c != Controller::Bot)
 }
 
-async fn wait_tick_until(
-    bot: Client,
-    state: State,
-    done: impl Fn(&Client, &State) -> bool,
-) {
+async fn wait_tick_until(bot: Client, state: State, done: impl Fn(&Client, &State) -> bool) {
     let mut ticks = bot.get_tick_broadcaster();
     loop {
         if done(&bot, &state) {
@@ -449,10 +448,26 @@ async fn main() -> AppExit {
         println!("config ok");
         std::process::exit(0);
     }
-    let account = account(&cfg, flag("--login")).await.unwrap_or_else(|e| {
-        eprintln!("can't log in as {}: {e}", cfg.account);
-        std::process::exit(1);
-    });
+    let mut wait = Duration::from_secs(300);
+    let account = loop {
+        match account(&cfg, flag("--login")).await {
+            Ok(account) => break account,
+            // exiting would make systemd sign in again in seconds and keep the limit going
+            Err(e) if !flag("--login") && e.to_string().contains("HTTP 429") => {
+                eprintln!(
+                    "can't log in as {}: too many sign-ins from this address; trying again in {} min",
+                    cfg.account,
+                    wait.as_secs() / 60
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(3600));
+            }
+            Err(e) => {
+                eprintln!("can't log in as {}: {e}", cfg.account);
+                std::process::exit(1);
+            }
+        }
+    };
     if flag("--login") {
         // only log in (and cache the Microsoft token), then stop
         println!("logged in as {} ({})", account.username(), account.uuid());
@@ -680,7 +695,9 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
             if let Some(c) = inner.registry.pearl_back(p.uuid) {
                 let (owner, trapdoor) = (c.owner, c.trapdoor);
-                println!("the pearl of {owner} at {trapdoor} is back (it wasn't used): chamber kept");
+                println!(
+                    "the pearl of {owner} at {trapdoor} is back (it wasn't used): chamber kept"
+                );
                 state.hooks.send(Hook::ChamberAdded {
                     owner,
                     owner_name: pull::name_of(bot, owner),
@@ -755,7 +772,10 @@ fn on_tick(bot: &Client, state: &State) {
         let need_online = dimension.as_deref().is_some_and(|dim| {
             inner.registry.chambers.iter().any(|c| {
                 c.removed_at.is_some()
-                    && c.dimension.as_deref().unwrap_or(registry::DEFAULT_DIMENSION) == dim
+                    && c.dimension
+                        .as_deref()
+                        .unwrap_or(registry::DEFAULT_DIMENSION)
+                        == dim
             })
         });
         let online: HashSet<Uuid> = bot
@@ -860,9 +880,7 @@ fn on_tick(bot: &Client, state: &State) {
 fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     let cfg = &state.cfg;
     // the nearest-entity search is a full scan: 5 times a second is plenty
-    if cfg.auto_kill.enabled
-        && tick.is_multiple_of(4)
-        && idle::attack_nearest(bot, &cfg.auto_kill)
+    if cfg.auto_kill.enabled && tick.is_multiple_of(4) && idle::attack_nearest(bot, &cfg.auto_kill)
     {
         return;
     }
@@ -1183,7 +1201,10 @@ fn public_word_is_talk(
     (from, dimension): (BlockPos, Option<&str>),
 ) -> bool {
     let mine = registry.count_in(owner, dimension);
-    mine > 1 && registry.choose(owner, Some(word), from, dimension).is_none()
+    mine > 1
+        && registry
+            .choose(owner, Some(word), from, dimension)
+            .is_none()
 }
 
 /// Whether a request with `label` means the held job at `held`: no label,
@@ -1220,7 +1241,9 @@ fn log_ignored(name: &str, why: &str) {
 fn throttled_once(key: &str) -> bool {
     static SEEN: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> =
         std::sync::Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let seen = seen.get_or_insert_with(HashMap::new);
     let now = std::time::Instant::now();
     if seen
@@ -1258,7 +1281,9 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         match state.cfg.chat.public_command(&content) {
             Some(command) => command.to_owned(),
             None => {
-                if !state.cfg.chat.public_commands && request::parse(&content, words, strict).is_some() {
+                if !state.cfg.chat.public_commands
+                    && request::parse(&content, words, strict).is_some()
+                {
                     log_ignored(
                         &name,
                         "it was said in public chat and public commands are off (chat.public_commands)",
@@ -1284,9 +1309,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // Unless public_system_chat is on (2b2t, like Pearl+): then a plain
     // "<Name> text" line counts, the name looked up in the tab list
     let system_public = public && !matches!(chat, ChatPacket::Player(_));
-    if system_public
-        && state.cfg.chat.system_sender(text) != Some(name.as_str())
-    {
+    if system_public && state.cfg.chat.system_sender(text) != Some(name.as_str()) {
         log_ignored(
             &name,
             if state.cfg.chat.public_system_chat {
@@ -1357,7 +1380,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     inner.set_asked_public(&name, public);
     let (kind, answer) = match cmd {
         Command::Label(label) => match inner.registry.set_label(uuid, &label, dim) {
-            Ok(()) => ("labelled", messages::fill(&m.labelled, &[("label", &label)])),
+            Ok(()) => (
+                "labelled",
+                messages::fill(&m.labelled, &[("label", &label)]),
+            ),
             Err(LabelError::Invalid) => ("refused", m.bad_label.clone()),
             Err(LabelError::NoChamber) => ("refused", m.no_chamber.clone()),
         },
@@ -1370,13 +1396,19 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
                     label: c.label,
                     why: "forget",
                 });
-                ("forgot", messages::fill(&m.forgot, &[("label", &label), ("pos", &"")]))
+                (
+                    "forgot",
+                    messages::fill(&m.forgot, &[("label", &label), ("pos", &"")]),
+                )
             }
             None => ("refused", m.unknown_chamber.clone()),
         },
         Command::Pull(Some(label))
             if state.cfg.chat.unknown_label == chat::UnknownLabel::Refuse
-                && inner.registry.choose(uuid, Some(&label), from, dim).is_none() =>
+                && inner
+                    .registry
+                    .choose(uuid, Some(&label), from, dim)
+                    .is_none() =>
         {
             ("refused", m.unknown_chamber.clone())
         }
@@ -1416,7 +1448,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             let left = inner.registry.count_in(uuid, dim);
             let left = m.left(left.saturating_sub(1));
             match placed {
-                Ok((1, _)) => ("on_my_way", messages::fill(&m.on_my_way, &[("left", &left)])),
+                Ok((1, _)) => (
+                    "on_my_way",
+                    messages::fill(&m.on_my_way, &[("left", &left)]),
+                ),
                 Ok((place, _)) => (
                     "queued",
                     messages::fill(&m.queued, &[("place", &place), ("left", &left)]),
@@ -1472,7 +1507,10 @@ fn remember_names<'a>(
 ) {
     for &u in users.keys() {
         let Some(name) = name_of(u) else { continue };
-        if known.iter().any(|(k, v)| *v == u && k.eq_ignore_ascii_case(name)) {
+        if known
+            .iter()
+            .any(|(k, v)| *v == u && k.eq_ignore_ascii_case(name))
+        {
             continue;
         }
         let key = name.to_ascii_lowercase();

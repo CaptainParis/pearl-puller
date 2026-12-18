@@ -84,7 +84,9 @@ pub fn split(packet: &ChatPacket) -> (Option<String>, String, bool) {
 }
 
 fn extra_whisper(line: &str) -> Option<(&str, &str)> {
-    let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(line.len());
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(line.len());
     let (name, rest) = line.split_at(end);
     let text = rest
         .strip_prefix(" -> me: ")
@@ -220,7 +222,10 @@ impl ChatConfig {
             return Err("chat.prefix can't contain spaces".to_owned());
         }
         if self.messages.pulled_public.trim_start().starts_with('/') {
-            return Err("chat.messages.pulled_public is said in public chat: it can't be a command".to_owned());
+            return Err(
+                "chat.messages.pulled_public is said in public chat: it can't be a command"
+                    .to_owned(),
+            );
         }
         if !(0.0..=3600.0).contains(&self.messages.public_after_pull_delay_s) {
             return Err("chat.messages.public_after_pull_delay_s must be 0 to 3600".to_owned());
@@ -399,7 +404,10 @@ mod tests {
         c.messages.public_after_pull_delay_s = 2.5;
         c.messages.pulled_public = "Member of divinity has been pulled!".into();
         assert!(c.check().is_ok());
-        assert_eq!(c.announce("Member of divinity has been pulled!"), "Member of divinity has been pulled!");
+        assert_eq!(
+            c.announce("Member of divinity has been pulled!"),
+            "Member of divinity has been pulled!"
+        );
         c.anti_spam.enabled = true;
         assert_eq!(c.announce(&"x".repeat(300)).chars().count(), MAX_CHAT);
         let mut c = ChatConfig {
@@ -416,9 +424,15 @@ mod tests {
         assert!(Target::Same.public(true) && !Target::Same.public(false));
         assert!(!Target::Whisper.public(true) && Target::Public.public(false));
         let d = ChatConfig::default();
-        assert_eq!((d.reply_to, d.notify_to), (Target::Whisper, Target::Whisper));
+        assert_eq!(
+            (d.reply_to, d.notify_to),
+            (Target::Whisper, Target::Whisper)
+        );
         let d: ChatConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!((d.reply_to, d.notify_to), (Target::Whisper, Target::Whisper));
+        assert_eq!(
+            (d.reply_to, d.notify_to),
+            (Target::Whisper, Target::Whisper)
+        );
         let c: ChatConfig = serde_json::from_str(
             r#"{"reply_to": "public", "notify_to": "whisper", "whisper_format": "/w {player} {message}",
                 "messages": {"saved": "saved!", "reasons": {"stuck": "lag"}}}"#,
@@ -435,7 +449,10 @@ mod tests {
 
     #[test]
     fn the_public_line_delay_defaults_to_none() {
-        assert_eq!(ChatConfig::default().messages.public_after_pull_delay_s, 0.0);
+        assert_eq!(
+            ChatConfig::default().messages.public_after_pull_delay_s,
+            0.0
+        );
         let c: ChatConfig =
             serde_json::from_str(r#"{"messages": {"public_after_pull_delay_s": 1.5}}"#).unwrap();
         assert_eq!(c.messages.public_after_pull_delay_s, 1.5);
@@ -451,9 +468,16 @@ mod tests {
         // the library's own forms are untouched
         assert_eq!(heard("Bob whispers: load"), said("Bob", "load"));
         // not a whisper: public chat, a longer name, no text, other words
-        for bad in ["<Eve> Bob -> me: load", "[Eve] Bob -> me: load", "Bob -> me: ",
-                    "Bob -> you: load", "ABCDEFGHIJKLMNOPQ -> me: load", "x Bob -> me: load",
-                    "Bob  -> me: load", "-> me: load"] {
+        for bad in [
+            "<Eve> Bob -> me: load",
+            "[Eve] Bob -> me: load",
+            "Bob -> me: ",
+            "Bob -> you: load",
+            "ABCDEFGHIJKLMNOPQ -> me: load",
+            "x Bob -> me: load",
+            "Bob  -> me: load",
+            "-> me: load",
+        ] {
             let (name, _, public) = heard(bad);
             assert!(name.as_deref() != Some("Bob") || public, "{bad}");
             assert!(!name.as_deref().is_some_and(|n| n.len() > 16), "{bad}");
@@ -470,9 +494,24 @@ mod tests {
         assert_eq!(c.system_sender("<Bob> load base"), Some("Bob"));
         assert_eq!(c.system_sender("<Bob_2> x"), Some("Bob_2"));
         assert_eq!(c.system_sender("<[VIP] Bob> load"), Some("Bob"));
-        assert_eq!(c.system_sender("<[Owner] [VIP] Bob> load"), None, "one rank only");
-        for bad in ["Bob: load", "<Bo b> load", "<> load", "<Bob>load", "<Bob> ",
-                    "[Admin] <Bob> load", " <Bob> load", "<[VIP]Bob> load", "<[VIP] > load", "<[VIP] Bo b> load", "<ABCDEFGHIJKLMNOPQ> load"] {
+        assert_eq!(
+            c.system_sender("<[Owner] [VIP] Bob> load"),
+            None,
+            "one rank only"
+        );
+        for bad in [
+            "Bob: load",
+            "<Bo b> load",
+            "<> load",
+            "<Bob>load",
+            "<Bob> ",
+            "[Admin] <Bob> load",
+            " <Bob> load",
+            "<[VIP]Bob> load",
+            "<[VIP] > load",
+            "<[VIP] Bo b> load",
+            "<ABCDEFGHIJKLMNOPQ> load",
+        ] {
             assert_eq!(c.system_sender(bad), None, "{bad}");
         }
     }

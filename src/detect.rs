@@ -471,26 +471,44 @@ mod tests {
         let pearl = BlockPos::new(0, 64, 0);
         let at = |y| Some(BlockPos::new(0, y, 0));
         // a plain chamber: the pearl in water, the trapdoor in the water's top block
-        assert_eq!(find_trapdoor(pearl, column(&[(63, Cell::Water), (64, WET)])), at(64));
-        assert_eq!(find_trapdoor(pearl, column(&[(64, Cell::Water), (65, DRY)])), at(65));
         assert_eq!(
-            find_trapdoor(pearl, column(&[(64, Cell::Water), (65, Cell::Water), (66, DRY)])),
+            find_trapdoor(pearl, column(&[(63, Cell::Water), (64, WET)])),
+            at(64)
+        );
+        assert_eq!(
+            find_trapdoor(pearl, column(&[(64, Cell::Water), (65, DRY)])),
+            at(65)
+        );
+        assert_eq!(
+            find_trapdoor(
+                pearl,
+                column(&[(64, Cell::Water), (65, Cell::Water), (66, DRY)])
+            ),
             at(66)
         );
         // a bubble column counts as water
         let bubbles = column(&[(63, Cell::Water), (64, Cell::Water), (65, DRY)]);
         assert_eq!(find_trapdoor(pearl, bubbles), at(65));
         // too far up
-        assert_eq!(find_trapdoor(pearl, column(&[(64, Cell::Water), (67, DRY)])), None);
+        assert_eq!(
+            find_trapdoor(pearl, column(&[(64, Cell::Water), (67, DRY)])),
+            None
+        );
         // no water: a pearl lying about isn't in a chamber
         assert_eq!(find_trapdoor(pearl, column(&[(65, DRY)])), None);
         // never below the pearl: that's the chamber under this one
-        assert_eq!(find_trapdoor(pearl, column(&[(64, Cell::Water), (62, WET)])), None);
+        assert_eq!(
+            find_trapdoor(pearl, column(&[(64, Cell::Water), (62, WET)])),
+            None
+        );
         // a solid block hides the chamber above
         let stacked = column(&[(64, Cell::Water), (65, Cell::Solid), (66, WET)]);
         assert_eq!(find_trapdoor(pearl, stacked), None);
         // only the same column counts
-        assert_eq!(find_trapdoor(pearl, |p| if p.x == 1 { WET } else { Cell::Air }), None);
+        assert_eq!(
+            find_trapdoor(pearl, |p| if p.x == 1 { WET } else { Cell::Air }),
+            None
+        );
     }
 
     /// An open trapdoor on top to drop pearls through and a waterlogged one
@@ -498,10 +516,19 @@ mod tests {
     /// up into the top one's block.
     #[test]
     fn the_lower_of_two_trapdoors_pulls() {
-        let two = column(&[(-52, Cell::Water), (-51, Cell::Water), (-50, WET), (-49, DRY)]);
+        let two = column(&[
+            (-52, Cell::Water),
+            (-51, Cell::Water),
+            (-50, WET),
+            (-49, DRY),
+        ]);
         for y in [-51, -50, -49] {
             let pearl = BlockPos::new(0, y, 0);
-            assert_eq!(find_trapdoor(pearl, &two), Some(BlockPos::new(0, -50, 0)), "pearl at {y}");
+            assert_eq!(
+                find_trapdoor(pearl, &two),
+                Some(BlockPos::new(0, -50, 0)),
+                "pearl at {y}"
+            );
         }
     }
 

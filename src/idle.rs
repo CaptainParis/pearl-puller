@@ -192,7 +192,9 @@ pub fn best_weapon(slots: &(impl supplies::Slots + ?Sized)) -> Option<usize> {
         .chain(*supplies::INVENTORY.start()..HOTBAR_START)
     {
         let Some(item) = slots.at(slot) else { continue };
-        let Some(rank) = WEAPONS.iter().position(|w| *w == item.kind()) else { continue };
+        let Some(rank) = WEAPONS.iter().position(|w| *w == item.kind()) else {
+            continue;
+        };
         if best.is_none_or(|(r, _)| rank < r) {
             best = Some((rank, slot));
         }
@@ -303,7 +305,11 @@ mod tests {
         slots[38] = ItemStack::new(ItemKind::StoneSword, 1);
         assert_eq!(best_weapon(&slots[..]), Some(10), "iron beats stone");
         slots[40] = ItemStack::new(ItemKind::IronSword, 1);
-        assert_eq!(best_weapon(&slots[..]), Some(40), "same kind: the hotbar one");
+        assert_eq!(
+            best_weapon(&slots[..]),
+            Some(40),
+            "same kind: the hotbar one"
+        );
         assert_eq!(best_weapon(&vec![ItemStack::Empty; 46][..]), None);
     }
 

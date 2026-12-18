@@ -19,10 +19,7 @@ use azalea::{
     protocol::packets::game::ClientboundGamePacket,
 };
 use parking_lot::Mutex;
-use tokio::{
-    sync::broadcast::error::RecvError,
-    time::Instant,
-};
+use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
 use crate::request::{Hold, Job};
 
@@ -421,9 +418,9 @@ impl ServerView {
                 }
             }
             ClientboundGamePacket::SectionBlocksUpdate(p) => {
-                if let Some(w) = watch
-                    .filter(|w| azalea::core::position::ChunkSectionPos::from(w.trapdoor) == p.section_pos)
-                {
+                if let Some(w) = watch.filter(|w| {
+                    azalea::core::position::ChunkSectionPos::from(w.trapdoor) == p.section_pos
+                }) {
                     for s in p
                         .states
                         .iter()
@@ -1055,10 +1052,7 @@ mod tests {
     fn pearl_gone_before_first_click_is_a_failure() {
         let mut v = Verify::new(CLOSED, 2, 40);
         v.on_pearl_removed();
-        assert_eq!(
-            v.poll(Duration::ZERO),
-            failed(Reason::PearlMissing)
-        );
+        assert_eq!(v.poll(Duration::ZERO), failed(Reason::PearlMissing));
         assert_eq!(v.clicks(), 0);
     }
 

@@ -4,14 +4,14 @@ use std::time::Duration;
 use azalea::{BlockPos, prelude::*};
 use tokio::time::Instant;
 
-use crate::pull::Outcome;
-use crate::request::Job;
-use crate::webhook::Event as Hook;
-use crate::{messages, pull, supplies};
 use super::{
     BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, State, announce, attach_active, attach_started,
     job_queued, notify, record_outcome, unix_now,
 };
+use crate::pull::Outcome;
+use crate::request::Job;
+use crate::webhook::Event as Hook;
+use crate::{messages, pull, supplies};
 
 pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     let _busy = BusyGuard(state.inner.clone());
@@ -170,7 +170,6 @@ pub(super) fn finish(
     }
 }
 
-
 fn near_xz(a: BlockPos, b: BlockPos) -> bool {
     (a.x - b.x).abs() <= HOME_MAX && (a.z - b.z).abs() <= HOME_MAX
 }
@@ -183,7 +182,12 @@ pub(super) fn settle_home_here(bot: &Client, state: &State) {
     }
     let Ok(here) = bot.position() else { return };
     let dim = bot.world_name().ok().map(|w| w.to_string());
-    settle_home(&mut state.inner.lock(), state.cfg.home, BlockPos::from(here), dim.as_deref());
+    settle_home(
+        &mut state.inner.lock(),
+        state.cfg.home,
+        BlockPos::from(here),
+        dim.as_deref(),
+    );
 }
 
 pub(super) fn settle_home(
@@ -223,7 +227,11 @@ pub(super) fn settle_home(
 /// Where to walk after a job: home, unless more jobs wait or an attach
 /// ended the job (the person has, or just had, the bot: no walk is started
 /// or re-issued for it).
-pub(super) fn home_to_walk(outcome: Outcome, home: Option<BlockPos>, more_jobs: bool) -> Option<BlockPos> {
+pub(super) fn home_to_walk(
+    outcome: Outcome,
+    home: Option<BlockPos>,
+    more_jobs: bool,
+) -> Option<BlockPos> {
     if more_jobs || outcome == Outcome::Failed(pull::Reason::Attached) {
         return None;
     }
@@ -274,4 +282,3 @@ pub(super) async fn walk_home_stoppable(
     )
     .await
 }
-
