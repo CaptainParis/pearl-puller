@@ -10,6 +10,7 @@ name: pearl_puller release
 on:
   push:
     tags: ["pearl-puller-v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write

@@ -1,0 +1,53 @@
+# Daily: when Dripleaf's code changed, update to it, test, and release.
+name: Dripleaf update
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: dripleaf-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRIPLEAF: CaptainParis/dripleaf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check for a Dripleaf code change
+        id: check
+        run: |
+          old=$(grep -m1 -o 'dripleaf?branch=main#[0-9a-f]*' Cargo.lock | cut -d'#' -f2)
+          new=$(gh api "repos/$DRIPLEAF/commits/main" --jq .sha)
+          changed=$(gh api "repos/$DRIPLEAF/compare/$old...$new" \
+            --jq '[.files[].filename | select(test("\\.rs$|\\.toml$|^Cargo\\.lock$|^vendor/"))] | length')
+          echo "$old -> $new, $changed code files"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          [ "$changed" -gt 0 ] && echo "update=1" >> "$GITHUB_OUTPUT" || true
+      - name: Update and test
+        if: steps.check.outputs.update
+        run: |
+          gh api "repos/$DRIPLEAF/contents/rust-toolchain.toml?ref=${{ steps.check.outputs.new }}" \
+            -H "Accept: application/vnd.github.raw" > rust-toolchain.toml
+          cargo update -p azalea -p azalea-attach -p azalea-inventory -p azalea-registry -p simdnbt
+          cargo test --locked
+      - name: Release
+        if: steps.check.outputs.update
+        run: |
+          last=$(git tag -l 'pearl-puller-v*' --sort=-v:refname | head -1)
+          IFS=. read -r major minor patch <<< "${last#pearl-puller-v}"
+          tag="pearl-puller-v$major.$minor.$((patch + 1))"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Dripleaf ${{ steps.check.outputs.new }}"
+          git tag "$tag"
+          git push origin HEAD:main "$tag"
+          gh workflow run pearl-puller-release.yml --ref "$tag"
