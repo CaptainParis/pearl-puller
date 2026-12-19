@@ -877,6 +877,9 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
                 .iter()
                 .find(|c| c.pearl_uuid == p.uuid)
                 .map(|c| c.owner);
+            if let Some(owner) = known {
+                println!("pearl {} of {owner} seen again (id {})", p.uuid, p.id.0);
+            }
             if !inner
                 .tracker
                 .add(p.id.0, p.uuid, p.data, known, tick, |id| {
@@ -897,6 +900,28 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
                 if let Some(pearl) = inner.tracker.remove(id.0) {
                     removed_any = true;
                     let me = *me.get_or_insert_with(|| bot.position().ok());
+                    if let Some(c) = inner
+                        .registry
+                        .chambers
+                        .iter()
+                        .find(|c| c.pearl_uuid == pearl.uuid)
+                    {
+                        let dist = me.map(|m| m.distance_to(c.trapdoor.center()));
+                        let near_tag = if dist.is_some_and(|d| d <= NEAR_DISTANCE) {
+                            "near"
+                        } else {
+                            "far"
+                        };
+                        println!(
+                            "pearl {} of {} at {} removed (id {}, dist {}, {})",
+                            pearl.uuid,
+                            c.owner,
+                            c.trapdoor,
+                            id.0,
+                            dist.map_or_else(|| "?".to_owned(), |d| format!("{d:.1}")),
+                            near_tag,
+                        );
+                    }
                     let near = |c: &Chamber| {
                         me.is_some_and(|me| me.distance_to(c.trapdoor.center()) <= NEAR_DISTANCE)
                     };
@@ -996,12 +1021,15 @@ fn on_tick(bot: &Client, state: &State) {
             None => Vec::new(),
         };
         for c in forgotten {
-            println!("forgot chamber at {} (owner {})", c.trapdoor, c.owner);
             let why = if c.removed_at.is_some() {
                 "pearl_gone"
             } else {
                 "trapdoor_gone"
             };
+            println!(
+                "forgot chamber at {} (owner {}, pearl {}, why {why})",
+                c.trapdoor, c.owner, c.pearl_uuid
+            );
             state.hooks.send(Hook::ChamberForgotten {
                 owner: c.owner,
                 trapdoor: c.trapdoor,
@@ -1290,7 +1318,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 let owner_name = pull::name_of(bot, owner);
                 let allowed = whitelisted(&state.cfg.whitelist, owner);
                 println!(
-                    "a pearl of {} ({owner}) is saved at {trapdoor}{}",
+                    "a pearl of {} ({owner}, pearl {pearl_uuid}) is saved at {trapdoor}{}",
                     owner_name.as_deref().unwrap_or("?"),
                     if allowed {
                         ""

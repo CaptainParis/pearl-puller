@@ -32,7 +32,10 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         Some(false) => "armed pull",
         Some(true) => "standby",
     };
-    println!("{kind} for {} at {}", job.player, job.trapdoor);
+    println!(
+        "{kind} for {} at {} (pearl {})",
+        job.player, job.trapdoor, job.pearl_uuid
+    );
     settle_home_here(&bot, &state);
     let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
     let opts = pull::PullOpts {
@@ -50,6 +53,9 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         bot.stop_pathfinding();
     }
     println!("pull for {}: {outcome:?}", job.player);
+    if outcome == Outcome::Failed(pull::Reason::PearlMissing) {
+        log_missing_pearl(&bot, &job);
+    }
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
@@ -336,4 +342,31 @@ pub(super) async fn walk_home_stoppable(
         || bot.stop_pathfinding(),
     )
     .await
+}
+
+fn log_missing_pearl(bot: &Client, job: &Job) {
+    let trapdoor = job.trapdoor.center();
+    let dist_str = bot.position().ok().map_or_else(
+        || "?".to_owned(),
+        |p| format!("{:.1}", p.distance_to(trapdoor)),
+    );
+    let in_index = bot.entity_by_uuid(job.pearl_uuid).is_some();
+    let nearby: Vec<_> = {
+        let mut ecs = bot.ecs.write();
+        let mut query = ecs.query_filtered::<(
+            &azalea::entity::Position,
+            &azalea::entity::EntityUuid,
+            &azalea::core::entity_id::MinecraftEntityId,
+        ), azalea::ecs::prelude::With<azalea::entity::metadata::EnderPearl>>(
+        );
+        query
+            .iter(&ecs)
+            .filter(|(pos, _, _)| (**pos).distance_to(trapdoor) <= 6.0)
+            .map(|(pos, uuid, id)| (**uuid, id.0, BlockPos::from(**pos)))
+            .collect()
+    };
+    println!(
+        "missing pearl {} at {} (bot dist {}, in_index {}, nearby_pearls {:?})",
+        job.pearl_uuid, job.trapdoor, dist_str, in_index, nearby
+    );
 }
