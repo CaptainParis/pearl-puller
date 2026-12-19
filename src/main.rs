@@ -456,7 +456,7 @@ async fn main() -> AppExit {
             // limit going; the Microsoft sign-in is already cached, so a retry doesn't ask again
             Err(e) if e.to_string().contains("HTTP 429") => {
                 eprintln!(
-                    "can't log in as {}: too many sign-ins from this address; trying again in {} min",
+                    "can't log in as {}: too many sign-ins from this address ({e}); trying again in {} min",
                     cfg.account,
                     wait.as_secs() / 60
                 );

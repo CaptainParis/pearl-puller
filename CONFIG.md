@@ -85,7 +85,10 @@ A JSON file, every field optional:
   account's email, used only to tell cached logins apart). A Microsoft login is cached in
   `auth_cache` and refreshed automatically. Run `pearl_puller config.json --login` once to
   log in: it prints a link and a code to enter at microsoft.com/link, then exits. If the
-  cached login stops working, the bot prints the same link in its log and waits.
+  cached login stops working, the bot prints the same link in its log and waits. If the
+  host keeps getting "too many sign-ins from this address", run `--login` on another
+  computer with the same `account` and copy its `auth_cache` file to the host: the bot uses
+  the cached token without signing in for about a day.
 - `home`: where the bot waits and walks back to after a pull. Without it, home is where the
   bot stands when it first goes out to pull, once it stands near one of its chambers. It is
   not the spawn point: on a server with a queue, like 2b2t, that is the queue. A `home`
