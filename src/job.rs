@@ -6,12 +6,21 @@ use tokio::time::Instant;
 
 use super::{
     BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, State, announce, attach_active, attach_started,
-    job_queued, notify, record_outcome, unix_now,
+    job_queued, record_outcome, tell, unix_now,
 };
 use crate::pull::Outcome;
 use crate::request::Job;
-use crate::webhook::Event as Hook;
-use crate::{messages, pull, supplies};
+use crate::webhook::{Event as Hook, Webhooks};
+use crate::{messages, pull, registry, supplies};
+
+/// Where the bot waits between jobs: a spot in one dimension. It is only
+/// walked to from inside that dimension (the same coordinates in another
+/// world are somewhere else).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HomeSpot {
+    pub(super) pos: BlockPos,
+    pub(super) dimension: String,
+}
 
 pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     let _busy = BusyGuard(state.inner.clone());
@@ -60,6 +69,8 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         // the owner arrives at the chamber, next to the bot
         let drop = async {
             bot.wait_ticks(20).await;
+            // the inventory is open meanwhile: auto-totem keeps off
+            let _hands = state.hands.take();
             supplies::drop_pearls(&bot, job.uuid, state.cfg.drop_pearls).await
         };
         match pull::before_attach(drop, attach_started(bot.clone(), state.clone())).await {
@@ -73,9 +84,10 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
             None => {}
         }
     }
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
     let (home, more_jobs) = {
         let inner = state.inner.lock();
-        (inner.home, !inner.queue.is_empty())
+        (inner.home_in(dimension.as_deref()), !inner.queue.is_empty())
     };
     if let Some(home) = home_to_walk(outcome, home, more_jobs) {
         let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
@@ -85,6 +97,12 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
             Home::Attached => println!("a client attached: not walking home"),
         }
     }
+}
+
+/// Only a successful pull that was asked for in global chat gets `<player>, pulled`
+/// in global chat; every failure, whisper pull, and API pull goes by `/msg`.
+pub(super) fn finish_goes_public(job: &Job, outcome: Outcome) -> bool {
+    outcome == Outcome::Pulled && job.asked_in_public()
 }
 
 /// Report a job's outcome: tell the owner, update the chambers, the
@@ -97,13 +115,22 @@ pub(super) fn finish(
     job: &Job,
     outcome: Outcome,
 ) {
-    let text = state.cfg.chat.messages.outcome(outcome);
+    let public_reply = finish_goes_public(job, outcome);
+    let text = if public_reply {
+        state.cfg.chat.messages.pulled.clone()
+    } else {
+        state
+            .cfg
+            .chat
+            .messages
+            .outcome_for(outcome, job.label.as_deref())
+    };
     // an arm made while they were offline has no name yet; a whisper to
     // someone offline goes nowhere; a cancel was their own doing
     if outcome != Outcome::Failed(pull::Reason::Cancelled)
         && let Some(name) = pull::name_of(bot, job.uuid)
     {
-        notify(bot, inner, attached, &name, &text);
+        tell(bot, inner, attached, &name, &text, public_reply);
     }
     let public = &state.cfg.chat.messages.pulled_public;
     if outcome == Outcome::Pulled && !public.is_empty() {
@@ -125,13 +152,22 @@ pub(super) fn finish(
         }
     }
     let dimension = bot.world_name().ok().map(|w| w.to_string());
-    record_outcome(
-        &mut inner.registry,
-        job.trapdoor,
-        dimension.as_deref(),
-        outcome,
-    );
-    state.hooks.send(match outcome {
+    conclude(&state.hooks, inner, job, outcome, dimension.as_deref());
+}
+
+/// The part of [`finish`] that needs nothing from the bot (so it also ends
+/// the jobs a disconnect leaves in the queue): update the chambers, the
+/// webhooks, the API's state and anyone waiting on the job. `dimension` is
+/// the bot's, for a pull that worked.
+pub(super) fn conclude(
+    hooks: &Webhooks,
+    inner: &mut Inner,
+    job: &Job,
+    outcome: Outcome,
+    dimension: Option<&str>,
+) {
+    record_outcome(&mut inner.registry, job.trapdoor, dimension, outcome);
+    hooks.send(match outcome {
         Outcome::Pulled => Hook::PullDone {
             player: job.player.clone(),
             uuid: job.uuid,
@@ -168,6 +204,21 @@ pub(super) fn finish(
     if let Some(waiter) = inner.waiters.remove(&job.uuid) {
         let _ = waiter.send(outcome);
     }
+}
+
+/// A disconnect ends every plain pull still in the queue as
+/// `Failed(Disconnected)`: after the rejoin (minutes later, maybe through a
+/// queue) nobody expects it any more, and the bot may come back somewhere
+/// else. Armed pulls and standbys stay: waiting out a restart is what they
+/// are for, and they run out on their own. The chat lines held for the old
+/// connection go too.
+pub(super) fn drop_stale_on_disconnect(hooks: &Webhooks, inner: &mut Inner) {
+    for job in inner.queue.take_unheld() {
+        let outcome = Outcome::Failed(pull::Reason::Disconnected);
+        println!("pull for {}: {outcome:?} (queued)", job.player);
+        conclude(hooks, inner, &job, outcome, None);
+    }
+    inner.outbox.clear();
 }
 
 fn near_xz(a: BlockPos, b: BlockPos) -> bool {
@@ -208,7 +259,7 @@ pub(super) fn settle_home(
     if !traps.clone().any(|t| near_xz(t, here)) {
         return;
     }
-    inner.home = Some(match configured {
+    let pos = match configured {
         Some(home) if near_xz(home, here) || traps.any(|t| near_xz(t, home)) => home,
         Some(home) => {
             println!(
@@ -221,6 +272,10 @@ pub(super) fn settle_home(
             println!("home is here, {here}");
             here
         }
+    };
+    inner.home = Some(HomeSpot {
+        pos,
+        dimension: dimension.unwrap_or(registry::DEFAULT_DIMENSION).to_owned(),
     });
 }
 

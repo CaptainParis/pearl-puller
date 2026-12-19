@@ -15,6 +15,7 @@ use std::{
 use base64::Engine;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -43,9 +44,9 @@ pub enum Kind {
 
 /// What became of a request.
 pub enum Queued {
-    /// A new job: how many jobs run before (and including) it, and where
-    /// its outcome arrives.
-    New(usize, oneshot::Receiver<Outcome>),
+    /// A new job: how many jobs run before (and including) it, and (for pulls)
+    /// where its outcome arrives.
+    New(usize, Option<oneshot::Receiver<Outcome>>),
     /// The player's armed pull or standby now runs out this many seconds
     /// from now.
     Extended(u64),
@@ -147,8 +148,26 @@ const MAX_FAILURES: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(30);
 const MAX_TRACKED_IPS: usize = 1024;
 
-/// Failed logins per remote IP: after [`MAX_FAILURES`] in a row the IP gets
-/// 429 for [`LOCKOUT`] without its credentials being looked at.
+/// The address a client is counted under: an IPv4 address as it is (also
+/// when it comes IPv4-mapped), an IPv6 address as its /64. One IPv6 host
+/// usually has a whole /64 to pick source addresses from, so counting each
+/// address on its own would be no limit at all.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let network = u128::from(v6) & !u128::from(u64::MAX);
+                IpAddr::V6(network.into())
+            }
+        },
+    }
+}
+
+/// Failed logins per remote address ([`client_key`]): after
+/// [`MAX_FAILURES`] in a row it gets 429 for [`LOCKOUT`] without its
+/// credentials being looked at.
 #[derive(Default)]
 pub struct Lockout {
     ips: HashMap<IpAddr, Failures>,
@@ -160,12 +179,38 @@ struct Failures {
     last: Instant,
 }
 
+impl Failures {
+    fn locked(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|until| now < until)
+    }
+
+    /// Nothing a new failure would add to: the lock is over and the last
+    /// failure is old enough to start a new count.
+    fn expired(&self, now: Instant) -> bool {
+        !self.locked(now) && now.duration_since(self.last) >= LOCKOUT
+    }
+}
+
 impl Lockout {
     pub fn locked(&self, ip: IpAddr, now: Instant) -> bool {
-        self.ips
-            .get(&ip)
-            .and_then(|f| f.locked_until)
-            .is_some_and(|until| now < until)
+        self.ips.get(&client_key(ip)).is_some_and(|f| f.locked(now))
+    }
+
+    /// Make room for one more address: drop everything expired, else the
+    /// oldest entry that isn't locked, and only when every entry is locked
+    /// the oldest of those (so filling the table never unlocks an address
+    /// while there is anything else to drop).
+    fn make_room(&mut self, now: Instant) {
+        self.ips.retain(|_, f| !f.expired(now));
+        if self.ips.len() < MAX_TRACKED_IPS {
+            return;
+        }
+        let oldest = self
+            .ips
+            .iter()
+            .min_by_key(|(_, f)| (f.locked(now), f.last))
+            .map(|(ip, _)| *ip);
+        oldest.map(|ip| self.ips.remove(&ip));
     }
 
     /// A success doesn't clear the count (one valid login would otherwise
@@ -175,13 +220,9 @@ impl Lockout {
         if ok {
             return;
         }
+        let ip = client_key(ip);
         if !self.ips.contains_key(&ip) && self.ips.len() >= MAX_TRACKED_IPS {
-            let oldest = self
-                .ips
-                .iter()
-                .min_by_key(|(_, f)| f.last)
-                .map(|(ip, _)| *ip);
-            oldest.map(|ip| self.ips.remove(&ip));
+            self.make_room(now);
         }
         let f = self.ips.entry(ip).or_insert(Failures {
             count: 0,
@@ -209,9 +250,17 @@ pub struct Timeouts {
     pub per_job: Duration,
 }
 
-/// Compare without stopping at the first difference.
+/// Whether two secrets are equal, in time that tells nothing about them:
+/// both are hashed to the same length first (so neither the length of the
+/// password nor where a guess goes wrong shows), and the hashes compared
+/// without stopping at the first difference.
 fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+    let (a, b) = (Sha256::digest(a), Sha256::digest(b));
+    let diff = a
+        .iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 /// Who is asking: a player, the admin (the management TUI), or a peer (a
@@ -260,11 +309,16 @@ pub fn authenticate(
             Err(401)
         };
     }
-    let player = user.parse().ok().or_else(|| uuid_of(user)).ok_or(401u16)?;
-    let expected = auth.users.get(&player).ok_or(401u16)?;
-    if !same(expected.as_bytes(), password.as_bytes()) {
+    let player: Option<Uuid> = user.parse().ok().or_else(|| uuid_of(user));
+    let expected = player.and_then(|p| auth.users.get(&p));
+    // an unknown user costs one comparison too, like a wrong password
+    let matches = same(
+        expected.map_or(&[][..], |e| e.as_bytes()),
+        password.as_bytes(),
+    );
+    let (Some(player), Some(_), true) = (player, expected, matches) else {
         return Err(401);
-    }
+    };
     if !crate::request::whitelisted(&auth.whitelist, player) {
         return Err(403);
     }
@@ -305,23 +359,30 @@ pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request,
     if !version.starts_with("HTTP/1.") {
         return Err(400);
     }
-    let (mut authorization, mut length, mut browser) = (None, 0usize, false);
+    let (mut authorization, mut length, mut browser) = (None, None::<usize>, false);
     for line in lines.take_while(|l| !l.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         let name = name.trim();
-        let name_bytes = name.as_bytes();
+        let sec_fetch = name
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"sec-fetch-"));
         if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.trim().to_owned());
         } else if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse().map_err(|_| 400u16)?;
+            // two lengths (even equal ones) are how requests get smuggled
+            // past a proxy that reads the other one
+            if length.is_some() {
+                return Err(400);
+            }
+            length = Some(value.trim().parse().map_err(|_| 400u16)?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(501);
-        } else if name.eq_ignore_ascii_case("origin")
-            || (name_bytes.len() >= 10 && name_bytes[..10].eq_ignore_ascii_case(b"sec-fetch-"))
-        {
+        } else if name.eq_ignore_ascii_case("origin") || sec_fetch {
             browser = true;
         }
     }
+    let length = length.unwrap_or(0);
     if length > MAX_BODY {
         return Err(413);
     }
@@ -380,10 +441,15 @@ pub async fn route(
         return (403, String::new());
     }
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
-    let player = match (login, req.method.as_str(), path) {
-        (Login::Player(player), ..) => player,
-        (Login::Peer, "GET", "/info") => return (200, backend.info().to_string()),
-        (Login::Peer, ..) => {
+    let method = req.method.as_str();
+    let player = match login {
+        Login::Player(player) => player,
+        // the admin has its own routes and no player to act for
+        Login::Admin => return route_admin(method, path, query, &req.body, backend),
+        Login::Peer if (method, path) == ("GET", "/info") => {
+            return (200, backend.info().to_string());
+        }
+        Login::Peer => {
             let Some(player) = param(query, "player").and_then(|p| p.parse::<Uuid>().ok()) else {
                 return (400, failed("bad_request", "player=UUID"));
             };
@@ -392,36 +458,14 @@ pub async fn route(
             }
             player
         }
-        (Login::Admin, "GET", "/status") => return (200, backend.admin_status().to_string()),
-        (Login::Admin, "GET", "/chambers") => return (200, backend.all_chambers().to_string()),
-        // the admin has no pearls; detach is handled below
-        (Login::Admin, "POST", "/pull" | "/arm" | "/standby" | "/cancel") => {
-            return (403, failed("admin_cannot_pull", "the admin can't pull"));
-        }
-        (Login::Admin, "GET", "/chat") => {
-            let after = param(query, "after")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            return (200, backend.chat_log(after).to_string());
-        }
-        (Login::Admin, "POST", "/chat") => {
-            let Some(text) = chat_text(&req.body) else {
-                return (400, failed("bad_text", "1 to 256 characters, one line"));
-            };
-            return match backend.send_chat(text) {
-                Ok(()) => (200, json!({"result": "sent"}).to_string()),
-                Err(why) => (409, failed("bot_offline", why)),
-            };
-        }
-        (Login::Admin, ..) => Uuid::nil(),
     };
     // a peer's requests always return at once; the hub polls /status
     let peer_login = login == Login::Peer;
-    let act = req.method == "POST" && matches!(path, "/pull" | "/arm" | "/standby" | "/cancel");
+    let act = method == "POST" && ACTS.contains(&path);
     if act && !auth.acts.lock().allow(player, now) {
         return (429, failed("slow_down", "slow down"));
     }
-    match (req.method.as_str(), path) {
+    match (method, path) {
         ("GET", "/status") => (200, backend.status(player).to_string()),
         ("GET", "/chambers") => (200, backend.chambers(player).to_string()),
         ("POST", "/cancel") => match backend.cancel(player) {
@@ -456,15 +500,60 @@ pub async fn route(
             )
             .await
         }
-        ("POST", "/detach") if !peer_login => match backend.detach() {
-            Some(true) => (200, json!({"result": "detached"}).to_string()),
-            Some(false) => (409, failed("not_attached", "nobody is attached")),
-            None => (404, failed("attach_off", "attach is off")),
-        },
-        (_, "/status" | "/chambers" | "/pull" | "/arm" | "/standby" | "/cancel" | "/detach") => {
-            (405, String::new())
-        }
+        ("POST", "/detach") if !peer_login => detach(backend),
+        (_, "/status" | "/chambers" | "/detach") => (405, String::new()),
+        (_, path) if ACTS.contains(&path) => (405, String::new()),
         _ => (404, String::new()),
+    }
+}
+
+/// The calls that act for a player (and count against [`MAX_ACTS`]).
+const ACTS: [&str; 4] = ["/pull", "/arm", "/standby", "/cancel"];
+
+/// The `admin` login's routes: the whole bot's status and chambers, the
+/// chat console and the detach. It has no pearls, so nothing that acts for
+/// a player.
+fn route_admin(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    backend: &dyn Backend,
+) -> (u16, String) {
+    match (method, path) {
+        ("GET", "/status") => (200, backend.admin_status().to_string()),
+        ("GET", "/chambers") => (200, backend.all_chambers().to_string()),
+        ("GET", "/chat") => {
+            let after = param(query, "after")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            (200, backend.chat_log(after).to_string())
+        }
+        ("POST", "/chat") => {
+            let Some(text) = chat_text(body) else {
+                return (400, failed("bad_text", "1 to 256 characters, one line"));
+            };
+            match backend.send_chat(text) {
+                Ok(()) => (200, json!({"result": "sent"}).to_string()),
+                Err(why) => (409, failed("bot_offline", why)),
+            }
+        }
+        ("POST", "/detach") => detach(backend),
+        ("POST", path) if ACTS.contains(&path) => {
+            (403, failed("admin_cannot_pull", "the admin can't pull"))
+        }
+        (_, "/status" | "/chambers" | "/chat" | "/detach") => (405, String::new()),
+        (_, path) if ACTS.contains(&path) => (405, String::new()),
+        _ => (404, String::new()),
+    }
+}
+
+/// `POST /detach`, for a player or the admin.
+fn detach(backend: &dyn Backend) -> (u16, String) {
+    match backend.detach() {
+        Some(true) => (200, json!({"result": "detached"}).to_string()),
+        Some(false) => (409, failed("not_attached", "nobody is attached")),
+        None => (404, failed("attach_off", "attach is off")),
     }
 }
 
@@ -484,7 +573,8 @@ async fn pull(
     wait: Option<Duration>,
 ) -> (u16, String) {
     let (jobs, outcome) = match backend.pull(player, name, label, kind) {
-        Ok(Queued::New(jobs, outcome) | Queued::Fired(jobs, outcome)) => (jobs, outcome),
+        Ok(Queued::New(jobs, outcome)) => (jobs, outcome),
+        Ok(Queued::Fired(jobs, outcome)) => (jobs, Some(outcome)),
         Ok(Queued::Extended(expires_in)) => {
             let body = json!({"result": "extended", "expires_in": expires_in});
             return (202, body.to_string());
@@ -494,7 +584,7 @@ async fn pull(
             return (refusal.status(), body);
         }
     };
-    let Some(per_job) = wait else {
+    let (Some(per_job), Some(outcome)) = (wait, outcome) else {
         let result = match kind {
             Kind::Arm => "armed",
             Kind::Standby => "standby",
@@ -522,7 +612,7 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     listener: Listener,
 ) -> std::io::Result<()> {
     let (r, mut w) = tokio::io::split(stream);
-    let mut r = tokio::io::BufReader::new(r);
+    let mut r = tokio::io::BufReader::with_capacity(2048, r);
     let (status, body) = match timeout(t.read, read_request(&mut r)).await {
         Err(_) => (408, String::new()),
         Ok(Err(status)) => (status, String::new()),
@@ -563,9 +653,17 @@ pub async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{challenge}\r\n",
         body.len()
     );
-    w.write_all(head.as_bytes()).await?;
-    w.write_all(body.as_bytes()).await?;
-    w.shutdown().await
+    // a client that asks and then never reads must not keep its place
+    // (one of MAX_CONNECTIONS) for good
+    let answer = async {
+        w.write_all(head.as_bytes()).await?;
+        w.write_all(body.as_bytes()).await?;
+        w.shutdown().await
+    };
+    match timeout(t.read, answer).await {
+        Ok(written) => written,
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
 }
 
 /// Open connections per remote address.
@@ -577,6 +675,7 @@ struct IpSlot(Arc<PerIp>, IpAddr);
 
 impl PerIp {
     fn take(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlot> {
+        let ip = client_key(ip);
         let mut m = self.0.lock();
         let n = m.entry(ip).or_insert(0);
         if *n >= MAX_PER_IP {
@@ -599,8 +698,40 @@ impl Drop for IpSlot {
     }
 }
 
+/// What to do about an error from `accept()`.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptError {
+    /// One connection went wrong (the client hung up before we took it):
+    /// take the next.
+    Skip,
+    /// The process or the system is out of file descriptors: wait for some
+    /// to be closed, then go on with the same listener.
+    Wait,
+    /// The listener itself is broken: give it up.
+    Fatal,
+}
+
+/// How long to wait when no file descriptor is free.
+const ACCEPT_WAIT: Duration = Duration::from_millis(250);
+
+fn accept_error(e: &std::io::Error) -> AcceptError {
+    use std::io::ErrorKind;
+    // EMFILE and ENFILE have no stable `ErrorKind`; the numbers are the
+    // same on Linux, macOS and the BSDs
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    match (e.kind(), e.raw_os_error()) {
+        (ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::Interrupted, _) => {
+            AcceptError::Skip
+        }
+        (_, Some(EMFILE | ENFILE)) if cfg!(unix) => AcceptError::Wait,
+        _ => AcceptError::Fatal,
+    }
+}
+
 /// Accept connections forever, at most [`MAX_CONNECTIONS`] at a time and
 /// [`MAX_PER_IP`] from one address (extra ones are closed straight away).
+/// Only an error that means the listener is broken ends it.
 pub async fn serve(
     bind: &str,
     auth: Arc<Auth>,
@@ -612,7 +743,17 @@ pub async fn serve(
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let per_ip = Arc::new(PerIp::default());
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => match accept_error(&e) {
+                AcceptError::Skip => continue,
+                AcceptError::Wait => {
+                    tokio::time::sleep(ACCEPT_WAIT).await;
+                    continue;
+                }
+                AcceptError::Fatal => return Err(e),
+            },
+        };
         let Some(ip_slot) = per_ip.take(peer.ip()) else {
             continue;
         };
@@ -697,7 +838,7 @@ mod tests {
             if kind != Kind::Pull {
                 self.holds.lock().insert(player);
             }
-            Ok(Queued::New(1, rx))
+            Ok(Queued::New(1, (kind == Kind::Pull).then_some(rx)))
         }
         fn cancel(&self, player: Uuid) -> bool {
             self.holds.lock().remove(&player)
@@ -830,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn lockout_evicts_oldest_when_full() {
+    fn a_full_lockout_table_keeps_the_locked_addresses() {
         let mut l = Lockout::default();
         let t0 = Instant::now();
         let addr = |i: usize| IpAddr::V4(Ipv4Addr::from(i as u32 + 1));
@@ -846,9 +987,77 @@ mod tests {
         let later = t0 + Duration::from_secs(1);
         l.record(addr(MAX_TRACKED_IPS), false, later);
         assert_eq!(l.ips.len(), MAX_TRACKED_IPS);
-        assert!(!l.locked(addr(0), later), "oldest entry evicted");
-        assert!(l.ips.contains_key(&addr(1)));
+        // flooding the table doesn't unlock anyone: the oldest entry that
+        // isn't locked goes
+        assert!(l.locked(addr(0), later), "the locked entry stays");
+        assert!(!l.ips.contains_key(&addr(1)), "oldest unlocked evicted");
+        assert!(l.ips.contains_key(&addr(2)));
         assert!(l.ips.contains_key(&addr(MAX_TRACKED_IPS)));
+        // once entries are old, they all go before anything else does
+        let much_later = later + LOCKOUT * 2;
+        l.record(addr(MAX_TRACKED_IPS + 1), false, much_later);
+        assert_eq!(l.ips.len(), 1);
+        // every entry locked: the oldest of them makes room
+        let mut l = Lockout::default();
+        for i in 0..MAX_TRACKED_IPS {
+            for _ in 0..MAX_FAILURES {
+                l.record(addr(i), false, t0 + Duration::from_millis(i as u64));
+            }
+        }
+        l.record(addr(MAX_TRACKED_IPS), false, later);
+        assert_eq!(l.ips.len(), MAX_TRACKED_IPS);
+        assert!(!l.ips.contains_key(&addr(0)));
+        assert!(l.locked(addr(1), later));
+    }
+
+    #[test]
+    fn ipv6_addresses_count_as_their_64() {
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(client_key(ip(7)), ip(7));
+        assert_eq!(client_key(v6("::ffff:10.0.0.7")), ip(7), "IPv4-mapped");
+        assert_eq!(
+            client_key(v6("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            v6("2001:db8:1:2::")
+        );
+        // guesses spread over one /64 are one client
+        let mut l = Lockout::default();
+        let t0 = Instant::now();
+        for host in 1..=MAX_FAILURES {
+            l.record(v6(&format!("2001:db8:1:2::{host:x}")), false, t0);
+        }
+        assert!(l.locked(v6("2001:db8:1:2::ffff"), t0));
+        assert!(!l.locked(v6("2001:db8:1:3::1"), t0), "another /64");
+        assert_eq!(l.ips.len(), 1);
+        // and so are its connections
+        let per_ip = Arc::new(PerIp::default());
+        let held: Vec<_> = (0..MAX_PER_IP)
+            .map(|i| per_ip.take(v6(&format!("2001:db8::{i:x}"))).unwrap())
+            .collect();
+        assert!(per_ip.take(v6("2001:db8::ffff")).is_none());
+        assert!(per_ip.take(v6("2001:db8:0:1::1")).is_some());
+        drop(held);
+        assert!(per_ip.0.lock().is_empty(), "the places are given back");
+    }
+
+    #[test]
+    fn accept_errors_end_the_listener_only_when_it_is_broken() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::Interrupted,
+        ] {
+            assert_eq!(accept_error(&Error::from(kind)), AcceptError::Skip);
+        }
+        #[cfg(unix)]
+        for errno in [23, 24] {
+            let e = Error::from_raw_os_error(errno);
+            assert_eq!(accept_error(&e), AcceptError::Wait, "errno {errno}");
+        }
+        assert_eq!(
+            accept_error(&Error::from(ErrorKind::InvalidInput)),
+            AcceptError::Fatal
+        );
     }
 
     #[tokio::test]
@@ -910,6 +1119,10 @@ mod tests {
             Err(401)
         );
         assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"abc", b"ab"));
+        assert!(same(b"", b"") && !same(b"", b"a"));
+        // a user with no password on file never matches an empty one
+        assert_eq!(check(&basic("carol", "")), Err(401));
+        assert_eq!(check(&basic(&Uuid::from_u128(9).to_string(), "")), Err(401));
     }
 
     #[tokio::test]
@@ -940,6 +1153,57 @@ mod tests {
         ] {
             assert_eq!(read_request(&mut bad.as_bytes()).await, Err(400), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_content_length_is_refused() {
+        for bad in [
+            "POST /chat HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+            "POST /chat HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 0\r\n\r\nhi",
+            "POST /chat HTTP/1.1\r\nContent-Length: 0\r\nCONTENT-LENGTH: 2\r\n\r\nhi",
+        ] {
+            assert_eq!(read_request(&mut bad.as_bytes()).await, Err(400), "{bad:?}");
+        }
+        let one = "POST /chat HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi";
+        let req = read_request(&mut one.as_bytes()).await.unwrap();
+        assert_eq!(req.body, b"hi");
+        // through the whole connection: 400 with a JSON body, nothing said
+        let b = Fake::default();
+        let raw = format!(
+            "POST /chat HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+            basic("admin", "adminpw")
+        );
+        assert_eq!(
+            exchange(raw.as_bytes(), &b).await,
+            (400, failed("bad_request", "Bad Request"))
+        );
+        assert!(b.said.lock().is_empty());
+    }
+
+    /// A client that sends a request and never reads the answer is given up
+    /// on after the timeout, so it can't hold a connection slot for good.
+    #[tokio::test]
+    async fn a_client_that_never_reads_times_out() {
+        // room for the request, but not for the answer
+        let (mut client, server) = tokio::io::duplex(64);
+        let t = Timeouts {
+            read: Duration::from_millis(100),
+            per_job: Duration::from_millis(100),
+        };
+        let (a, b) = (auth(), Fake::default());
+        client
+            .write_all(b"GET /nope HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let served = connection(server, None, &a, &b, &t, Listener::Local).await;
+        assert_eq!(
+            served.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "not a hang"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(client);
     }
 
     #[tokio::test]
@@ -982,6 +1246,43 @@ mod tests {
         assert!(b.labels.lock().is_empty());
         assert_eq!(call("POST", "/detach", admin(), &b).await.0, 404);
         assert_eq!(call("GET", "/nope", admin(), &b).await.0, 404);
+    }
+
+    /// The admin's routes are its own: nothing falls through to a player's
+    /// route with a made-up player, and the act limit isn't touched.
+    #[tokio::test]
+    async fn admin_routes_are_explicit() {
+        let (a, b) = (auth(), Fake::default());
+        let admin = || Some(basic("admin", "adminpw"));
+        *b.attached.lock() = Some(true);
+        assert_eq!(
+            call("POST", "/detach", admin(), &b).await,
+            (200, r#"{"result":"detached"}"#.to_owned())
+        );
+        for (method, path) in [
+            ("POST", "/status"),
+            ("DELETE", "/chambers"),
+            ("PUT", "/chat"),
+            ("GET", "/detach"),
+            ("GET", "/pull"),
+            ("GET", "/cancel"),
+        ] {
+            let status = call(method, path, admin(), &b).await.0;
+            assert_eq!(status, 405, "{method} {path}");
+        }
+        for path in ["/pull", "/arm", "/standby", "/cancel"] {
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+                admin().unwrap()
+            );
+            for _ in 0..MAX_ACTS + 2 {
+                let (status, body) = exchange_from(raw.as_bytes(), None, &a, &b).await;
+                assert_eq!(status, 403, "{path}");
+                assert!(body.contains("admin_cannot_pull"), "{body}");
+            }
+        }
+        assert!(b.asked.lock().is_empty());
+        assert!(a.acts.lock().players.is_empty(), "no nil player counted");
     }
 
     #[tokio::test]

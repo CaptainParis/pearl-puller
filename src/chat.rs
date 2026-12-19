@@ -11,6 +11,15 @@ use crate::messages::Messages;
 
 /// The most a chat message may hold (vanilla's limit).
 pub const MAX_CHAT: usize = 256;
+/// The longest `chat.anti_spam.format`: the tag is an extra, it must leave
+/// the line to the message.
+const MAX_TAG_FORMAT: usize = 32;
+
+/// What no chat template may hold: a line break ends the chat line (the
+/// server kicks for it), and `§` is an illegal character in chat.
+fn illegal_in_chat(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '§')
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -105,6 +114,7 @@ pub enum UnknownLabel {
 impl Target {
     /// Whether to answer in public chat, for a player whose command (or
     /// last command) came from public chat or not.
+    #[cfg(test)]
     pub fn public(self, asked_in_public: bool) -> bool {
         match self {
             Target::Same => asked_in_public,
@@ -218,6 +228,45 @@ impl ChatConfig {
         if a.format.matches("{}").count() != 1 {
             return Err("chat.anti_spam.format must contain {} once".to_owned());
         }
+        if a.format.chars().count() > MAX_TAG_FORMAT {
+            return Err(format!(
+                "chat.anti_spam.format must be at most {MAX_TAG_FORMAT} characters"
+            ));
+        }
+        let formats = [
+            ("whisper_format", self.whisper_format.as_str()),
+            ("public_format", self.public_format.as_str()),
+            ("anti_spam.format", a.format.as_str()),
+            ("anti_spam.chars", a.chars.as_str()),
+        ];
+        let formats = formats.into_iter().map(|(key, t)| ("", key, t));
+        let messages = self.messages.all().map(|(key, t)| ("messages.", key, t));
+        let illegal = formats
+            .chain(messages)
+            .find(|(.., text)| text.contains(illegal_in_chat));
+        if let Some((group, key, _)) = illegal {
+            return Err(format!(
+                "chat.{group}{key} can't contain a line break or \u{a7}: one chat line, no colour codes"
+            ));
+        }
+        // a public answer must never be a command: not by its own start,
+        // and not by a message that comes first in it
+        if self.public_format.trim_start().starts_with('/') {
+            return Err(
+                "chat.public_format is said in public chat: it can't start with /".to_owned(),
+            );
+        }
+        if self.public_format.trim_start().starts_with("{message}")
+            && let Some((key, _)) = self
+                .messages
+                .all()
+                .find(|(_, t)| t.trim_start().starts_with('/'))
+        {
+            return Err(format!(
+                "chat.messages.{key} starts with / and chat.public_format starts with {{message}}: \
+                 a public answer would be a command"
+            ));
+        }
         if self.prefix.chars().any(char::is_whitespace) {
             return Err("chat.prefix can't contain spaces".to_owned());
         }
@@ -303,19 +352,43 @@ impl ChatConfig {
         out
     }
 
+    /// A new random tag, as `anti_spam.format` places it. One allocation
+    /// (the tag): the alphabet is read in place, by byte when it's ASCII.
     fn tag(&self) -> String {
         let a = &self.anti_spam;
-        let chars: Vec<char> = a.chars.chars().collect();
+        let (before, after) = a.format.split_once("{}").unwrap_or((&a.format, ""));
+        let mut tag = String::with_capacity(a.format.len() + a.length * 4);
+        tag.push_str(before);
         let mut rng = rand::rng();
-        let tag: String = (0..a.length)
-            .map(|_| chars[rng.random_range(0..chars.len())])
-            .collect();
-        a.format.replacen("{}", &tag, 1)
+        let ascii = a.chars.is_ascii();
+        let count = if ascii {
+            a.chars.len()
+        } else {
+            a.chars.chars().count()
+        };
+        for _ in 0..a.length {
+            if count == 0 {
+                break;
+            }
+            let i = rng.random_range(0..count);
+            let c = if ascii {
+                a.chars.as_bytes().get(i).map(|&b| char::from(b))
+            } else {
+                a.chars.chars().nth(i)
+            };
+            tag.extend(c);
+        }
+        tag.push_str(after);
+        tag
     }
 
     /// The chat line that answers `player` with `text`: a whisper, or a
     /// public message, with the anti-spam tag if it's on. The text is cut so
     /// the whole line fits in one chat message.
+    ///
+    /// What comes before the message (the whisper command and the player's
+    /// name) is never given up for the tag or the text: a whisper that lost
+    /// its `/msg player` would be said in public chat.
     pub fn line(&self, player: &str, text: &str, public: bool) -> String {
         let tag = if self.anti_spam.enabled && (public || self.anti_spam.whispers) {
             self.tag()
@@ -329,24 +402,30 @@ impl ChatConfig {
         };
         let (pre, post) = format.split_once("{message}").unwrap_or((format, ""));
         let mut out = String::with_capacity(MAX_CHAT);
-        let mut room = MAX_CHAT.saturating_sub(tag.chars().count());
-        for (i, seg) in pre.split("{player}").enumerate() {
-            if i > 0 {
-                room -= push_truncated(&mut out, player, room);
-            }
-            room -= push_truncated(&mut out, seg, room);
-        }
+        let mut room = MAX_CHAT;
+        room -= push_filled(&mut out, pre, player, room);
+        // the tag gets what the start left, the message and the rest what
+        // the tag left
+        let tag_len = tag.chars().count().min(room);
+        room -= tag_len;
         room -= push_truncated(&mut out, text, room);
-        for (i, seg) in post.split("{player}").enumerate() {
-            if i > 0 {
-                room -= push_truncated(&mut out, player, room);
-            }
-            room -= push_truncated(&mut out, seg, room);
-        }
-        let room = MAX_CHAT.saturating_sub(out.chars().count());
-        push_truncated(&mut out, &tag, room);
+        push_filled(&mut out, post, player, room);
+        push_truncated(&mut out, &tag, tag_len);
         out
     }
+}
+
+/// Push `template` with `{player}` filled in, at most `room` chars of it;
+/// returns how many were pushed.
+fn push_filled(out: &mut String, template: &str, player: &str, room: usize) -> usize {
+    let mut left = room;
+    for (i, seg) in template.split("{player}").enumerate() {
+        if i > 0 {
+            left -= push_truncated(out, player, left);
+        }
+        left -= push_truncated(out, seg, left);
+    }
+    room - left
 }
 
 /// Push at most `room` chars of `text`; returns how many were pushed.
@@ -417,6 +496,60 @@ mod tests {
         assert!(c.check().is_err(), "not a command");
         c.whisper_format = "/msg {message}".into();
         assert!(c.check().is_err(), "no player");
+    }
+
+    #[test]
+    fn templates_are_one_chat_line_and_public_ones_no_command() {
+        let bad = |edit: fn(&mut ChatConfig)| {
+            let mut c = ChatConfig::default();
+            edit(&mut c);
+            c.check().unwrap_err()
+        };
+        // a public answer can't be a command
+        assert!(bad(|c| c.public_format = "/kill {message}".into()).contains("public_format"));
+        assert!(bad(|c| c.public_format = "  /me {message}".into()).contains("public_format"));
+        let e = bad(|c| {
+            c.public_format = "{message} ({player})".into();
+            c.messages.saved = "/op me".into();
+        });
+        assert!(e.contains("messages.saved"), "{e}");
+        // the same message is fine behind the player's name
+        let mut c = ChatConfig::default();
+        c.messages.saved = "/op me".into();
+        assert!(c.check().is_ok());
+        // line breaks and colour codes nowhere
+        for illegal in ["a\nb", "a\rb", "\u{a7}cred"] {
+            let mut c = ChatConfig::default();
+            c.messages.pulled = illegal.into();
+            assert!(
+                c.check().unwrap_err().contains("messages.pulled"),
+                "{illegal:?}"
+            );
+            let mut c = ChatConfig::default();
+            c.messages.reasons.stuck = illegal.into();
+            let e = c.check().unwrap_err();
+            assert!(e.contains("messages.reasons.stuck"), "{e}");
+            let c = ChatConfig {
+                whisper_format: format!("/msg {{player}} {illegal}{{message}}"),
+                ..Default::default()
+            };
+            assert!(c.check().unwrap_err().contains("whisper_format"));
+            let c = ChatConfig {
+                public_format: format!("{{player}}{illegal}{{message}}"),
+                ..Default::default()
+            };
+            assert!(c.check().unwrap_err().contains("public_format"));
+            let mut c = ChatConfig::default();
+            c.anti_spam.format = format!("{illegal}{{}}");
+            assert!(c.check().unwrap_err().contains("anti_spam.format"));
+        }
+        let mut c = ChatConfig::default();
+        c.anti_spam.chars = "ab\u{a7}".into();
+        assert!(c.check().unwrap_err().contains("anti_spam.chars"));
+        // a tag format is short
+        let mut c = ChatConfig::default();
+        c.anti_spam.format = format!("{}{{}}", "z".repeat(MAX_TAG_FORMAT));
+        assert!(c.check().unwrap_err().contains("anti_spam.format"));
     }
 
     #[test]
@@ -554,6 +687,38 @@ mod tests {
         let line = c.line("8th", &"x".repeat(400), true);
         assert_eq!(line.chars().count(), MAX_CHAT);
         assert!(line.ends_with(']'), "the tag survives the cut");
+    }
+
+    /// However long the tag, the message or the player's name: a whisper
+    /// stays a whisper to that player. (A tag that took the whole line used
+    /// to leave no room for `/msg player`, and the line went to public
+    /// chat.)
+    #[test]
+    fn a_whisper_never_loses_its_command() {
+        let mut c = ChatConfig::default();
+        c.anti_spam.enabled = true;
+        c.anti_spam.format = format!("{}[{{}}]", "z".repeat(300));
+        let line = c.line("8th", "pearl saved", false);
+        assert!(line.starts_with("/msg 8th "), "{line}");
+        assert_eq!(line.chars().count(), MAX_CHAT);
+        // a tag that fits is whole, and the text gives way to it
+        c.anti_spam.format = " [{}]".into();
+        let line = c.line("8th", &"x".repeat(400), false);
+        assert!(
+            line.starts_with("/msg 8th xxx") && line.ends_with(']'),
+            "{line}"
+        );
+        assert_eq!(line.chars().count(), MAX_CHAT);
+        let tag = line.rsplit_once(" [").unwrap().1;
+        assert_eq!(tag.len(), 8 + 1, "the whole tag");
+        // a non-ASCII alphabet works the same
+        c.anti_spam.chars = "åéîøü".into();
+        c.anti_spam.length = 5;
+        let line = c.line("8th", "hi", false);
+        let tag = line.strip_prefix("/msg 8th hi [").unwrap();
+        let tag = tag.strip_suffix(']').unwrap();
+        assert_eq!(tag.chars().count(), 5);
+        assert!(tag.chars().all(|ch| c.anti_spam.chars.contains(ch)));
     }
 
     #[test]

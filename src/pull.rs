@@ -7,13 +7,18 @@
 //! and the pearl is gone only when the server sends `RemoveEntities` for it.
 //! A disconnect or world change during a job fails it.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use azalea::{
     BlockPos,
     block::BlockState,
     core::entity_id::MinecraftEntityId,
-    interact::BlockStatePredictionHandler,
     pathfinder::{PathfinderOpts, goals::Goal},
     prelude::*,
     protocol::packets::game::ClientboundGamePacket,
@@ -21,7 +26,10 @@ use azalea::{
 use parking_lot::Mutex;
 use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
-use crate::request::{Hold, Job};
+use crate::{
+    act,
+    request::{Hold, Job},
+};
 
 /// Whether `player` is in the tab list, read in place (`Client::tab_list`
 /// copies the whole map).
@@ -388,16 +396,32 @@ pub struct ServerView {
     pub game_time: Option<u64>,
     pub last_ack: Option<u32>,
     pub watch: Option<Watch>,
+    watching: Arc<AtomicBool>,
 }
 
 impl ServerView {
+    /// Shared flag raised while a pull is confirming.
+    pub fn watching_flag(&self) -> Arc<AtomicBool> {
+        self.watching.clone()
+    }
+
+    pub fn set_watch(&mut self, watch: Watch) {
+        self.watch = Some(watch);
+        self.watching.store(true, Ordering::Release);
+    }
+
+    pub fn clear_watch(&mut self) {
+        self.watch = None;
+        self.watching.store(false, Ordering::Release);
+    }
+
     /// Forget everything tied to the old world. The block-interaction
     /// sequence restarts at 0 on join, so old acks must go too.
     pub fn reset(&mut self) {
         self.generation += 1;
         self.game_time = None;
         self.last_ack = None;
-        self.watch = None;
+        self.clear_watch();
     }
 
     /// Returns true if the packet replaced our world.
@@ -626,14 +650,32 @@ async fn wait_for_owner(
     }
 }
 
-/// Resolves on the first tick the hold is cancelled.
-async fn cancelled(bot: &Client, hold: &Hold) {
+/// How a hold stands at `now`: `Some` once it is over (cancelled, or run
+/// out).
+fn hold_end(hold: &Hold, now: std::time::Instant) -> Option<Reason> {
+    let h = hold.get();
+    if h.cancelled {
+        Some(Reason::Cancelled)
+    } else if now >= h.until {
+        Some(Reason::ran_out(h.standby))
+    } else {
+        None
+    }
+}
+
+/// Resolves when the hold is over, with why: on the first tick it is
+/// cancelled, or at its end (read anew each tick: the API can extend it).
+/// The walk to the chamber ends with it, so a hold that ran out on the way
+/// doesn't keep the bot walking until the job's own deadline.
+async fn hold_ended(bot: &Client, hold: &Hold) -> Reason {
     let mut ticks = bot.get_tick_broadcaster();
     loop {
-        if hold.get().cancelled {
-            return;
+        if let Some(reason) = hold_end(hold, std::time::Instant::now()) {
+            return reason;
         }
-        if let Err(RecvError::Closed) = ticks.recv().await {
+        let until = Instant::from_std(hold.get().until);
+        // a timeout only means the hold may be over: checked at the top
+        if let Ok(Err(RecvError::Closed)) = tokio::time::timeout_at(until, ticks.recv()).await {
             // disconnected: the walk reports it
             return std::future::pending().await;
         }
@@ -694,9 +736,9 @@ pub async fn run(
     let walked = match hold {
         Some(h) => tokio::select! {
             walked = walk(bot, server, job.trapdoor, generation, opts.reach, deadline) => walked,
-            () = cancelled(bot, h) => {
+            reason = hold_ended(bot, h) => {
                 bot.stop_pathfinding();
-                Err(Reason::Cancelled)
+                Err(reason)
             }
         },
         None => walk(bot, server, job.trapdoor, generation, opts.reach, deadline).await,
@@ -745,18 +787,62 @@ pub async fn run(
         if s.generation != generation {
             return Failed(Reason::Disconnected);
         }
-        s.watch = Some(Watch {
+        s.set_watch(Watch {
             trapdoor: job.trapdoor,
             pearl,
             state: None,
             pearl_removed: false,
         });
     }
+    let _clear_watch = act::OnDrop::new(|| server.lock().clear_watch());
+    // only now that the watch is in: a removal that came after the pearl
+    // was found and before the watch stood went by unseen, and the click
+    // would flip the trapdoor of an empty chamber
+    let still_here = bot
+        .entity_by_uuid(job.pearl_uuid)
+        .is_some_and(|e| e.minecraft_id().is_ok_and(|id| id == pearl));
+    if !still_here && let Some(watch) = server.lock().watch.as_mut() {
+        watch.pearl_removed = true;
+    }
     phase(Phase::Pulling);
     let verify = Verify::new(before, opts.max_clicks, opts.verify_ticks);
-    let outcome = click_and_confirm(bot, job, verify, server, generation, deadline).await;
-    server.lock().watch = None;
-    outcome
+    click_and_confirm(bot, job, verify, server, generation, deadline).await
+}
+
+/// Where one click on the trapdoor is, between the ticks of the confirm
+/// loop. A player looks at a block, then clicks it, then swings: the look
+/// must have reached the server before the click, and the swing follows
+/// the click's packet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hand {
+    Idle,
+    /// Looking at the trapdoor; the click comes when this reaches 0.
+    Aiming(usize),
+    /// Clicked at this sequence; the swing follows once the click is out.
+    Swinging(u32),
+}
+
+/// What the hand does on a tick that wants a click.
+#[derive(Debug, PartialEq)]
+enum Move {
+    /// Look at the trapdoor (and start the wait for the click).
+    Aim,
+    Wait,
+    Click,
+}
+
+impl Hand {
+    /// The move for a tick that wants a click, and the hand after it. A
+    /// `Click` leaves the hand as it is: the caller sets `Swinging` with
+    /// the click's sequence.
+    fn wants_click(self) -> (Move, Hand) {
+        match self {
+            Hand::Aiming(0) => (Move::Click, self),
+            Hand::Aiming(ticks) => (Move::Wait, Hand::Aiming(ticks - 1)),
+            // a click whose swing never went out is over too
+            Hand::Idle | Hand::Swinging(_) => (Move::Aim, Hand::Aiming(act::AIM_TICKS)),
+        }
+    }
 }
 
 async fn click_and_confirm(
@@ -769,6 +855,7 @@ async fn click_and_confirm(
 ) -> Outcome {
     let start = Instant::now();
     let mut ticks = bot.get_tick_broadcaster();
+    let mut hand = Hand::Idle;
     loop {
         {
             let s = server.lock();
@@ -790,6 +877,12 @@ async fn click_and_confirm(
         }
         verify.on_owner_online(online(bot, job.uuid));
         verify.on_client_tick();
+        if let Hand::Swinging(floor) = hand
+            && act::click_sent(bot, floor)
+        {
+            act::swing(bot);
+            hand = Hand::Idle;
+        }
         let now = Instant::now();
         let elapsed = if now >= deadline {
             WALL_CAP
@@ -799,13 +892,20 @@ async fn click_and_confirm(
         match verify.poll(elapsed) {
             Step::Wait => {}
             Step::Click => {
-                let floor = bot.query_self::<&BlockStatePredictionHandler, _>(|h| h.seq());
-                let Ok(floor) = floor else {
-                    return Outcome::Failed(Reason::Disconnected);
-                };
-                bot.look_at(job.trapdoor.center());
-                bot.block_interact(job.trapdoor);
-                verify.clicked(floor);
+                let (todo, next) = hand.wants_click();
+                hand = next;
+                match todo {
+                    Move::Aim => act::aim_at_block(bot, job.trapdoor),
+                    Move::Wait => {}
+                    Move::Click => {
+                        let Some(floor) = act::click_floor(bot) else {
+                            return Outcome::Failed(Reason::Disconnected);
+                        };
+                        bot.block_interact(job.trapdoor);
+                        verify.clicked(floor);
+                        hand = Hand::Swinging(floor);
+                    }
+                }
             }
             Step::Done(outcome) => return outcome,
         }
@@ -855,6 +955,54 @@ mod tests {
         );
         assert_eq!(goal.heuristic(BlockPos::new(8, -49, 2)), 0.0);
         assert!(goal.heuristic(BlockPos::new(8, -49, 20)) > 10.0);
+    }
+
+    /// A click never comes in the tick of its look: the look goes to the
+    /// server with the next tick's packets, and a click before it is one a
+    /// player can't make. A retry aims again.
+    #[test]
+    fn a_click_waits_for_its_aim() {
+        let (first, mut hand) = Hand::Idle.wants_click();
+        assert_eq!(first, Move::Aim);
+        let mut waited = 0;
+        loop {
+            let (todo, next) = hand.wants_click();
+            hand = next;
+            match todo {
+                Move::Wait => waited += 1,
+                Move::Click => break,
+                Move::Aim => panic!("aimed twice"),
+            }
+        }
+        assert_eq!(waited, act::AIM_TICKS);
+        assert!(waited >= 1);
+        // after the click (swing sent or not), a retry looks first again
+        for after in [Hand::Idle, Hand::Swinging(7)] {
+            assert_eq!(after.wants_click().0, Move::Aim);
+        }
+    }
+
+    /// The walk of an armed pull ends when its hold does: cancelled, or
+    /// run out at its end, which an extension moves.
+    #[test]
+    fn a_hold_ends_cancelled_or_run_out() {
+        let now = std::time::Instant::now();
+        let window = Duration::from_secs(120);
+        let arm = Hold::new(now, window, false);
+        assert_eq!(hold_end(&arm, now), None);
+        assert_eq!(hold_end(&arm, now + window - secs(1)), None);
+        assert_eq!(hold_end(&arm, now + window), Some(Reason::Expired));
+        // extended a minute in: it runs out a minute later
+        arm.extend(now + secs(60), window).unwrap();
+        assert_eq!(hold_end(&arm, now + window), None);
+        assert_eq!(hold_end(&arm, now + secs(180)), Some(Reason::Expired));
+        assert!(arm.cancel());
+        assert_eq!(hold_end(&arm, now), Some(Reason::Cancelled));
+        let standby = Hold::new(now, window, true);
+        assert_eq!(
+            hold_end(&standby, now + window),
+            Some(Reason::StandbyExpired)
+        );
     }
 
     fn clicked_once() -> Verify<u32> {
@@ -1092,15 +1240,14 @@ mod tests {
     }
 
     fn watching() -> ServerView {
-        ServerView {
-            watch: Some(Watch {
-                trapdoor: BlockPos::new(0, 65, 0),
-                pearl: MinecraftEntityId(42),
-                state: None,
-                pearl_removed: false,
-            }),
-            ..Default::default()
-        }
+        let mut s = ServerView::default();
+        s.set_watch(Watch {
+            trapdoor: BlockPos::new(0, 65, 0),
+            pearl: MinecraftEntityId(42),
+            state: None,
+            pearl_removed: false,
+        });
+        s
     }
 
     fn remove(ids: &[i32]) -> ClientboundGamePacket {
@@ -1134,11 +1281,32 @@ mod tests {
         s.reset();
         assert_eq!((s.last_ack, s.game_time), (None, None));
         assert!(s.watch.is_none());
+        assert!(!s.watching.load(Ordering::Relaxed));
         assert_ne!(s.generation, generation);
         // a new session's low sequence numbers count again
         s.on_packet(&ClientboundGamePacket::BlockChangedAck(
             ClientboundBlockChangedAck { seq: 1 },
         ));
         assert_eq!(s.last_ack, Some(1));
+    }
+
+    #[test]
+    fn dropping_watch_guard_clears_watch_and_flag() {
+        let server = Arc::new(Mutex::new(ServerView::default()));
+        let watching = server.lock().watching_flag();
+        assert!(!watching.load(Ordering::Relaxed));
+        {
+            server.lock().set_watch(Watch {
+                trapdoor: BlockPos::new(0, 65, 0),
+                pearl: MinecraftEntityId(42),
+                state: None,
+                pearl_removed: false,
+            });
+            let _guard = act::OnDrop::new(|| server.lock().clear_watch());
+            assert!(watching.load(Ordering::Relaxed));
+            assert!(server.lock().watch.is_some());
+        }
+        assert!(!watching.load(Ordering::Relaxed));
+        assert!(server.lock().watch.is_none());
     }
 }

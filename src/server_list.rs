@@ -46,6 +46,9 @@ impl Default for ServerListConfig {
 const QUEUE_STALE: Duration = Duration::from_secs(90);
 /// Positions older than this don't count for the ETA.
 const ETA_WINDOW: Duration = Duration::from_secs(20 * 60);
+/// The most positions kept for the ETA, whatever a server sends: only the
+/// oldest and the newest are read, so the oldest ones go first.
+const MAX_SAMPLES: usize = 256;
 
 #[derive(Debug, Default)]
 pub struct Session {
@@ -77,6 +80,49 @@ pub enum Phase {
     },
 }
 
+/// What a MOTD shows of a [`Phase`]: two phases that show the same give
+/// the same text, so it needn't be written (or set) again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    kind: u8,
+    position: u32,
+    /// Online time, queued time and ETA, each cut to its [`step`].
+    times: [Option<u64>; 3],
+}
+
+/// `d` in seconds, cut to the step [`short`] writes it in (seconds under
+/// an hour, minutes under a day, hours after): durations with the same
+/// step read the same.
+fn step(d: Duration) -> u64 {
+    let s = d.as_secs();
+    match s {
+        0..3600 => s,
+        3600..86400 => s - s % 60,
+        _ => s - s % 3600,
+    }
+}
+
+impl Phase {
+    /// What [`ServerListConfig::motd`] shows of this phase.
+    pub fn shown(&self) -> Shown {
+        let (kind, position, times) = match *self {
+            Phase::Offline => (0, 0, [None; 3]),
+            Phase::Game { online } => (1, 0, [Some(online), None, None]),
+            Phase::Queue {
+                position,
+                eta,
+                queued,
+                online,
+            } => (2, position, [Some(online), Some(queued), eta]),
+        };
+        Shown {
+            kind,
+            position,
+            times: times.map(|t| t.map(step)),
+        }
+    }
+}
+
 impl Session {
     pub fn connected(&mut self, now: Instant) {
         self.connected_at.get_or_insert(now);
@@ -96,6 +142,7 @@ impl Session {
 
     /// A chat line or tab list header: queue positions in it count, and
     /// 2b2t's "Connected to the server" ends the queue.
+    #[cfg(test)]
     pub fn on_text(&mut self, text: &str, now: Instant) {
         self.on_text_with(text, now, queue_position(text));
     }
@@ -115,10 +162,10 @@ impl Session {
             if q.samples.back().is_none_or(|&(_, p)| p != position) {
                 q.samples.push_back((now, position));
             }
-            while q
-                .samples
-                .front()
-                .is_some_and(|&(t, _)| now.duration_since(t) > ETA_WINDOW)
+            while q.samples.len() > MAX_SAMPLES
+                || q.samples
+                    .front()
+                    .is_some_and(|&(t, _)| now.duration_since(t) > ETA_WINDOW)
             {
                 q.samples.pop_front();
             }
@@ -166,28 +213,38 @@ impl Queue {
 }
 
 /// The number after "position in queue" (2b2t says `Position in queue: 42`,
-/// in chat, the action bar and the tab list header), any case.
+/// in chat, the action bar and the tab list header), any case. Formatting
+/// codes (`§6`, `§l`) between the words and the number are skipped, however
+/// many: the `6` of `§6` is a colour, not a digit of the position.
 pub fn queue_position(text: &str) -> Option<u32> {
     // every chat line, action bar and tab list header comes here: no copies
     const KEY: &[u8] = b"position in queue";
-    let bytes = text.as_bytes();
-    let found = bytes
+    /// The most characters, formatting codes aside, between the words and
+    /// the number (`: `, ` is `).
+    const MAX_BETWEEN: usize = 8;
+    let found = text
+        .as_bytes()
         .windows(KEY.len())
-        .enumerate()
-        .find(|(_, w)| (w[0] == b'p' || w[0] == b'P') && w.eq_ignore_ascii_case(KEY))
-        .map(|(i, _)| i)?;
-    let at = found + KEY.len();
-    let rest = &text.as_bytes()[at..];
-    let start = rest.iter().position(u8::is_ascii_digit)?;
-    if start > 8 {
-        return None;
+        .position(|w| matches!(w.first(), Some(b'p' | b'P')) && w.eq_ignore_ascii_case(KEY))?;
+    // the key is ASCII, so its end is a character boundary
+    let mut rest = text.get(found + KEY.len()..)?.chars();
+    let mut between = 0;
+    let first = loop {
+        match rest.next()? {
+            // a formatting code is the sign and the one character after it
+            '§' => {
+                rest.next();
+            }
+            c if c.is_ascii_digit() => break c,
+            _ if between == MAX_BETWEEN => return None,
+            _ => between += 1,
+        }
+    };
+    let mut position = first.to_digit(10)?;
+    for digit in rest.map_while(|c| c.to_digit(10)) {
+        position = position.checked_mul(10)?.checked_add(digit)?;
     }
-    let digits = &rest[start..];
-    let end = digits
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(digits.len());
-    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+    Some(position)
 }
 
 /// `3d 4h`, `1h 2m`, `5m 6s`, `7s`.
@@ -412,6 +469,48 @@ pub fn icon_from_file(path: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The MOTD is only written again when it would read differently:
+    /// every second in the first hour, every minute after it.
+    #[test]
+    fn phases_that_read_the_same_show_the_same() {
+        let cfg = ServerListConfig::default();
+        let game = |s| Phase::Game {
+            online: Duration::from_secs(s),
+        };
+        let queue = |position, s| Phase::Queue {
+            position,
+            eta: Some(Duration::from_secs(s * 2)),
+            queued: Duration::from_secs(s),
+            online: Duration::from_secs(s),
+        };
+        let mut phases = vec![Phase::Offline];
+        for s in [
+            0, 1, 59, 60, 3599, 3600, 3601, 3659, 3660, 86399, 86400, 86401, 90000,
+        ] {
+            phases.push(game(s));
+            phases.push(queue(7, s));
+            phases.push(queue(8, s));
+        }
+        // a MOTD with every placeholder: equal keys must mean equal text
+        let all = ServerListConfig {
+            motd_game: "{name} {pilot} {online}".into(),
+            motd_queue: "{name} {position} {eta} {queued} {online}".into(),
+            ..cfg
+        };
+        let mut same_key_pairs = 0;
+        for a in &phases {
+            for b in &phases {
+                let same_text = all.motd(a, "Bot", None) == all.motd(b, "Bot", None);
+                assert_eq!(a.shown() == b.shown(), same_text);
+                same_key_pairs += usize::from(a.shown() == b.shown());
+            }
+        }
+        // some different times do read the same (3600 s and 3601 s)
+        assert!(same_key_pairs > phases.len());
+        assert_eq!(game(3600).shown(), game(3659).shown());
+        assert_ne!(game(3599).shown(), game(3600).shown());
+    }
+
     #[test]
     fn queue_positions() {
         assert_eq!(queue_position("Position in queue: 512"), Some(512));
@@ -428,6 +527,47 @@ mod tests {
             queue_position("position in queue unknown, try 5 minutes later"),
             None
         );
+    }
+
+    /// A colour code's own character is never part of the number, and any
+    /// number of codes may come before it.
+    #[test]
+    fn queue_positions_skip_formatting_codes() {
+        assert_eq!(queue_position("Position in queue: §642"), Some(42));
+        assert_eq!(queue_position("Position in queue§6§l§n: 42"), Some(42));
+        assert_eq!(queue_position("Position in queue: §6§l§n§o§k§r7"), Some(7));
+        assert_eq!(queue_position("§6Position in queue: §l42§r left"), Some(42));
+        // a code ends the number too
+        assert_eq!(queue_position("Position in queue: 4§62"), Some(4));
+        // only codes, no number; a code cut off at the end
+        assert_eq!(queue_position("Position in queue: §6§l"), None);
+        assert_eq!(queue_position("Position in queue: §"), None);
+        // still at most 8 other characters in between
+        assert_eq!(
+            queue_position("Position in queue 12345678 9"),
+            Some(12345678)
+        );
+        assert_eq!(queue_position("Position in queue: §a(about) 9"), None);
+        assert_eq!(
+            queue_position("Position in queue: 4294967295"),
+            Some(u32::MAX)
+        );
+        assert_eq!(queue_position("Position in queue: 4294967296"), None);
+    }
+
+    #[test]
+    fn queue_samples_are_capped() {
+        let t = Instant::now();
+        let mut s = Session::default();
+        // a position that changes with every line, all inside the window
+        for i in 0..(MAX_SAMPLES as u32 * 3) {
+            let now = t + Duration::from_millis(u64::from(i));
+            s.on_text_with("", now, Some(1_000_000 - i));
+        }
+        let q = s.queue.as_ref().unwrap();
+        assert_eq!(q.samples.len(), MAX_SAMPLES);
+        assert_eq!(q.samples.back().map(|s| s.1), Some(1_000_000 - 767));
+        assert_eq!(q.position, 1_000_000 - 767);
     }
 
     #[test]

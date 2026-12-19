@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::bot_api::held_job;
+use crate::bot_api::{BotView, PullRequest, held_job};
 use crate::job::{Home, home_to_walk, settle_home, walk_home};
 use crate::pull::Verify;
 
@@ -16,6 +16,7 @@ fn a_held_job_is_found_with_its_place_and_fires_once() {
         pearl_uuid: Uuid::nil(),
         label: None,
         hold,
+        from_public: false,
     };
     let mut inner = Inner {
         queue: Queue::new(4),
@@ -30,7 +31,7 @@ fn a_held_job_is_found_with_its_place_and_fires_once() {
     inner.busy = true;
     let (place, h) = held_job(&inner, me, None, at).unwrap().unwrap();
     assert_eq!(place, 3);
-    assert!(h.fire() && hold.get().fire);
+    assert!(h.fire(false) && hold.get().fire);
     assert!(!hold.get().cancelled);
     assert!(held_job(&inner, other, None, at).is_none(), "no hold");
 }
@@ -146,23 +147,24 @@ fn home_settles_near_the_chambers_once() {
         dimension: None,
         removed_at: None,
     };
+    let home_of = |inner: &Inner| inner.home.as_ref().map(|h| h.pos);
     let queue = BlockPos::new(0, 63, 0);
     let spot = BlockPos::new(1_000_005, 64, 3);
     // no home in the config: not the queue spot, but the spot by the chambers
     let mut inner = Inner::default();
     inner.registry.chambers.push(chamber(1_000_000));
     settle_home(&mut inner, None, queue, None);
-    assert_eq!(inner.home, None);
+    assert_eq!(home_of(&inner), None);
     settle_home(&mut inner, None, spot, None);
-    assert_eq!(inner.home, Some(spot));
+    assert_eq!(home_of(&inner), Some(spot));
     settle_home(&mut inner, None, BlockPos::new(1_000_050, 64, 0), None);
-    assert_eq!(inner.home, Some(spot), "only once");
+    assert_eq!(home_of(&inner), Some(spot), "only once");
     // a configured home far from everything is replaced
     let mut inner = Inner::default();
     let configured = Some(queue);
     inner.registry.chambers.push(chamber(1_000_000));
     settle_home(&mut inner, configured, spot, None);
-    assert_eq!(inner.home, Some(spot));
+    assert_eq!(home_of(&inner), Some(spot));
     // a configured home near a chamber stays, wherever the bot is
     let home = BlockPos::new(1_000_002, 64, 0);
     let mut inner = Inner::default();
@@ -174,7 +176,7 @@ fn home_settles_near_the_chambers_once() {
         BlockPos::new(1_000_090, 64, 0),
         None,
     );
-    assert_eq!(inner.home, Some(home));
+    assert_eq!(home_of(&inner), Some(home));
     // a configured home by the bot's spot stays, however far the chambers
     let home = BlockPos::new(1_000_150, 64, 0);
     let mut inner = Inner::default();
@@ -186,20 +188,22 @@ fn home_settles_near_the_chambers_once() {
         BlockPos::new(1_000_090, 64, 0),
         None,
     );
-    assert_eq!(inner.home, Some(home));
+    assert_eq!(home_of(&inner), Some(home));
     // a chamber in another world doesn't make the queue spot home
     let mut inner = Inner::default();
     let mut end = chamber(10);
     end.dimension = Some("minecraft:the_end".into());
     inner.registry.chambers.push(end);
     settle_home(&mut inner, None, queue, Some("minecraft:overworld"));
-    assert_eq!(inner.home, None);
+    assert_eq!(home_of(&inner), None);
     settle_home(&mut inner, None, queue, Some("minecraft:the_end"));
-    assert_eq!(inner.home, Some(queue));
+    assert_eq!(home_of(&inner), Some(queue));
+    let home = inner.home.as_ref().unwrap();
+    assert_eq!(home.dimension, "minecraft:the_end", "home has its world");
     // no chambers yet: nothing to go by, no home
     let mut inner = Inner::default();
     settle_home(&mut inner, None, queue, None);
-    assert_eq!(inner.home, None);
+    assert_eq!(home_of(&inner), None);
 }
 
 #[test]
@@ -572,7 +576,7 @@ fn pull_and_record(owner_stays: bool) -> (Outcome, usize) {
     let outcome = outcome.unwrap();
     record_outcome(&mut registry, trapdoor, None, outcome);
     let overworld = registry::DEFAULT_DIMENSION;
-    registry.sweep(100, overworld, |_| Some(true), |_| owner_stays);
+    registry.sweep(100, (overworld, None), |_| Some(true), |_| owner_stays);
     (outcome, registry.chambers.len())
 }
 
@@ -593,10 +597,24 @@ fn pearl_limit_counts_other_chambers_only() {
         });
     }
     let new = BlockPos::new(9, 65, 0);
+    let new = (new, None);
     assert!(!under_limit(&registry, owner, new, 2), "a third chamber");
+    let theirs = BlockPos::new(1, 65, 0);
     assert!(
-        under_limit(&registry, owner, BlockPos::new(1, 65, 0), 2),
+        under_limit(&registry, owner, (theirs, None), 2),
         "a new pearl in one of theirs"
+    );
+    // the same spot in another world is not one of theirs
+    let nether = Some("minecraft:the_nether");
+    assert!(!under_limit(&registry, owner, (theirs, nether), 2));
+    assert!(
+        under_limit(
+            &registry,
+            owner,
+            (theirs, Some(registry::DEFAULT_DIMENSION)),
+            2
+        ),
+        "a chamber saved without a world is in the overworld"
     );
     assert!(under_limit(&registry, owner, new, 3));
     assert!(under_limit(&registry, owner, new, 0), "0 is no limit");
@@ -619,7 +637,54 @@ fn job(n: u128) -> Job {
         pearl_uuid: Uuid::from_u128(100 + n),
         label: None,
         hold: None,
+        from_public: false,
     }
+}
+
+#[test]
+fn global_chat_only_receives_player_pulled_for_public_pulls() {
+    use crate::job::finish_goes_public;
+
+    let mut public_job = job(1);
+    public_job.from_public = true;
+    assert!(finish_goes_public(&public_job, Outcome::Pulled));
+    assert!(!finish_goes_public(
+        &public_job,
+        Outcome::Failed(pull::Reason::Stuck)
+    ));
+    assert!(!finish_goes_public(
+        &public_job,
+        Outcome::Failed(pull::Reason::Cancelled)
+    ));
+
+    let whisper_or_api = job(2);
+    assert!(!finish_goes_public(&whisper_or_api, Outcome::Pulled));
+    assert!(!finish_goes_public(
+        &whisper_or_api,
+        Outcome::Failed(pull::Reason::PearlMissing)
+    ));
+
+    // Standby created via API (from_public = false) then fired from global chat.
+    let hold_pub = Hold::new(std::time::Instant::now(), ARM_WINDOW, true);
+    assert!(hold_pub.fire(true));
+    let standby_fired_public = Job {
+        hold: Some(hold_pub),
+        ..job(3)
+    };
+    assert!(finish_goes_public(&standby_fired_public, Outcome::Pulled));
+    assert!(!finish_goes_public(
+        &standby_fired_public,
+        Outcome::Failed(pull::Reason::Flipped)
+    ));
+
+    // Standby fired via whisper or API never goes to global chat.
+    let hold_msg = Hold::new(std::time::Instant::now(), ARM_WINDOW, true);
+    assert!(hold_msg.fire(false));
+    let standby_fired_msg = Job {
+        hold: Some(hold_msg),
+        ..job(4)
+    };
+    assert!(!finish_goes_public(&standby_fired_msg, Outcome::Pulled));
 }
 
 #[test]
@@ -743,4 +808,581 @@ fn removal_then_owner_leaving_fails_and_keeps_the_chamber() {
         pull_and_record(false),
         (Outcome::Failed(pull::Reason::OwnerLeft), 1)
     );
+}
+
+fn chamber_of(owner: Uuid, x: i32, label: Option<&str>) -> Chamber {
+    Chamber {
+        pos: BlockPos::new(x, 64, 0),
+        trapdoor: BlockPos::new(x, 65, 0),
+        owner,
+        pearl_uuid: Uuid::from_u128(1000 + x as u128),
+        label: label.map(str::to_owned),
+        seen_at: 0,
+        dimension: None,
+        removed_at: None,
+    }
+}
+
+/// An API request from an online player called Alice, the bot at the
+/// origin of the overworld.
+fn api_request(player: Uuid, label: Option<&'static str>, kind: api::Kind) -> PullRequest<'static> {
+    PullRequest {
+        player,
+        name: Some("Stored".into()),
+        online: Some("Alice".into()),
+        label,
+        kind,
+        at: (BlockPos::new(0, 64, 0), None),
+        now: std::time::Instant::now(),
+    }
+}
+
+fn api_inner(owner: Uuid) -> Inner {
+    let mut inner = Inner {
+        queue: Queue::new(4),
+        ..Default::default()
+    };
+    inner.registry.upsert(chamber_of(owner, 0, None));
+    inner.registry.upsert(chamber_of(owner, 40, Some("base")));
+    inner
+}
+
+const ALREADY_QUEUED: Refusal = Refusal::Denied(request::Deny::AlreadyQueued);
+
+/// `POST /pull?label=<name>` pulls the chamber it names or answers 404: it
+/// never pulls another chamber instead, whatever `chat.unknown_label` is.
+#[test]
+fn the_api_pulls_the_chamber_it_names_or_none() {
+    let me = Uuid::from_u128(1);
+    let hooks = Webhooks::default();
+    let mut inner = api_inner(me);
+    let pull = |inner: &mut Inner, label| {
+        bot_api::pull(inner, &hooks, api_request(me, label, api::Kind::Pull))
+    };
+    let missing = pull(&mut inner, Some("bsae")).err().unwrap();
+    assert_eq!((missing.key(), missing.status()), ("no_chamber", 404));
+    assert!(inner.queue.is_empty(), "nothing queued, not the nearest");
+    assert!(inner.waiters.is_empty() && inner.pull_states.is_empty());
+    // named (any case): that chamber, though the other one is nearer
+    let queued = pull(&mut inner, Some("BASE"));
+    assert!(matches!(queued, Ok(api::Queued::New(1, _))));
+    assert_eq!(
+        inner.queue.last().unwrap().trapdoor,
+        BlockPos::new(40, 65, 0)
+    );
+    assert_eq!(
+        inner.queue.last().unwrap().player,
+        "Alice",
+        "the tab list name"
+    );
+    assert_eq!(inner.pull_states[&me].state, "queued");
+    // a second request while the first still waits for its answer: 409
+    assert_eq!(pull(&mut inner, None).err(), Some(ALREADY_QUEUED));
+    // no label: the nearest
+    let mut inner = api_inner(me);
+    assert!(matches!(pull(&mut inner, None), Ok(api::Queued::New(1, _))));
+    assert_eq!(
+        inner.queue.last().unwrap().trapdoor,
+        BlockPos::new(0, 65, 0)
+    );
+    // a running job counts in the place
+    let mut inner = api_inner(me);
+    inner.busy = true;
+    assert!(matches!(pull(&mut inner, None), Ok(api::Queued::New(2, _))));
+    // their chambers are all in another world: 404, and it says so
+    let mut inner = Inner {
+        queue: Queue::new(4),
+        ..Default::default()
+    };
+    let mut nether = chamber_of(me, 0, Some("base"));
+    nether.dimension = Some("minecraft:the_nether".into());
+    inner.registry.upsert(nether);
+    let mut here = api_request(me, Some("base"), api::Kind::Pull);
+    here.at.1 = Some("minecraft:overworld");
+    let other = bot_api::pull(&mut inner, &hooks, here).err().unwrap();
+    assert_eq!((other.key(), other.status()), ("other_world", 404));
+    // no chambers at all
+    let nobody = Uuid::from_u128(9);
+    let none = bot_api::pull(
+        &mut inner,
+        &hooks,
+        api_request(nobody, None, api::Kind::Pull),
+    );
+    assert_eq!(none.err(), Some(Refusal::NoChamber));
+}
+
+/// A plain pull needs the player online; an armed pull or a standby may be
+/// made for a player who is offline (by the name the API has), up to
+/// `MAX_ARMED` at once.
+#[test]
+fn the_api_arms_for_offline_players_up_to_a_cap() {
+    let hooks = Webhooks::default();
+    let players: Vec<Uuid> = (1..=3).map(Uuid::from_u128).collect();
+    let mut inner = Inner {
+        queue: Queue::new(8),
+        ..Default::default()
+    };
+    for (i, &p) in players.iter().enumerate() {
+        inner.registry.upsert(chamber_of(p, 10 * i as i32, None));
+    }
+    let offline = |player, kind| PullRequest {
+        online: None,
+        ..api_request(player, None, kind)
+    };
+    let pull = bot_api::pull(&mut inner, &hooks, offline(players[0], api::Kind::Pull));
+    assert_eq!(pull.err(), Some(Refusal::NotOnline));
+    let arm = bot_api::pull(&mut inner, &hooks, offline(players[0], api::Kind::Arm));
+    assert!(matches!(arm, Ok(api::Queued::New(1, _))));
+    let job = inner.queue.last().unwrap();
+    assert_eq!(job.player, "Stored");
+    assert!(job.hold.as_ref().is_some_and(|h| !h.get().standby));
+    let standby = bot_api::pull(&mut inner, &hooks, offline(players[1], api::Kind::Standby));
+    assert!(matches!(standby, Ok(api::Queued::New(2, _))));
+    assert!(
+        inner
+            .queue
+            .last()
+            .unwrap()
+            .hold
+            .as_ref()
+            .unwrap()
+            .get()
+            .standby
+    );
+    let third = bot_api::pull(&mut inner, &hooks, offline(players[2], api::Kind::Arm));
+    assert_eq!(
+        third.err(),
+        Some(Refusal::Denied(request::Deny::TooManyArmed))
+    );
+    // a plain pull is no hold: not capped
+    let plain = bot_api::pull(
+        &mut inner,
+        &hooks,
+        api_request(players[2], None, api::Kind::Pull),
+    );
+    assert!(matches!(plain, Ok(api::Queued::New(3, _))));
+}
+
+/// A player with a hold: `/standby` and `/arm` extend it, `/pull` fires a
+/// standby once. A repeated `/pull`, or a `/pull` on an armed pull (which
+/// pulls by itself), is "already queued", not a second "queued".
+#[test]
+fn the_api_extends_a_hold_and_fires_a_standby_once() {
+    let me = Uuid::from_u128(1);
+    let hooks = Webhooks::default();
+    let mut inner = api_inner(me);
+    let ask =
+        |inner: &mut Inner, label, kind| bot_api::pull(inner, &hooks, api_request(me, label, kind));
+    // the answer to an arm or a standby isn't waited for (202): dropped
+    assert!(matches!(
+        ask(&mut inner, None, api::Kind::Standby),
+        Ok(api::Queued::New(1, _))
+    ));
+    let extended = ask(&mut inner, None, api::Kind::Standby);
+    assert!(
+        matches!(extended, Ok(api::Queued::Extended(s)) if s == ARM_WINDOW.as_secs()),
+        "not a second job"
+    );
+    assert_eq!(inner.queue.len(), 1);
+    // a label that names nothing is a 404 here too, not a fired standby
+    let missing = ask(&mut inner, Some("bsae"), api::Kind::Pull);
+    assert_eq!(missing.err(), Some(Refusal::NoChamber));
+    // another chamber's label: one job per player
+    let other = ask(&mut inner, Some("base"), api::Kind::Pull);
+    assert_eq!(other.err(), Some(ALREADY_QUEUED));
+    let hold = inner.queue.last().unwrap().hold.clone().unwrap();
+    assert!(!hold.get().fire);
+    // `/pull` fires it; while that request waits, a second one is refused
+    let fired = ask(&mut inner, None, api::Kind::Pull);
+    assert!(matches!(fired, Ok(api::Queued::Fired(1, _))));
+    assert!(hold.get().fire);
+    assert_eq!(
+        ask(&mut inner, None, api::Kind::Pull).err(),
+        Some(ALREADY_QUEUED)
+    );
+    // `/pull?wait=0` again after the first answer went: still not "queued"
+    drop(fired);
+    assert_eq!(
+        ask(&mut inner, None, api::Kind::Pull).err(),
+        Some(ALREADY_QUEUED)
+    );
+    // an armed pull pulls by itself: nothing for `/pull` to fire
+    let mut inner = api_inner(me);
+    assert!(ask(&mut inner, None, api::Kind::Arm).is_ok());
+    assert_eq!(
+        ask(&mut inner, None, api::Kind::Pull).err(),
+        Some(ALREADY_QUEUED)
+    );
+    assert!(
+        !inner
+            .queue
+            .last()
+            .unwrap()
+            .hold
+            .as_ref()
+            .unwrap()
+            .get()
+            .fire
+    );
+    // the running job's hold is found too, at place 1
+    let mut inner = api_inner(me);
+    let hold = Hold::new(std::time::Instant::now(), ARM_WINDOW, true);
+    inner.busy = true;
+    inner.running_job = Some(Job {
+        hold: Some(hold.clone()),
+        uuid: me,
+        ..job(1)
+    });
+    let fired = bot_api::held(
+        &mut inner,
+        me,
+        None,
+        api::Kind::Pull,
+        (BlockPos::default(), None),
+        std::time::Instant::now(),
+    );
+    assert!(matches!(fired, Some(Ok(api::Queued::Fired(1, _)))));
+    // once it clicks there is nothing left to hold
+    assert!(hold.start_clicking());
+    let at = (BlockPos::default(), None);
+    let now = std::time::Instant::now();
+    assert!(bot_api::held(&mut inner, me, None, api::Kind::Arm, at, now).is_none());
+}
+
+/// `/cancel` ends a hold that is queued (reported at once, as the job
+/// would have) or running (the job sees it); a plain pull can't be
+/// cancelled.
+#[test]
+fn the_api_cancels_holds_only() {
+    let me = Uuid::from_u128(1);
+    let hooks = Webhooks::default();
+    let mut inner = api_inner(me);
+    assert!(
+        !bot_api::cancel(&mut inner, &hooks, me),
+        "nothing to cancel"
+    );
+    let plain = bot_api::pull(&mut inner, &hooks, api_request(me, None, api::Kind::Pull));
+    assert!(!bot_api::cancel(&mut inner, &hooks, me), "a plain pull");
+    assert_eq!(inner.queue.len(), 1);
+    drop(plain);
+    // a queued arm allocates no waiter, and cancelling updates its state
+    let mut inner = api_inner(me);
+    let arm = bot_api::pull(&mut inner, &hooks, api_request(me, None, api::Kind::Arm));
+    assert!(matches!(arm, Ok(api::Queued::New(1, None))));
+    assert!(!inner.waiters.contains_key(&me));
+    assert!(bot_api::cancel(&mut inner, &hooks, me));
+    assert!(inner.queue.is_empty());
+    let state = &inner.pull_states[&me];
+    assert_eq!(
+        (state.state, state.reason),
+        ("failed", Some(pull::Reason::Cancelled))
+    );
+    assert!(!bot_api::cancel(&mut inner, &hooks, me), "only once");
+    // a standby fired into a waiting pull notifies its waiter when cancelled
+    let mut inner = api_inner(me);
+    assert!(matches!(
+        bot_api::pull(
+            &mut inner,
+            &hooks,
+            api_request(me, None, api::Kind::Standby)
+        ),
+        Ok(api::Queued::New(1, None))
+    ));
+    let fired = bot_api::pull(&mut inner, &hooks, api_request(me, None, api::Kind::Pull));
+    let Ok(api::Queued::Fired(_, mut answer)) = fired else {
+        panic!("not fired");
+    };
+    assert!(bot_api::cancel(&mut inner, &hooks, me));
+    let cancelled = Outcome::Failed(pull::Reason::Cancelled);
+    assert_eq!(
+        answer.try_recv(),
+        Ok(cancelled),
+        "the waiting caller is told"
+    );
+    // a running standby: the job is told through its hold
+    let hold = Hold::new(std::time::Instant::now(), ARM_WINDOW, true);
+    inner.running_job = Some(Job {
+        hold: Some(hold.clone()),
+        uuid: me,
+        ..job(1)
+    });
+    assert!(bot_api::cancel(&mut inner, &hooks, me));
+    assert!(hold.get().cancelled);
+    assert!(!bot_api::cancel(&mut inner, &hooks, me));
+    // someone else's request changes nothing
+    assert!(!bot_api::cancel(&mut inner, &hooks, Uuid::from_u128(2)));
+}
+
+#[test]
+fn a_players_status_follows_their_pull() {
+    let me = Uuid::from_u128(1);
+    let hooks = Webhooks::default();
+    let mut inner = api_inner(me);
+    let status = bot_api::status(&inner, me, true, false);
+    assert_eq!(status["connected"], true);
+    assert_eq!(status["attached"], false);
+    assert_eq!(status["in_queue"], false);
+    assert_eq!(status["pull"], Value::Null);
+    assert_eq!(status["last_failure"], Value::Null);
+    let queued = bot_api::pull(
+        &mut inner,
+        &hooks,
+        api_request(me, Some("base"), api::Kind::Pull),
+    );
+    let status = bot_api::status(&inner, me, true, true);
+    assert_eq!(status["attached"], true);
+    assert_eq!(status["in_queue"], true);
+    assert_eq!(status["queue_len"], 1);
+    assert_eq!(status["pull"]["state"], "queued");
+    assert_eq!(status["pull"]["kind"], "pull");
+    assert_eq!(status["pull"]["label"], "base");
+    // someone else sees the queue's length, not this pull
+    let other = bot_api::status(&inner, Uuid::from_u128(2), true, false);
+    assert_eq!(
+        (&other["in_queue"], &other["queue_len"]),
+        (&json!(false), &json!(1))
+    );
+    assert_eq!(other["pull"], Value::Null);
+    // the job runs, then fails
+    let job = inner.queue.pop().unwrap();
+    inner.running_job = Some(job.clone());
+    assert_eq!(bot_api::status(&inner, me, true, false)["in_queue"], true);
+    inner.running_job = None;
+    let failed = Outcome::Failed(pull::Reason::Flipped);
+    job::conclude(&hooks, &mut inner, &job, failed, None);
+    let status = bot_api::status(&inner, me, false, false);
+    assert_eq!(status["connected"], false);
+    assert_eq!(status["in_queue"], false);
+    assert_eq!(status["last_failure"], "flipped");
+    assert_eq!(status["last_failure_message"], failed.text());
+    assert_eq!(status["pull"]["state"], "failed");
+    assert_eq!(status["pull"]["reason"], "flipped");
+    drop(queued);
+}
+
+#[test]
+fn the_admins_status_shows_the_bot_and_its_state() {
+    let me = Uuid::from_u128(1);
+    let hooks = Webhooks::default();
+    let now = std::time::Instant::now();
+    let mut inner = api_inner(me);
+    // offline: nothing of the bot itself
+    let status = bot_api::admin_status(&mut inner, BotView::default(), |_| None, now);
+    assert_eq!(status["admin"], true);
+    assert_eq!(status["connected"], false);
+    for key in [
+        "username", "pearls", "food", "health", "hunger", "position", "home",
+    ] {
+        assert_eq!(status[key], Value::Null, "{key}");
+    }
+    assert_eq!(status["chambers"], 2);
+    assert_eq!(status["server_queue"], Value::Null);
+    assert_eq!(status["last_pull"], Value::Null);
+    assert_eq!(
+        (&status["pulls_done"], &status["pulls_failed"]),
+        (&json!(0), &json!(0))
+    );
+    // online, in the server's queue, a job running, one pull done
+    inner.session.connected(now);
+    inner.session.on_text("Position in queue: 5", now);
+    inner.home = Some(HomeSpot {
+        pos: BlockPos::new(1, 64, 2),
+        dimension: "minecraft:overworld".into(),
+    });
+    let done = job(7);
+    job::conclude(&hooks, &mut inner, &done, Outcome::Pulled, None);
+    inner.busy = true;
+    inner.running_job = Some(Job { uuid: me, ..job(1) });
+    let view = || BotView {
+        connected: true,
+        attached: true,
+        username: Some("Bot".into()),
+        position: Some(BlockPos::new(3, 64, 4)),
+        pearls: Some(16),
+        food: Some(5),
+        health: Some(20.0),
+        hunger: Some(18),
+    };
+    let name_of = |u: Uuid| (u == me).then(|| "Alice".to_owned());
+    let status = bot_api::admin_status(&mut inner, view(), name_of, now);
+    assert_eq!(status["username"], "Bot");
+    assert_eq!(status["attached"], true);
+    assert_eq!(status["busy"], true);
+    assert_eq!(status["running"], "Alice");
+    assert_eq!(status["server_queue"]["position"], 5);
+    assert_eq!(status["queue_server"], true);
+    assert_eq!(
+        (&status["pearls"], &status["food"]),
+        (&json!(16), &json!(5))
+    );
+    assert_eq!(status["hunger"], 18);
+    assert_eq!(status["position"], json!(BlockPos::new(3, 64, 4)));
+    assert_eq!(status["home"], json!(BlockPos::new(1, 64, 2)));
+    assert_eq!(status["home_dimension"], "minecraft:overworld");
+    assert_eq!(status["last_pull"]["player"], "p7");
+    assert_eq!(status["last_pull"]["result"], "pulled");
+    assert_eq!(status["last_pull"]["reason"], Value::Null);
+    assert_eq!(status["pulls_done"], 1);
+    // a running player who left the tab list is shown by UUID
+    let status = bot_api::admin_status(&mut inner, view(), |_| None, now);
+    assert_eq!(status["running"], me.to_string());
+}
+
+/// A disconnect fails the plain pulls still in the queue (their callers
+/// are told now, not after the rejoin) and drops the chat held for the old
+/// connection. Armed pulls and standbys stay.
+#[test]
+fn a_disconnect_fails_queued_pulls_and_keeps_holds() {
+    let hooks = Webhooks::default();
+    let mut inner = Inner {
+        queue: Queue::new(8),
+        ..Default::default()
+    };
+    let hold = Hold::new(std::time::Instant::now(), ARM_WINDOW, false);
+    inner.queue.push(job(1)).unwrap();
+    inner
+        .queue
+        .push(Job {
+            hold: Some(hold),
+            ..job(2)
+        })
+        .unwrap();
+    inner.queue.push(job(3)).unwrap();
+    let (tx, mut answer) = oneshot::channel();
+    inner.waiters.insert(Uuid::from_u128(1), tx);
+    // two lines held for the old connection (a person was attached)
+    assert_eq!(inner.outbox.send(true, 5, "/msg p1 on my way".into()), None);
+    assert_eq!(inner.outbox.send(true, 5, "/msg p3 queued".into()), None);
+
+    job::drop_stale_on_disconnect(&hooks, &mut inner);
+
+    let left: Vec<Uuid> = std::iter::from_fn(|| inner.queue.pop())
+        .map(|j| j.uuid)
+        .collect();
+    assert_eq!(left, [Uuid::from_u128(2)], "only the armed pull stays");
+    let lost = Outcome::Failed(pull::Reason::Disconnected);
+    assert_eq!(answer.try_recv(), Ok(lost));
+    for player in [1, 3].map(Uuid::from_u128) {
+        let state = &inner.pull_states[&player];
+        assert_eq!(state.state, "failed");
+        assert_eq!(state.reason, Some(pull::Reason::Disconnected));
+        assert_eq!(inner.last_failure[&player], pull::Reason::Disconnected);
+    }
+    assert_eq!(inner.pulls, (0, 2));
+    assert!(!inner.pull_states.contains_key(&Uuid::from_u128(2)));
+    assert_eq!(
+        inner.outbox.release(false, 10_000),
+        None,
+        "old chat is gone"
+    );
+    // and the next line isn't held back by the old connection's pacing
+    assert!(inner.outbox.send(false, 10_000, "hi".into()).is_some());
+}
+
+/// The wait before the next restock trip is set when a trip ends, from
+/// the failures counted then: a failed trip doubles it, a trip an attach
+/// or a pull cut short isn't the barrel's fault and comes again soon.
+#[test]
+fn restock_waits_follow_the_trip_that_just_ended() {
+    let s = Duration::from_secs;
+    let every = s(60);
+    assert_eq!(restock_backoff(Some(true), 5, every), (0, every));
+    // failures in a row: 2, 4, 8 minutes ... capped at an hour
+    assert_eq!(restock_backoff(Some(false), 0, every), (1, s(120)));
+    assert_eq!(restock_backoff(Some(false), 1, every), (2, s(240)));
+    assert_eq!(
+        restock_backoff(Some(false), 9, every),
+        (10, RESTOCK_WAIT_MAX)
+    );
+    assert_eq!(
+        restock_backoff(Some(false), u32::MAX, every),
+        (u32::MAX, RESTOCK_WAIT_MAX)
+    );
+    // cut short: not counted, and never the long wait of earlier failures
+    assert_eq!(restock_backoff(None, 0, every), (0, RESTOCK_RETRY_SOON));
+    assert_eq!(restock_backoff(None, 9, every), (9, RESTOCK_RETRY_SOON));
+    assert_eq!(
+        restock_backoff(None, 9, s(10)),
+        (9, s(10)),
+        "a short interval"
+    );
+}
+
+/// Home is only walked to from its own dimension.
+#[test]
+fn home_is_only_home_in_its_dimension() {
+    let mut inner = Inner::default();
+    assert_eq!(
+        inner.home_in(Some("minecraft:overworld")),
+        None,
+        "no home yet"
+    );
+    let pos = BlockPos::new(5, 64, 5);
+    inner.home = Some(HomeSpot {
+        pos,
+        dimension: "minecraft:overworld".into(),
+    });
+    assert_eq!(inner.home_in(Some("minecraft:overworld")), Some(pos));
+    assert_eq!(inner.home_in(Some("minecraft:the_nether")), None);
+    assert_eq!(inner.home_in(None), None, "in no world");
+    // settled where chambers have no dimension on file: the overworld
+    let mut inner = Inner::default();
+    inner.registry.upsert(chamber_of(Uuid::nil(), 0, None));
+    settle_home(&mut inner, None, pos, None);
+    assert_eq!(inner.home_in(Some(registry::DEFAULT_DIMENSION)), Some(pos));
+}
+
+#[test]
+fn the_command_line_takes_one_config_and_one_flag() {
+    let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+    assert_eq!(parse(&[]), Some(Args::default()));
+    let config = Some("bot.json".to_owned());
+    assert_eq!(
+        parse(&["bot.json"]),
+        Some(Args {
+            config: config.clone(),
+            ..Args::default()
+        })
+    );
+    for args in [["bot.json", "--check"], ["--check", "bot.json"]] {
+        let parsed = parse(&args).unwrap();
+        assert_eq!(
+            (parsed.config.clone(), parsed.check, parsed.login),
+            (config.clone(), true, false)
+        );
+    }
+    assert!(parse(&["--login"]).is_some_and(|a| a.login && !a.check && a.config.is_none()));
+    // a second config file would be ignored without a word: refused
+    assert_eq!(parse(&["bot.json", "other.json"]), None);
+    assert_eq!(parse(&["bot.json", "--check", "other.json"]), None);
+    assert_eq!(parse(&["--check", "--login"]), None);
+    assert_eq!(parse(&["--chekc"]), None);
+}
+
+/// The icon is asked for until the bot's skin is known, then never again;
+/// after `ICON_TRIES` the default head is taken.
+#[test]
+fn the_icon_is_tried_until_it_is_set() {
+    let mut icon = IconRequest::default();
+    for _ in 1..ICON_TRIES {
+        assert_eq!(icon.next(), Some(false), "the skin may still come");
+    }
+    assert_eq!(icon.next(), Some(true), "the last try");
+    icon.done = true;
+    assert_eq!(icon.next(), None);
+    // set at the first spawn: no more tries
+    let mut icon = IconRequest::default();
+    assert_eq!(icon.next(), Some(false));
+    icon.done = true;
+    assert_eq!(icon.next(), None);
+}
+
+#[test]
+fn chat_is_only_kept_for_the_admin_console() {
+    let mut cfg = Config::default();
+    assert!(!admin_console(&cfg), "the API is off");
+    cfg.api.enabled = true;
+    assert!(!admin_console(&cfg), "no admin password: no console");
+    cfg.api.admin_password = "a-long-admin-password".into();
+    assert!(admin_console(&cfg));
 }

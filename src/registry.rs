@@ -46,16 +46,22 @@ pub struct Chamber {
 }
 
 impl Chamber {
-    /// Whether this is the chamber at `trapdoor` in `dimension`. No
-    /// dimension, on either side (older files), matches any.
+    /// Whether this is the chamber at `trapdoor` in `dimension` (see
+    /// [`Self::in_dimension`]).
     pub fn is_at(&self, trapdoor: BlockPos, dimension: Option<&str>) -> bool {
         self.trapdoor == trapdoor && self.in_dimension(dimension)
     }
 
-    /// Whether this chamber is in `dimension`. No dimension, on either side
-    /// (older files), matches any.
+    /// The dimension this chamber is in: one saved before chambers had a
+    /// dimension is in the overworld, as [`Registry::sweep`] takes it.
+    pub fn dimension(&self) -> &str {
+        self.dimension.as_deref().unwrap_or(DEFAULT_DIMENSION)
+    }
+
+    /// Whether this chamber is in `dimension`. `None` asks for any (the
+    /// bot's own dimension isn't known).
     pub fn in_dimension(&self, dimension: Option<&str>) -> bool {
-        self.dimension.is_none() || dimension.is_none() || self.dimension.as_deref() == dimension
+        dimension.is_none_or(|d| self.dimension() == d)
     }
 }
 
@@ -65,15 +71,31 @@ const USED_LABELS_CAP: usize = 256;
 /// at most this many.
 const GONE_CAP: usize = 64;
 
+/// The label a used-up chamber had. The dimension is part of the key: the
+/// same coordinates in another world are another chamber.
+struct UsedLabel {
+    owner: Uuid,
+    trapdoor: BlockPos,
+    dimension: String,
+    label: String,
+}
+
+impl UsedLabel {
+    /// Whether this is the label of `c`'s chamber and owner.
+    fn is_of(&self, c: &Chamber) -> bool {
+        self.owner == c.owner && self.trapdoor == c.trapdoor && self.dimension == c.dimension()
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub chambers: Vec<Chamber>,
     path: PathBuf,
     dirty: bool,
-    /// Labels of chambers whose pearl was used (owner, trapdoor, label), so
-    /// a pearl thrown back into the same chamber gets its label back. In
-    /// memory only, oldest dropped first.
-    used_labels: std::collections::VecDeque<(Uuid, BlockPos, String)>,
+    /// Labels of chambers whose pearl was used, so a pearl thrown back into
+    /// the same chamber gets its label back. In memory only, oldest dropped
+    /// first.
+    used_labels: std::collections::VecDeque<UsedLabel>,
     /// Chambers the sweep dropped because their pearl was removed while the
     /// owner looked online. A logout the server reports late (the tab list
     /// lags behind the pearl's removal) looks the same; when the pearl shows
@@ -132,13 +154,16 @@ impl Registry {
     /// a pearl was saved: the chamber is new or holds a new pearl.
     pub fn upsert(&mut self, mut c: Chamber) -> bool {
         // the same pearl saved under another trapdoor (the chamber got a
-        // second trapdoor since) is this chamber now
+        // second trapdoor since) is this chamber now, label and all
         if let Some(i) = self
             .chambers
             .iter()
             .position(|old| old.pearl_uuid == c.pearl_uuid && old.trapdoor != c.trapdoor)
         {
-            self.chambers.remove(i);
+            let old = self.chambers.remove(i);
+            if c.label.is_none() && old.owner == c.owner {
+                c.label = old.label;
+            }
             self.dirty = true;
         }
         let dimension = c.dimension.clone();
@@ -168,11 +193,8 @@ impl Registry {
             }
             None => {
                 if c.label.is_none() {
-                    let i = self
-                        .used_labels
-                        .iter()
-                        .position(|(o, t, _)| *o == c.owner && *t == c.trapdoor);
-                    c.label = i.and_then(|i| self.used_labels.remove(i)).map(|(.., l)| l);
+                    let i = self.used_labels.iter().position(|u| u.is_of(&c));
+                    c.label = i.and_then(|i| self.used_labels.remove(i)).map(|u| u.label);
                 }
                 self.chambers.push(c);
                 self.dirty = true;
@@ -245,8 +267,7 @@ impl Registry {
         {
             return None;
         }
-        self.used_labels
-            .retain(|(o, t, _)| (*o, *t) != (c.owner, c.trapdoor));
+        self.used_labels.retain(|u| !u.is_of(&c));
         self.dirty = true;
         self.chambers.push(c);
         self.chambers.last()
@@ -269,12 +290,21 @@ impl Registry {
         }
     }
 
+    /// Whether a sweep of `dimension` could drop anything or has a removal
+    /// to decide, so an idle bot with no chambers there skips it (and the
+    /// world lock it takes).
+    pub fn has_any_in(&self, dimension: &str) -> bool {
+        self.chambers.iter().any(|c| c.dimension() == dimension)
+    }
+
     /// Drop chambers in `dimension` whose trapdoor is gone, or whose pearl was removed long ago with owner online.
     /// `trapdoor_ok`: `None` (chunk unloaded) keeps the chamber; only `Some(false)` drops it.
+    /// The chamber at `running` (the running job's trapdoor) is left alone:
+    /// its pull decides what became of it, and reports it once.
     pub fn sweep(
         &mut self,
         tick: u64,
-        dimension: &str,
+        (dimension, running): (&str, Option<BlockPos>),
         trapdoor_ok: impl Fn(BlockPos) -> Option<bool>,
         owner_online: impl Fn(Uuid) -> bool,
     ) -> Vec<Chamber> {
@@ -282,7 +312,7 @@ impl Registry {
         let used = &mut self.used_labels;
         let gone = &mut self.gone;
         self.chambers.retain_mut(|c| {
-            if c.dimension.as_deref().unwrap_or(DEFAULT_DIMENSION) != dimension {
+            if c.dimension() != dimension || running == Some(c.trapdoor) {
                 return true;
             }
             let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
@@ -427,10 +457,23 @@ pub struct Save {
 impl Save {
     /// Write to a synced temp file, rename it over the old one, then sync
     /// the directory, so a crash leaves either the old file or the new one.
-    /// Owner-only (it holds coordinates).
+    /// Owner-only (it holds coordinates), from the moment it is created.
+    /// The file's folder (`data/chambers.json`) is made if it's missing.
     pub fn write(&self) -> io::Result<()> {
+        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+        if let Some(dir) = dir {
+            fs::create_dir_all(dir)?;
+        }
         let tmp = self.path.with_extension("json.tmp");
-        let mut file = File::create(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // never readable by others, not even before the first byte
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -440,19 +483,23 @@ impl Save {
         file.write_all(&self.bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, &self.path)?;
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
         File::open(dir.unwrap_or(".".as_ref()))?.sync_all()
     }
 }
 
 /// Keep a used chamber's label (the chamber stays, a new pearl may come).
-fn remember_label(used: &mut std::collections::VecDeque<(Uuid, BlockPos, String)>, c: &Chamber) {
+fn remember_label(used: &mut std::collections::VecDeque<UsedLabel>, c: &Chamber) {
     let Some(label) = &c.label else { return };
-    used.retain(|(o, t, _)| (*o, *t) != (c.owner, c.trapdoor));
+    used.retain(|u| !u.is_of(c));
     if used.len() >= USED_LABELS_CAP {
         used.pop_front();
     }
-    used.push_back((c.owner, c.trapdoor, label.clone()));
+    used.push_back(UsedLabel {
+        owner: c.owner,
+        trapdoor: c.trapdoor,
+        dimension: c.dimension().to_owned(),
+        label: label.clone(),
+    });
 }
 
 /// Keep a dropped chamber for [`Registry::pearl_back`].
@@ -500,7 +547,7 @@ mod tests {
             trapdoor_ok: impl Fn(BlockPos) -> Option<bool>,
             owner_online: impl Fn(Uuid) -> bool,
         ) -> Vec<Chamber> {
-            self.sweep(tick, DEFAULT_DIMENSION, trapdoor_ok, owner_online)
+            self.sweep(tick, (DEFAULT_DIMENSION, None), trapdoor_ok, owner_online)
         }
     }
 
@@ -555,12 +602,46 @@ mod tests {
         assert_eq!(Registry::load(r.path.clone()).unwrap().chambers, r.chambers);
         r.upsert(chamber(1, 1, 101));
         let good = r.path.clone();
-        r.path = good.with_file_name("missing").join("chambers.json");
+        // a folder that can't be made: the chambers file is in its way
+        r.path = good.join("chambers.json");
         assert!(r.save_if_dirty().is_err());
         assert!(r.dirty, "kept for the next try");
         r.path = good;
         r.save_if_dirty().unwrap();
         assert_eq!(Registry::load(r.path.clone()).unwrap().chambers.len(), 2);
+    }
+
+    /// The chambers file may sit in a folder of its own that doesn't exist
+    /// yet (`"chambers_file": "data/chambers.json"`).
+    #[test]
+    fn a_nested_chambers_file_gets_its_folder() {
+        let mut r = registry("nested");
+        let root = r.path.parent().unwrap().join("nested_root");
+        let _ = fs::remove_dir_all(&root);
+        r.path = root.join("data").join("chambers.json");
+        r.upsert(chamber(0, 1, 100));
+        r.save_if_dirty().unwrap();
+        assert_eq!(Registry::load(r.path.clone()).unwrap().chambers, r.chambers);
+        assert!(!r.path.with_extension("json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&r.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner only");
+        }
+        // a temp file left over with other modes is tightened, not kept
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = r.path.with_extension("json.tmp");
+            fs::write(&tmp, b"old").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+            r.upsert(chamber(1, 1, 101));
+            r.save_if_dirty().unwrap();
+            let mode = fs::metadata(&r.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -573,6 +654,26 @@ mod tests {
         r.upsert(moved.clone());
         assert_eq!(r.chambers, [moved]);
         assert!(r.dirty);
+    }
+
+    /// The chamber keeps its name when its pearl is found under another
+    /// trapdoor; someone else's pearl there doesn't inherit it.
+    #[test]
+    fn a_moved_chamber_keeps_its_label() {
+        let mut r = registry("moved_label");
+        let me = Uuid::from_u128(1);
+        r.upsert(chamber(0, 1, 100));
+        assert_eq!(r.set_label(me, "base", None), Ok(()));
+        let mut moved = chamber(0, 1, 100);
+        moved.trapdoor = moved.trapdoor.down(1);
+        assert!(r.upsert(moved));
+        assert_eq!(r.chambers.len(), 1);
+        assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
+        // a label given with the new sighting wins
+        let mut again = chamber(0, 1, 100);
+        again.label = Some("new".into());
+        r.upsert(again);
+        assert_eq!(r.chambers[0].label.as_deref(), Some("new"));
     }
 
     #[test]
@@ -664,20 +765,20 @@ mod tests {
                 .x,
             1
         );
-        // a chamber with no dimension counts anywhere; no bot dimension too
+        // a chamber with no dimension is in the overworld; a bot that
+        // doesn't know its dimension asks for any
         assert_eq!(r.count_in(me, ow), 2);
+        assert_eq!(r.count_in(me, end), 1);
         assert_eq!(r.count_in(me, None), 3);
+        let nether = Some("minecraft:the_nether");
+        assert_eq!(r.count_in(me, nether), 0);
         assert!(
-            r.forget(me, None, origin, Some("minecraft:the_nether"))
-                .unwrap()
-                .trapdoor
-                .x
-                == 80
+            r.forget(me, None, origin, nether).is_none(),
+            "an old chamber is not in the nether"
         );
-        assert!(
-            r.forget(me, None, origin, Some("minecraft:the_nether"))
-                .is_none()
-        );
+        assert_eq!(r.forget(me, None, origin, ow).unwrap().trapdoor.x, 50);
+        assert_eq!(r.forget(me, None, origin, ow).unwrap().trapdoor.x, 80);
+        assert!(r.forget(me, None, origin, ow).is_none());
         assert!(r.owns_any(me));
     }
 
@@ -697,8 +798,8 @@ mod tests {
         let nether = Some("minecraft:the_nether");
         assert_eq!(
             r.set_label(me, "x", nether),
-            Ok(()),
-            "no dimension on the old one"
+            Err(LabelError::NoChamber),
+            "the old one is in the overworld"
         );
         let mut r = registry("label_dim2");
         let mut end = chamber(9, 1, 101);
@@ -770,13 +871,67 @@ mod tests {
         r.upsert(chamber(5, 1, 101)); // an old one: the overworld
         let broken = |_| Some(false);
         // in the end, the same coordinates mean nothing
-        assert!(r.sweep(0, "minecraft:the_end", broken, |_| true).is_empty());
-        let gone = r.sweep(0, DEFAULT_DIMENSION, broken, |_| true);
+        let end = ("minecraft:the_end", None);
+        assert!(!r.has_any_in(end.0));
+        assert!(r.sweep(0, end, broken, |_| true).is_empty());
+        let gone = r.sweep(0, (DEFAULT_DIMENSION, None), broken, |_| true);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].trapdoor.x, 5);
-        let gone = r.sweep(0, "minecraft:the_nether", broken, |_| true);
+        assert!(!r.has_any_in(DEFAULT_DIMENSION));
+        assert!(r.has_any_in("minecraft:the_nether"));
+        let gone = r.sweep(0, ("minecraft:the_nether", None), broken, |_| true);
         assert_eq!(gone.len(), 1);
         assert!(r.chambers.is_empty());
+    }
+
+    /// The running job's chamber is its pull's to report: the sweep leaves
+    /// that trapdoor alone, and still takes the owner's other chambers.
+    #[test]
+    fn the_running_jobs_trapdoor_is_not_swept() {
+        let mut r = registry("running");
+        r.upsert(chamber(0, 1, 100));
+        r.upsert(chamber(5, 1, 101));
+        r.pearl_removed(Uuid::from_u128(100), 10, |_| true);
+        r.pearl_removed(Uuid::from_u128(101), 10, |_| true);
+        let later = 10 + REMOVAL_CONFIRM_TICKS;
+        let running = Some(BlockPos::new(0, 65, 0));
+        let ok = |_| Some(true);
+        let gone = r.sweep(later, (DEFAULT_DIMENSION, running), ok, |_| true);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].trapdoor.x, 5, "the same owner's other chamber");
+        assert_eq!(r.chambers.len(), 1);
+        assert_eq!(r.chambers[0].removed_at, Some(10), "still to be decided");
+        // not even a broken trapdoor there, while the job runs
+        let broken = |_| Some(false);
+        assert!(
+            r.sweep(later, (DEFAULT_DIMENSION, running), broken, |_| true)
+                .is_empty()
+        );
+        // the job is over: the next sweep decides
+        let gone = r.sweep(later, (DEFAULT_DIMENSION, None), ok, |_| true);
+        assert_eq!(gone.len(), 1);
+    }
+
+    /// A used label goes back to the next pearl in the same chamber of the
+    /// same world only.
+    #[test]
+    fn used_labels_keep_to_their_dimension() {
+        let mut r = registry("used_dim");
+        let me = Uuid::from_u128(1);
+        let nether = "minecraft:the_nether";
+        let in_nether = |pearl| {
+            let mut c = chamber(0, 1, pearl);
+            c.dimension = Some(nether.into());
+            c
+        };
+        r.upsert(in_nether(100));
+        assert_eq!(r.set_label(me, "hub", Some(nether)), Ok(()));
+        assert!(r.used(BlockPos::new(0, 65, 0), Some(nether)).is_some());
+        // the same coordinates in the overworld: another chamber, no label
+        r.upsert(chamber(0, 1, 200));
+        assert_eq!(r.chambers[0].label, None);
+        r.upsert(in_nether(101));
+        assert_eq!(r.chambers[1].label.as_deref(), Some("hub"));
     }
 
     #[test]
@@ -809,10 +964,13 @@ mod tests {
         assert_eq!(r.adopt(td, end, Uuid::from_u128(9), td), None);
         let found = r.adopt(td, Some(nether), Uuid::from_u128(9), td);
         assert_eq!(found, Some(Uuid::from_u128(3)));
-        // an old chamber with no dimension still matches anything
+        // an old chamber with no dimension is in the overworld only
         let mut r = registry("two_worlds_old");
         r.upsert(chamber(0, 1, 100));
-        assert!(r.remove_trapdoor(td, Some(nether)).is_some());
+        assert!(r.remove_trapdoor(td, Some(nether)).is_none());
+        assert!(!r.chambers[0].in_dimension(Some(nether)));
+        assert!(r.chambers[0].in_dimension(None), "any, when not known");
+        assert!(r.remove_trapdoor(td, Some(ow)).is_some());
     }
 
     #[test]

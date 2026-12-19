@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    chat::{Commands, Word},
+    chat::{Commands, UnknownLabel, Word},
     registry::Registry,
 };
 
@@ -120,24 +120,50 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// Why `player` has nothing to pull in `dimension`: their chambers are all
+/// in another world, or they have none (or none by that name) here.
+fn nothing_here(registry: &Registry, player: Uuid, dimension: Option<&str>) -> Refusal {
+    if registry.count_in(player, dimension) == 0 && registry.owns_any(player) {
+        Refusal::OtherWorld
+    } else {
+        Refusal::NoChamber
+    }
+}
+
+/// A `label` must name one of `player`'s chambers in `dimension`: the HTTP
+/// API never falls back to another chamber than the one asked for.
+pub fn check_label(
+    registry: &Registry,
+    player: Uuid,
+    label: Option<&str>,
+    (from, dimension): (BlockPos, Option<&str>),
+) -> Result<(), Refusal> {
+    let missing = label.is_some() && registry.choose(player, label, from, dimension).is_none();
+    if missing {
+        return Err(nothing_here(registry, player, dimension));
+    }
+    Ok(())
+}
+
 /// Queue a pull of `player`'s chamber (the one `pull [label]` picks). The
-/// one path for whispers and the API. Returns the queue position.
+/// one path for whispers and the API. With [`UnknownLabel::Nearest`] a
+/// label that names none of their chambers pulls the nearest; with
+/// [`UnknownLabel::Refuse`] it is refused. Returns the queue position.
 pub fn request_pull(
     registry: &Registry,
     queue: &mut Queue,
     (player, name): (Uuid, String),
-    label: Option<&str>,
+    (label, unknown): (Option<&str>, UnknownLabel),
     (from, dimension): (BlockPos, Option<&str>),
     hold: Option<Arc<Hold>>,
+    from_public: bool,
 ) -> Result<usize, Refusal> {
     // the bot pulls where it stands: chambers elsewhere can't be reached
-    let c = registry
-        .choose_to_pull(player, label, from, dimension)
-        .ok_or(if registry.owns_any(player) {
-            Refusal::OtherWorld
-        } else {
-            Refusal::NoChamber
-        })?;
+    let chosen = match unknown {
+        UnknownLabel::Nearest => registry.choose_to_pull(player, label, from, dimension),
+        UnknownLabel::Refuse => registry.choose(player, label, from, dimension),
+    };
+    let c = chosen.ok_or_else(|| nothing_here(registry, player, dimension))?;
     let job = Job {
         player: name,
         uuid: player,
@@ -145,6 +171,7 @@ pub fn request_pull(
         pearl_uuid: c.pearl_uuid,
         label: c.label.clone(),
         hold,
+        from_public,
     };
     queue.push(job).map_err(Refusal::Denied)
 }
@@ -159,6 +186,15 @@ pub struct Job {
     /// An armed pull or a standby: it may start with the owner offline and
     /// holds at the chamber until it fires, runs out or is cancelled.
     pub hold: Option<Arc<Hold>>,
+    /// Whether the pull was requested in global chat (vs whisper or HTTP API).
+    pub from_public: bool,
+}
+
+impl Job {
+    /// Whether a pull confirmation (`<player>, pulled`) may go to global chat.
+    pub fn asked_in_public(&self) -> bool {
+        self.from_public || self.hold.as_ref().is_some_and(|h| h.get().fired_public)
+    }
 }
 
 /// How long one extension of a hold may be apart from the last.
@@ -183,6 +219,8 @@ pub struct HoldState {
     pub standby: bool,
     /// The owner asked to pull now.
     pub fire: bool,
+    /// The standby was fired from global chat.
+    pub fired_public: bool,
     pub cancelled: bool,
     /// The first click is under way: no more cancelling or extending.
     pub clicking: bool,
@@ -203,6 +241,7 @@ impl Hold {
             last_extended: None,
             standby,
             fire: false,
+            fired_public: false,
             cancelled: false,
             clicking: false,
         })))
@@ -234,13 +273,18 @@ impl Hold {
         Ok(())
     }
 
-    /// Pull as soon as the owner and their pearl are there. False if the
-    /// job is clicking or cancelled already.
-    pub fn fire(&self) -> bool {
+    /// Fire a standby: pull as soon as the owner and their pearl are there.
+    /// False if there is nothing to fire: the job is clicking or cancelled,
+    /// it was fired already, or it is an armed pull (which pulls by itself),
+    /// so a repeated `/pull` isn't answered as if it queued something.
+    pub fn fire(&self, public: bool) -> bool {
         let mut h = self.0.lock();
-        let open = Self::open(&h);
-        h.fire |= open;
-        open
+        let fires = Self::open(&h) && h.standby && !h.fire;
+        if fires {
+            h.fire = true;
+            h.fired_public |= public;
+        }
+        fires
     }
 
     /// False if the first click started already (or it was cancelled).
@@ -337,6 +381,15 @@ impl Queue {
         self.jobs.iter().any(|j| j.uuid == player)
     }
 
+    /// Take out every job that isn't an armed pull or a standby (those wait
+    /// for their owner by design, and outlive a reconnect until they run
+    /// out). For a disconnect: a plain pull asked for before it is stale.
+    pub fn take_unheld(&mut self) -> Vec<Job> {
+        let (gone, kept): (Vec<_>, Vec<_>) = self.jobs.drain(..).partition(|j| j.hold.is_none());
+        self.jobs = kept.into();
+        gone
+    }
+
     /// Take out the armed pulls and standbys that ran out while waiting in
     /// line (a running job reports its own), so they don't hold a place or
     /// an arm slot until the bot gets to them.
@@ -389,26 +442,42 @@ impl Replies {
     }
 }
 
-/// Replies held while a person is attached: the attach drops every chat
-/// line the bot itself sends while a person drives, so a "busy" or a late
-/// "failed: bot is being controlled" would be lost. Held up to [`OUTBOX_CAP`] (later ones
-/// dropped) and sent after the detach, one per [`OUTBOX_GAP`] ticks.
+/// Every chat line the bot sends goes through here, for two reasons.
+///
+/// Pacing: at most one line per [`OUTBOX_GAP`] ticks, whoever it is for, so
+/// several players asking at once can't make the bot send a burst (a kick
+/// for spam, or a flag for chat faster than a person types).
+///
+/// Attach: the attach drops every chat line the bot itself sends while a
+/// person drives, so a "busy" or a late "failed: bot is being controlled"
+/// would be lost. Those are held and sent after the detach.
+///
+/// Up to [`OUTBOX_CAP`] lines wait; later ones are dropped (and counted).
 #[derive(Default)]
 pub struct Outbox {
     held: VecDeque<String>,
     dropped: u64,
-    last_release: Option<u64>,
+    /// The tick the last line went out.
+    last_sent: Option<u64>,
 }
 
 pub const OUTBOX_CAP: usize = 8;
-/// Ticks between two held replies sent after a detach.
+/// Ticks between two chat lines (1 s).
 pub const OUTBOX_GAP: u64 = 20;
 
 impl Outbox {
-    /// The line to send now, if any (none while attached, or while held
-    /// lines wait to go out first).
-    pub fn send(&mut self, attached: bool, line: String) -> Option<String> {
-        if !attached && self.held.is_empty() {
+    fn due(&self, tick: u64) -> bool {
+        // a tick counter that went back (it never does) must not hold chat
+        self.last_sent
+            .is_none_or(|t| tick < t || tick >= t + OUTBOX_GAP)
+    }
+
+    /// The line to send now, if any: none while attached, while held lines
+    /// wait to go out first, or less than [`OUTBOX_GAP`] ticks after the
+    /// last line (it is held then, and comes out of [`Self::release`]).
+    pub fn send(&mut self, attached: bool, tick: u64, line: String) -> Option<String> {
+        if !attached && self.held.is_empty() && self.due(tick) {
+            self.last_sent = Some(tick);
             return Some(line);
         }
         if self.held.len() < OUTBOX_CAP {
@@ -421,14 +490,17 @@ impl Outbox {
 
     /// The next held line to send at `tick` (none while attached).
     pub fn release(&mut self, attached: bool, tick: u64) -> Option<String> {
-        if attached
-            || self.held.is_empty()
-            || self.last_release.is_some_and(|t| tick < t + OUTBOX_GAP)
-        {
+        if attached || self.held.is_empty() || !self.due(tick) {
             return None;
         }
-        self.last_release = Some(tick);
+        self.last_sent = Some(tick);
         self.held.pop_front()
+    }
+
+    /// Drop the held lines: the connection they were for is gone.
+    pub fn clear(&mut self) {
+        self.held.clear();
+        self.last_sent = None;
     }
 
     pub fn dropped(&self) -> u64 {
@@ -444,10 +516,10 @@ mod tests {
     fn replies_wait_for_the_detach_and_go_out_spaced() {
         let mut o = Outbox::default();
         // not attached: straight out
-        assert_eq!(o.send(false, "a".into()), Some("a".to_owned()));
+        assert_eq!(o.send(false, 0, "a".into()), Some("a".to_owned()));
         // attached: held (the bot's chat would be dropped), up to the cap
         for i in 0..OUTBOX_CAP + 3 {
-            assert_eq!(o.send(true, format!("m{i}")), None);
+            assert_eq!(o.send(true, 50, format!("m{i}")), None);
         }
         assert_eq!(o.dropped(), 3);
         assert_eq!(o.release(true, 100), None, "still attached");
@@ -455,7 +527,7 @@ mod tests {
         assert_eq!(o.release(false, 200), Some("m0".to_owned()));
         assert_eq!(o.release(false, 201), None);
         // a new reply queues behind the held ones
-        assert_eq!(o.send(false, "late".into()), None);
+        assert_eq!(o.send(false, 201, "late".into()), None);
         let mut out = Vec::new();
         for t in 200 + OUTBOX_GAP..200 + OUTBOX_GAP * 20 {
             out.extend(o.release(false, t));
@@ -465,7 +537,49 @@ mod tests {
             .chain(["late".to_owned()])
             .collect();
         assert_eq!(out, want);
-        assert_eq!(o.send(false, "b".into()), Some("b".to_owned()));
+        assert_eq!(o.send(false, 9000, "b".into()), Some("b".to_owned()));
+    }
+
+    /// Lines to different players at once still go out one per gap, with
+    /// nobody attached.
+    #[test]
+    fn chat_is_paced_even_when_nobody_is_attached() {
+        let mut o = Outbox::default();
+        assert_eq!(o.send(false, 100, "one".into()), Some("one".to_owned()));
+        assert_eq!(o.send(false, 100, "two".into()), None, "same tick");
+        assert_eq!(o.send(false, 105, "three".into()), None, "inside the gap");
+        assert_eq!(o.release(false, 100 + OUTBOX_GAP - 1), None);
+        assert_eq!(
+            o.release(false, 100 + OUTBOX_GAP),
+            Some("two".to_owned()),
+            "in order"
+        );
+        assert_eq!(o.release(false, 100 + OUTBOX_GAP + 1), None);
+        let later = 100 + 2 * OUTBOX_GAP;
+        assert_eq!(o.release(false, later), Some("three".to_owned()));
+        // the gap counts from a released line too
+        assert_eq!(o.send(false, later + 1, "four".into()), None);
+        // a disconnect drops what is held and the pacing with it
+        o.clear();
+        assert_eq!(o.release(false, later + OUTBOX_GAP), None);
+        assert_eq!(o.send(false, 3, "new".into()), Some("new".to_owned()));
+    }
+
+    #[test]
+    fn a_disconnect_takes_plain_pulls_and_keeps_holds() {
+        let t0 = Instant::now();
+        let mut q = Queue::new(8);
+        q.push(job(1)).unwrap();
+        q.push(Job {
+            hold: Some(Hold::new(t0, Duration::from_secs(120), true)),
+            ..job(2)
+        })
+        .unwrap();
+        q.push(job(3)).unwrap();
+        let gone: Vec<Uuid> = q.take_unheld().iter().map(|j| j.uuid).collect();
+        assert_eq!(gone, [Uuid::from_u128(1), Uuid::from_u128(3)]);
+        assert_eq!((q.len(), q.armed()), (1, 1));
+        assert!(q.take_unheld().is_empty());
     }
 
     fn job(n: u128) -> Job {
@@ -476,6 +590,7 @@ mod tests {
             pearl_uuid: Uuid::from_u128(n + 100),
             label: None,
             hold: None,
+            from_public: false,
         }
     }
 
@@ -496,18 +611,39 @@ mod tests {
         assert_eq!(Refusal::Denied(Deny::HoldLimit).status(), 409);
         assert_eq!(Refusal::Denied(Deny::TooSoon).status(), 429);
         assert_eq!(Refusal::Denied(Deny::TooSoon).to_string(), "too soon");
-        h.to_arm();
-        assert!(!h.get().standby);
         // fire, then the click starts: nothing can be cancelled or extended
-        assert!(h.fire() && h.get().fire);
+        assert!(h.fire(false) && h.get().fire && !h.get().fired_public);
         assert!(h.start_clicking());
         assert!(!h.cancel() && !h.get().cancelled);
         assert_eq!(h.extend(t0 + secs(800.), w), Err(Deny::AlreadyQueued));
-        assert!(!h.fire());
+        assert!(!h.fire(true) && !h.get().fired_public);
         // cancelled before the click: the click never starts
-        let h = Hold::new(t0, w, false);
+        let h = Hold::new(t0, w, true);
         assert!(h.cancel());
-        assert!(!h.start_clicking() && !h.fire());
+        assert!(!h.start_clicking() && !h.fire(true));
+    }
+
+    /// Only an open standby that wasn't fired yet fires: a second `/pull`,
+    /// or a `/pull` on an armed pull, queues nothing new.
+    #[test]
+    fn a_hold_fires_once_and_only_as_a_standby() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(120);
+        let standby = Hold::new(t0, w, true);
+        assert!(standby.fire(true));
+        assert!(!standby.fire(false), "fired already");
+        assert!(
+            standby.get().fire && standby.get().fired_public,
+            "and stays fired"
+        );
+        // an armed pull pulls by itself when its owner is there
+        let armed = Hold::new(t0, w, false);
+        assert!(!armed.fire(true) && !armed.get().fire && !armed.get().fired_public);
+        // a standby whose owner left is an armed pull from then on
+        let left = Hold::new(t0, w, true);
+        left.to_arm();
+        assert!(!left.get().standby);
+        assert!(!left.fire(true) && !left.get().fire);
     }
 
     #[test]
@@ -697,25 +833,51 @@ mod tests {
         let from = BlockPos::new(0, 64, 0);
         let other_req = (other, "other".to_owned());
         let me_req = (me, "me".to_owned());
+        let nearest = |label| (label, UnknownLabel::Nearest);
         let r = request_pull(
             &registry,
             &mut q,
             other_req.clone(),
-            None,
+            nearest(None),
             (from, None),
             None,
+            false,
         );
         assert_eq!(r, Err(Refusal::NoChamber));
         assert_eq!(r.unwrap_err().status(), 404);
         assert_eq!(
-            request_pull(&registry, &mut q, me_req.clone(), None, (from, None), None),
+            request_pull(
+                &registry,
+                &mut q,
+                me_req.clone(),
+                nearest(None),
+                (from, None),
+                None,
+                false,
+            ),
             Ok(1)
         );
         assert!(q.contains(me) && q.len() == 1);
-        let again = request_pull(&registry, &mut q, me_req.clone(), None, (from, None), None);
+        let again = request_pull(
+            &registry,
+            &mut q,
+            me_req.clone(),
+            nearest(None),
+            (from, None),
+            None,
+            false,
+        );
         assert_eq!(again.unwrap_err().status(), 409);
         q.pop();
-        let at_once = request_pull(&registry, &mut q, me_req, None, (from, None), None);
+        let at_once = request_pull(
+            &registry,
+            &mut q,
+            me_req,
+            nearest(None),
+            (from, None),
+            None,
+            false,
+        );
         assert_eq!(at_once, Ok(1), "no cooldown between pulls");
         q.pop();
         assert_eq!(Refusal::Denied(Deny::QueueFull).status(), 503);
@@ -726,9 +888,10 @@ mod tests {
             &registry,
             &mut q,
             other_req,
-            Some("base"),
+            nearest(Some("base")),
             (from, None),
             None,
+            false,
         );
         assert_eq!(none, Err(Refusal::NoChamber));
         registry.upsert(Chamber {
@@ -742,10 +905,29 @@ mod tests {
             removed_at: None,
         });
         let me_req = (me, "me".to_owned());
-        let label = Some("base");
-        let named = request_pull(&registry, &mut q, me_req, label, (from, None), None);
+        let label = nearest(Some("base"));
+        let named = request_pull(&registry, &mut q, me_req, label, (from, None), None, true);
         assert_eq!(named, Ok(1));
+        assert!(q.last().is_some_and(Job::asked_in_public));
         assert_eq!(q.last().map(|j| j.trapdoor.x), Some(0));
+        // the API's rule: a label that names none of their chambers is
+        // refused (404), never another chamber pulled instead
+        q.pop();
+        let me_req = (me, "me".to_owned());
+        let strict = (Some("base"), UnknownLabel::Refuse);
+        let refused = request_pull(&registry, &mut q, me_req, strict, (from, None), None, false);
+        assert_eq!(refused, Err(Refusal::NoChamber));
+        assert!(q.is_empty());
+        assert_eq!(
+            check_label(&registry, me, Some("base"), (from, None)),
+            Err(Refusal::NoChamber)
+        );
+        assert_eq!(check_label(&registry, me, None, (from, None)), Ok(()));
+        assert_eq!(
+            check_label(&registry, other, Some("BASE"), (from, None)),
+            Ok(()),
+            "their own label, any case"
+        );
         // chambers only in another world: a refusal of its own
         q.pop();
         let end = Some("minecraft:the_end");
@@ -754,7 +936,15 @@ mod tests {
         c.dimension = Some("minecraft:overworld".into());
         elsewhere.upsert(c);
         let me_req = (me, "me".to_owned());
-        let r = request_pull(&elsewhere, &mut q, me_req, None, (from, end), None);
+        let r = request_pull(
+            &elsewhere,
+            &mut q,
+            me_req,
+            nearest(None),
+            (from, end),
+            None,
+            false,
+        );
         assert_eq!(r, Err(Refusal::OtherWorld));
         assert_eq!(r.unwrap_err().status(), 404);
     }

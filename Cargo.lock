@@ -165,7 +165,7 @@ dependencies = [
 [[package]]
 name = "azalea"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -194,7 +194,7 @@ dependencies = [
  "radix-heap",
  "rustc-hash 2.1.5",
  "serde",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -203,7 +203,7 @@ dependencies = [
 [[package]]
 name = "azalea-attach"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea",
  "azalea-auth",
@@ -213,7 +213,7 @@ dependencies = [
  "bevy_ecs",
  "flate2",
  "parking_lot",
- "rand 0.10.5",
+ "rand",
  "reqwest",
  "rsa",
  "serde",
@@ -226,7 +226,7 @@ dependencies = [
 [[package]]
 name = "azalea-auth"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf",
  "azalea-crypto",
@@ -238,7 +238,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -247,7 +247,7 @@ dependencies = [
 [[package]]
 name = "azalea-block"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-block-macros",
  "azalea-buf",
@@ -257,7 +257,7 @@ dependencies = [
 [[package]]
 name = "azalea-block-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -267,7 +267,7 @@ dependencies = [
 [[package]]
 name = "azalea-brigadier"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
@@ -277,14 +277,14 @@ dependencies = [
 [[package]]
 name = "azalea-buf"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf-macros",
  "byteorder",
  "indexmap",
  "serde_json",
  "simdnbt",
- "thiserror 2.0.21",
+ "thiserror",
  "tracing",
  "uuid",
 ]
@@ -292,7 +292,7 @@ dependencies = [
 [[package]]
 name = "azalea-buf-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -302,7 +302,7 @@ dependencies = [
 [[package]]
 name = "azalea-chat"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf",
  "azalea-language",
@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "azalea-client"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "async-compat",
  "azalea-auth",
@@ -346,7 +346,7 @@ dependencies = [
  "reqwest",
  "simdnbt",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -355,7 +355,7 @@ dependencies = [
 [[package]]
 name = "azalea-core"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf",
  "azalea-chat",
@@ -367,7 +367,7 @@ dependencies = [
  "num-traits",
  "serde",
  "simdnbt",
- "thiserror 2.0.21",
+ "thiserror",
  "tracing",
  "uuid",
 ]
@@ -375,17 +375,16 @@ dependencies = [
 [[package]]
 name = "azalea-crypto"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "aes",
  "azalea-buf",
  "cfb8",
  "md-5 0.11.0",
- "num-bigint 0.5.1",
- "rand 0.10.5",
- "rand_core 0.10.1",
+ "num-bigint",
+ "rand",
+ "rand_core",
  "rsa",
- "rsa_public_encrypt_pkcs1",
  "sha1",
  "sha2",
  "uuid",
@@ -394,7 +393,7 @@ dependencies = [
 [[package]]
 name = "azalea-entity"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -409,8 +408,10 @@ dependencies = [
  "enum-as-inner",
  "nohash-hasher",
  "parking_lot",
+ "rustc-hash 2.1.5",
  "simdnbt",
- "thiserror 2.0.21",
+ "smallvec",
+ "thiserror",
  "tracing",
  "uuid",
 ]
@@ -418,7 +419,7 @@ dependencies = [
 [[package]]
 name = "azalea-inventory"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-auth",
  "azalea-buf",
@@ -436,7 +437,7 @@ dependencies = [
 [[package]]
 name = "azalea-inventory-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -446,16 +447,16 @@ dependencies = [
 [[package]]
 name = "azalea-language"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
- "compact_str",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "azalea-physics"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-block",
  "azalea-core",
@@ -466,13 +467,14 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "parking_lot",
+ "smallvec",
  "tracing",
 ]
 
 [[package]]
 name = "azalea-protocol"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-auth",
  "azalea-block",
@@ -497,7 +499,7 @@ dependencies = [
  "simdnbt",
  "socket2",
  "socks5-impl",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -507,7 +509,7 @@ dependencies = [
 [[package]]
 name = "azalea-protocol-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -517,7 +519,7 @@ dependencies = [
 [[package]]
 name = "azalea-registry"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-buf",
  "azalea-registry-macros",
@@ -528,7 +530,7 @@ dependencies = [
 [[package]]
 name = "azalea-registry-macros"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -537,7 +539,7 @@ dependencies = [
 [[package]]
 name = "azalea-world"
 version = "0.16.0+mc1.21.4"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "azalea-block",
  "azalea-buf",
@@ -550,6 +552,7 @@ dependencies = [
  "parking_lot",
  "rustc-hash 2.1.5",
  "serde",
+ "smallvec",
  "tracing",
 ]
 
@@ -587,7 +590,7 @@ dependencies = [
  "ctrlc",
  "downcast-rs",
  "log",
- "thiserror 2.0.21",
+ "thiserror",
  "variadics_please",
  "wasm-bindgen",
  "web-sys",
@@ -628,7 +631,7 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror",
  "variadics_please",
 ]
 
@@ -736,7 +739,7 @@ dependencies = [
  "serde",
  "smallvec",
  "smol_str",
- "thiserror 2.0.21",
+ "thiserror",
  "uuid",
  "variadics_please",
  "wgpu-types",
@@ -884,15 +887,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "castaway"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -933,7 +927,7 @@ checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
  "cpufeatures",
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -970,20 +964,6 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
-
-[[package]]
-name = "compact_str"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
-dependencies = [
- "castaway",
- "cfg-if",
- "itoa",
- "serde",
- "static_assertions",
- "zmij",
-]
 
 [[package]]
 name = "concurrent-queue"
@@ -1108,7 +1088,7 @@ dependencies = [
  "cpubits",
  "ctutils",
  "num-traits",
- "rand_core 0.10.1",
+ "rand_core",
  "serdect",
  "zeroize",
 ]
@@ -1139,7 +1119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
 dependencies = [
  "crypto-bigint",
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -1517,7 +1497,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi",
- "rand_core 0.10.1",
+ "rand_core",
  "wasm-bindgen",
 ]
 
@@ -1592,8 +1572,8 @@ dependencies = [
  "idna",
  "ipnet",
  "jni",
- "rand 0.10.5",
- "thiserror 2.0.21",
+ "rand",
+ "thiserror",
  "tinyvec",
  "tokio",
  "tracing",
@@ -1612,9 +1592,9 @@ dependencies = [
  "jni",
  "once_cell",
  "prefix-trie",
- "rand 0.10.5",
+ "rand",
  "ring",
- "thiserror 2.0.21",
+ "thiserror",
  "tinyvec",
  "tracing",
  "url",
@@ -1637,11 +1617,11 @@ dependencies = [
  "ndk-context",
  "once_cell",
  "parking_lot",
- "rand 0.10.5",
+ "rand",
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -1924,7 +1904,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror",
  "windows-link 0.100.0",
 ]
 
@@ -2131,7 +2111,7 @@ dependencies = [
  "indexmap",
  "rustc-hash 1.1.0",
  "serde",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -2174,45 +2154,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "num"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
-dependencies = [
- "num-bigint 0.4.8",
- "num-complex",
- "num-integer",
- "num-iter",
- "num-rational",
- "num-traits",
-]
-
-[[package]]
-name = "num-bigint"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
 name = "num-bigint"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-complex"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
-dependencies = [
  "num-traits",
 ]
 
@@ -2232,27 +2179,6 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "num-iter"
-version = "0.1.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
-dependencies = [
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "num-rational"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
-dependencies = [
- "num-bigint 0.4.8",
- "num-integer",
  "num-traits",
 ]
 
@@ -2337,10 +2263,11 @@ dependencies = [
  "eyre",
  "parking_lot",
  "png",
- "rand 0.10.5",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "uuid",
 ]
@@ -2430,15 +2357,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ppv-lite86"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
-dependencies = [
- "zerocopy",
-]
-
-[[package]]
 name = "prefix-trie"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2474,7 +2392,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "tracing",
  "web-time",
@@ -2490,14 +2408,14 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand 0.10.5",
+ "rand",
  "rand_pcg",
  "ring",
  "rustc-hash 2.1.5",
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror",
  "tinyvec",
  "tracing",
  "web-time",
@@ -2540,43 +2458,13 @@ checksum = "59ffec9df464013295b499298811e6a3de31bf8128092135826517db12dee601"
 
 [[package]]
 name = "rand"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
-dependencies = [
- "libc",
- "rand_chacha",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
- "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_chacha"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.6.4",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
-dependencies = [
- "getrandom 0.2.17",
+ "rand_core",
 ]
 
 [[package]]
@@ -2591,7 +2479,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -2708,22 +2596,11 @@ dependencies = [
  "digest 0.11.3",
  "pkcs1",
  "pkcs8",
- "rand_core 0.10.1",
+ "rand_core",
  "sha2",
  "signature",
  "spki",
  "zeroize",
-]
-
-[[package]]
-name = "rsa_public_encrypt_pkcs1"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3e9243a1f8b312c5535c09de102cc061416515201b194ee4f0a9a76da20ebf4"
-dependencies = [
- "num",
- "rand 0.8.8",
- "simple_asn1",
 ]
 
 [[package]]
@@ -2984,7 +2861,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
  "digest 0.11.3",
- "rand_core 0.10.1",
+ "rand_core",
 ]
 
 [[package]]
@@ -3005,14 +2882,14 @@ dependencies = [
 [[package]]
 name = "simdnbt"
 version = "0.10.0"
-source = "git+https://github.com/CaptainParis/dripleaf?branch=main#90abc186df9dd1f0811bf108571084f913a9bf0a"
+source = "git+https://github.com/CaptainParis/dripleaf?branch=main#c1ffbb284e9f9cda17f54e65738913e18c2575ad"
 dependencies = [
  "byteorder",
  "flate2",
  "serde",
  "simd_cesu8",
  "simdnbt-derive",
- "thiserror 2.0.21",
+ "thiserror",
 ]
 
 [[package]]
@@ -3031,18 +2908,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "simple_asn1"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eb4ea60fb301dc81dfc113df680571045d375ab7345d171c5dc7d7e13107a80"
-dependencies = [
- "chrono",
- "num-bigint 0.4.8",
- "num-traits",
- "thiserror 1.0.69",
-]
 
 [[package]]
 name = "slab"
@@ -3093,7 +2958,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "percent-encoding",
- "thiserror 2.0.21",
+ "thiserror",
  "tokio",
  "url",
 ]
@@ -3206,31 +3071,11 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -3900,26 +3745,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "zerocopy"
-version = "0.8.66"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
-dependencies = [
- "zerocopy-derive",
-]
-
-[[package]]
-name = "zerocopy-derive"
-version = "0.8.66"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

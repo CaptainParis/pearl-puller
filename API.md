@@ -46,7 +46,8 @@ Armed pulls and standbys both hold the bot at your chamber. At most two can wait
   `too_soon`). Nothing is held more than 15 minutes after it was first made (`409`, reason
   `hold_limit`).
 - `/pull` or a whispered `pull` (no label, or the same chamber's) pulls a standby straight
-  away. The reply is a normal pull reply.
+  away. The reply is a normal pull reply. A second `/pull`, or a `/pull` on an armed pull
+  (which pulls by itself), is `409 already_queued`.
 - If you go offline during a standby, it becomes an armed pull: the bot pulls the moment
   you're back and your pearl is there. `/status` then says `"kind":"arm"`.
 - `/cancel` ends it. `/status` shows `"state":"failed","reason":"cancelled"`.
@@ -83,12 +84,16 @@ curl -u admin:password http://127.0.0.1:8095/status
 #  "attached":false,"busy":false,"running":null,"queue_len":0,
 #  "server_queue":null,"queue_server":false,"chambers":3,
 #  "pearls":16,"food":16,"health":20.0,"hunger":20,"position":[11,-49,3],
-#  "home":[11,-49,3],"pulls_done":4,"pulls_failed":1,
+#  "home":[11,-49,3],"home_dimension":"minecraft:overworld","pulls_done":4,"pulls_failed":1,
 #  "last_pull":{"player":"Notch","result":"failed","reason":"pearl_missing","message":"pearl gone","time":1796615074}}
 curl -u admin:password http://127.0.0.1:8095/chambers   # every chamber
 curl -u admin:password 'http://127.0.0.1:8095/chat?after=0'   # chat seen, {"lines":[{seq,time,text}],"last":N}
 curl -u admin:password --data-binary '/msg Alice hi' http://127.0.0.1:8095/chat   # say it as the bot
 ```
+
+A line sent through `/chat` goes out like the bot's own: at once if the bot said nothing in
+the last second, else in its turn. Chat is only kept for `GET /chat` while the admin login
+is set up.
 
 `server_queue` is `{"position":42,"eta_s":3600,"queued_s":900}` while the server holds the
 bot in a queue (2b2t's "Position in queue"), else `null`. `queue_server` says the server
@@ -99,15 +104,20 @@ Errors:
 
 - 401: bad or missing login
 - 403: not whitelisted, the admin tried to pull, or a browser
-- 404: no such chamber
+- 400: a malformed request (a second `Content-Length` header among them)
+- 404: no such chamber. A `label` that names none of your chambers is always a 404
+  (`no_chamber`, or `other_world` if your chambers are in another dimension): the API never
+  pulls a different chamber than the one it was asked for, whatever `chat.unknown_label`
+  says about chat
 - 409: already queued or running, not online, or the pull ran and failed
 - 429: a hold extended too soon, or too many failed logins (5 less than 30 s apart lock that
-  IP out for 30 s; a good login doesn't reset the count)
+  IP out for 30 s; a good login doesn't reset the count). An IPv6 client counts as its /64
+  network, here and in the 8 connections per address
 - 503: queue full, too many armed pulls, or busy (someone is attached, or the bot is offline)
 - 504: the job didn't report back in time
 
-Requests are capped: 8 KiB of headers, 1 KiB of body, 10 s to send them, 16 connections at a
-time, 8 from one address.
+Requests are capped: 8 KiB of headers, 1 KiB of body, 10 s to send them and 10 s to take
+the answer, 16 connections at a time, 8 from one address.
 
 **No browser may use the API.** A request with an `Origin` header or any `Sec-Fetch-*`
 header gets a bare 403 before its login is checked, so a web page you visit can't make your

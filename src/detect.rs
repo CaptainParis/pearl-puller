@@ -5,7 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use azalea::{
     BlockPos,
-    registry::{builtin::BlockKind, tags::blocks::TRAPDOORS},
+    block::{
+        BlockState,
+        properties::{Open, Waterlogged},
+    },
+    registry::{
+        builtin::BlockKind,
+        tags::blocks::{ALL_SIGNS, BANNERS, FENCE_GATES, TRAPDOORS, WOOL_CARPETS},
+    },
 };
 use uuid::Uuid;
 
@@ -43,8 +50,18 @@ pub struct Pearl {
     pub owner: Owner,
     pub first_seen: u64,
     pub trapdoor: Option<BlockPos>,
+    /// Settled but not saved (its owner is at the pearl limit): it is no
+    /// longer looked at, and doesn't count at any trapdoor.
+    ignored: bool,
     /// The tick of the last look for its chamber.
     last_try: Option<u64>,
+}
+
+impl Pearl {
+    /// Still to be looked for in a chamber.
+    fn loose(&self) -> bool {
+        self.trapdoor.is_none() && !self.ignored
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +106,7 @@ impl Tracker {
             owner,
             first_seen: tick,
             trapdoor: None,
+            ignored: false,
             last_try: None,
         };
         if let Some(old) = self.pearls.remove(&id) {
@@ -102,7 +120,7 @@ impl Tracker {
 
     /// Add `pearl`'s id to the sets, or take it out.
     fn count(&mut self, id: i32, pearl: &Pearl, add: bool) {
-        if pearl.trapdoor.is_none() {
+        if pearl.loose() {
             if add {
                 self.loose_ids.insert(id);
             } else {
@@ -166,6 +184,11 @@ impl Tracker {
         }
     }
 
+    /// Whether any pearl is currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.pearls.is_empty()
+    }
+
     /// Pearls to look for a chamber under, as `(entity id, pearl uuid)`:
     /// first after [`SETTLE_TICKS`], then every [`SETTLE_RETRY_TICKS`]
     /// until a trapdoor is found (a slow pearl may still be sinking) or
@@ -177,13 +200,13 @@ impl Tracker {
             return out;
         }
         let mut next = u64::MAX;
-        for &id in &self.loose_ids {
+        self.loose_ids.retain(|&id| {
             let Some(pearl) = self.pearls.get_mut(&id) else {
-                continue;
+                return false;
             };
             let age = tick.saturating_sub(pearl.first_seen);
             if age > SETTLE_GIVE_UP_TICKS {
-                continue;
+                return false;
             }
             let pending = matches!(pearl.owner, Owner::Pending(_));
             let due = pearl
@@ -191,7 +214,7 @@ impl Tracker {
                 .is_none_or(|t| tick >= t + SETTLE_RETRY_TICKS);
             if (SETTLE_TICKS..=SETTLE_GIVE_UP_TICKS).contains(&age)
                 && due
-                && pearl.trapdoor.is_none()
+                && pearl.loose()
                 && !pending
             {
                 pearl.last_try = Some(tick);
@@ -206,17 +229,28 @@ impl Tracker {
                 });
                 next = next.min(due_at);
             }
-        }
+            true
+        });
         self.next_scan = next;
         out
     }
 
     pub fn set_trapdoor(&mut self, id: i32, trapdoor: BlockPos) {
         if let Some(pearl) = self.pearls.get_mut(&id) {
-            if pearl.trapdoor.is_none() {
-                self.loose_ids.remove(&id);
-            }
+            self.loose_ids.remove(&id);
             pearl.trapdoor = Some(trapdoor);
+        }
+    }
+
+    /// The pearl settled at a trapdoor but wasn't saved (its owner is at
+    /// the pearl limit): take it off the trapdoor, so it isn't counted
+    /// among [`Self::owners_at`] when someone else's pearl lands there, and
+    /// don't look at it again.
+    pub fn ignore(&mut self, id: i32) {
+        if let Some(pearl) = self.pearls.get_mut(&id) {
+            self.loose_ids.remove(&id);
+            pearl.trapdoor = None;
+            pearl.ignored = true;
         }
     }
 
@@ -252,8 +286,49 @@ pub enum Cell {
     Water,
     /// A trapdoor a hand can flip, and whether it's waterlogged.
     Trapdoor { waterlogged: bool },
+    /// A waterlogged block that isn't a trapdoor (a slab, stairs, a fence):
+    /// water a pearl can float in, but it hides whatever is above it.
+    Waterlogged,
     /// Anything else, an iron trapdoor too: it hides the trigger.
     Solid,
+}
+
+/// Blocks a pearl passes through that hold no water of their own: a carpet
+/// of moss, string.
+const THIN: [BlockKind; 3] = [
+    BlockKind::MossCarpet,
+    BlockKind::PaleMossCarpet,
+    BlockKind::Tripwire,
+];
+
+/// What `state` is in a pearl's column. Blocks a pearl goes through (signs,
+/// open fence gates, string, carpets, banners) count as what fills them:
+/// water when waterlogged, else air.
+pub fn column_cell(state: BlockState) -> Cell {
+    let kind = BlockKind::from(state);
+    let waterlogged = state.property::<Waterlogged>().unwrap_or_default();
+    if is_pull_trapdoor(kind) {
+        return Cell::Trapdoor { waterlogged };
+    }
+    let open_gate = || FENCE_GATES.contains(&kind) && state.property::<Open>().unwrap_or_default();
+    let passable = ALL_SIGNS.contains(&kind)
+        || BANNERS.contains(&kind)
+        || WOOL_CARPETS.contains(&kind)
+        || THIN.contains(&kind)
+        || open_gate();
+    match kind {
+        BlockKind::Air | BlockKind::CaveAir | BlockKind::VoidAir => Cell::Air,
+        BlockKind::Water
+        | BlockKind::BubbleColumn
+        | BlockKind::Kelp
+        | BlockKind::KelpPlant
+        | BlockKind::Seagrass
+        | BlockKind::TallSeagrass => Cell::Water,
+        _ if passable && waterlogged => Cell::Water,
+        _ if passable => Cell::Air,
+        _ if waterlogged => Cell::Waterlogged,
+        _ => Cell::Solid,
+    }
 }
 
 /// The trapdoor to flip for the pearl, as ZenithProxy's Pearl+ finds it:
@@ -264,16 +339,24 @@ pub enum Cell {
 ///
 /// A chamber with two trapdoors has an open one on top that pearls drop
 /// through and a waterlogged one in the water, which pulls: the lower one.
-/// A pearl bobbing up into the top one's block still gets the lower one.
+/// A pearl bobbing up out of the water, into the top one's block or into
+/// the air above a single waterlogged trapdoor, still gets the one below.
 pub fn find_trapdoor(pearl: BlockPos, cell: impl Fn(BlockPos) -> Cell) -> Option<BlockPos> {
-    let wet = |c: Cell| matches!(c, Cell::Water | Cell::Trapdoor { waterlogged: true });
+    let wet = |c: Cell| {
+        matches!(
+            c,
+            Cell::Water | Cell::Waterlogged | Cell::Trapdoor { waterlogged: true }
+        )
+    };
     let (at, below) = (cell(pearl), cell(pearl.down(1)));
     if !wet(at) && !wet(below) {
         return None;
     }
-    if at == (Cell::Trapdoor { waterlogged: false })
-        && below == (Cell::Trapdoor { waterlogged: true })
-    {
+    // the pearl is above its water: the trapdoor holding that water is the
+    // trigger, not one further up (in water, the one below is another
+    // chamber's)
+    let above_water = matches!(at, Cell::Air | Cell::Trapdoor { waterlogged: false });
+    if above_water && below == (Cell::Trapdoor { waterlogged: true }) {
         return Some(pearl.down(1));
     }
     for dy in 0..=COLUMN_RANGE {
@@ -281,7 +364,9 @@ pub fn find_trapdoor(pearl: BlockPos, cell: impl Fn(BlockPos) -> Cell) -> Option
         match if dy == 0 { at } else { cell(pos) } {
             Cell::Trapdoor { .. } => return Some(pos),
             Cell::Air | Cell::Water => {}
-            Cell::Solid => return None,
+            // the pearl floats inside its own waterlogged block
+            Cell::Waterlogged if dy == 0 => {}
+            Cell::Waterlogged | Cell::Solid => return None,
         }
     }
     None
@@ -314,7 +399,7 @@ mod tests {
         let loose_ids: HashSet<i32> = t
             .pearls
             .iter()
-            .filter(|(_, p)| p.trapdoor.is_none())
+            .filter(|(_, p)| p.loose())
             .map(|(&id, _)| id)
             .collect();
         let pending_ids: HashSet<i32> = t
@@ -532,6 +617,122 @@ mod tests {
         }
     }
 
+    /// A pearl that bobbed out of the water into the air right above a
+    /// single waterlogged trapdoor: that trapdoor, not a dry one further up
+    /// (and no trapdoor at all used to be found without one).
+    #[test]
+    fn a_pearl_in_the_air_above_a_waterlogged_trapdoor_gets_it() {
+        let pearl = BlockPos::new(0, 65, 0);
+        let below = Some(BlockPos::new(0, 64, 0));
+        let single = column(&[(63, Cell::Water), (64, WET)]);
+        assert_eq!(find_trapdoor(pearl, single), below);
+        // with a dry trapdoor two blocks up, still the wet one below
+        let lid = column(&[(63, Cell::Water), (64, WET), (67, DRY)]);
+        assert_eq!(find_trapdoor(pearl, lid), below);
+        // in water above a waterlogged trapdoor: that one is the chamber
+        // underneath, the pearl's own trigger is above it
+        let stacked = column(&[(64, WET), (65, Cell::Water), (66, DRY)]);
+        assert_eq!(find_trapdoor(pearl, stacked), Some(BlockPos::new(0, 66, 0)));
+        // air above a dry trapdoor is no chamber
+        assert_eq!(find_trapdoor(pearl, column(&[(64, DRY)])), None);
+    }
+
+    /// A waterlogged slab or fence is water to float in, and a lid for
+    /// whatever is above it.
+    #[test]
+    fn waterlogged_blocks_hold_the_pearl_and_hide_what_is_above() {
+        let pearl = BlockPos::new(0, 64, 0);
+        let inside = column(&[(64, Cell::Waterlogged), (65, DRY)]);
+        assert_eq!(find_trapdoor(pearl, inside), Some(BlockPos::new(0, 65, 0)));
+        let on_top = column(&[(63, Cell::Waterlogged), (65, DRY)]);
+        assert_eq!(find_trapdoor(pearl, on_top), Some(BlockPos::new(0, 65, 0)));
+        let lid = column(&[(64, Cell::Water), (65, Cell::Waterlogged), (66, DRY)]);
+        assert_eq!(find_trapdoor(pearl, lid), None);
+    }
+
+    #[test]
+    fn column_cells_of_real_blocks() {
+        use azalea::block::blocks;
+        let cell = |b: BlockState| column_cell(b);
+        assert_eq!(cell(BlockKind::Air.into()), Cell::Air);
+        assert_eq!(cell(BlockKind::Water.into()), Cell::Water);
+        assert_eq!(cell(BlockKind::BubbleColumn.into()), Cell::Water);
+        assert_eq!(cell(BlockKind::Stone.into()), Cell::Solid);
+        assert_eq!(cell(BlockKind::IronTrapdoor.into()), Cell::Solid);
+        // signs: air, or water when waterlogged (standing, wall, hanging)
+        let sign = |waterlogged| blocks::OakSign {
+            waterlogged,
+            ..Default::default()
+        };
+        assert_eq!(cell(sign(false).into()), Cell::Air);
+        assert_eq!(cell(sign(true).into()), Cell::Water);
+        let wall_sign = blocks::BirchWallSign {
+            waterlogged: true,
+            ..Default::default()
+        };
+        assert_eq!(cell(wall_sign.into()), Cell::Water);
+        let hanging = blocks::OakHangingSign {
+            waterlogged: false,
+            ..Default::default()
+        };
+        assert_eq!(cell(hanging.into()), Cell::Air);
+        // a fence gate only when it's open
+        let gate = |open| blocks::OakFenceGate {
+            open,
+            ..Default::default()
+        };
+        assert_eq!(cell(gate(true).into()), Cell::Air);
+        assert_eq!(cell(gate(false).into()), Cell::Solid);
+        // string, carpets, banners
+        for kind in [
+            BlockKind::Tripwire,
+            BlockKind::WhiteCarpet,
+            BlockKind::MossCarpet,
+            BlockKind::RedBanner,
+            BlockKind::BlackWallBanner,
+        ] {
+            assert_eq!(cell(kind.into()), Cell::Air, "{kind:?}");
+        }
+        // other waterlogged blocks hold water but aren't passed through
+        let slab = blocks::OakSlab {
+            waterlogged: true,
+            ..Default::default()
+        };
+        assert_eq!(cell(slab.into()), Cell::Waterlogged);
+        let dry_slab = blocks::OakSlab {
+            waterlogged: false,
+            ..Default::default()
+        };
+        assert_eq!(cell(dry_slab.into()), Cell::Solid);
+        // trapdoors, dry and waterlogged
+        let trapdoor = |waterlogged| blocks::OakTrapdoor {
+            waterlogged,
+            ..Default::default()
+        };
+        assert_eq!(cell(trapdoor(true).into()), WET);
+        assert_eq!(cell(trapdoor(false).into()), DRY);
+    }
+
+    /// A pearl that settled but wasn't saved (the pearl limit) no longer
+    /// counts at its trapdoor, and isn't looked at again.
+    #[test]
+    fn an_ignored_pearl_leaves_its_trapdoor() {
+        let mut t = Tracker::default();
+        let td = BlockPos::new(0, 65, 0);
+        t.add(1, uuid(100), 7, None, 0, |_| Some(uuid(1)));
+        t.add(2, uuid(101), 8, None, 0, |_| Some(uuid(2)));
+        t.set_trapdoor(1, td);
+        t.ignore(1);
+        counts_hold(&t);
+        assert!(t.owners_at(td).is_empty());
+        // someone else's pearl there is theirs alone
+        t.set_trapdoor(2, td);
+        assert_eq!(single_owner(&t.owners_at(td)), Some(uuid(2)));
+        assert!(t.take_settled(SETTLE_TICKS).is_empty(), "not retried");
+        t.ignore(99);
+        counts_hold(&t);
+    }
+
     #[test]
     fn iron_trapdoors_are_skipped() {
         assert!(is_pull_trapdoor(BlockKind::OakTrapdoor));
@@ -573,5 +774,17 @@ mod tests {
         t.add(2, uuid(101), 7, None, 0, |_| Some(uuid(1)));
         t.set_trapdoor(2, td);
         assert_eq!(single_owner(&t.owners_at(td)), Some(uuid(1)));
+    }
+
+    #[test]
+    fn expired_loose_pearls_are_pruned_from_loose_ids() {
+        let mut t = Tracker::default();
+        assert!(t.is_empty());
+        t.add(1, uuid(100), 7, None, 10, |_| Some(uuid(1)));
+        assert!(!t.is_empty());
+        assert_eq!(t.loose_ids.len(), 1);
+        assert!(t.take_settled(10 + SETTLE_GIVE_UP_TICKS + 1).is_empty());
+        assert!(t.loose_ids.is_empty());
+        assert_eq!(t.next_scan, u64::MAX);
     }
 }

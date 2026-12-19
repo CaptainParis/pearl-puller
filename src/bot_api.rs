@@ -8,12 +8,14 @@ use uuid::Uuid;
 
 use super::{ARM_WINDOW, Inner, MAX_ARMED, PullState, State, attach_active, label_fits_held};
 use crate::{
-    api, pull,
+    api,
+    chat::UnknownLabel,
+    pull,
     pull::Outcome,
     request,
     request::{Hold, Refusal, request_pull},
     server_list, supplies,
-    webhook::Event as Hook,
+    webhook::{Event as Hook, Webhooks},
 };
 
 /// The API's view of the bot: the same queue and checks as a whisper.
@@ -48,37 +50,260 @@ pub(super) fn held_job(
     Some(Ok((place, hold)))
 }
 
-impl BotApi {
-    /// A request from a player with a hold (see [`held_job`]): `/arm` and
-    /// `/standby` extend it, `/pull` fires it (no cooldown, no "already
-    /// queued").
-    fn held(
-        &self,
-        inner: &mut Inner,
-        player: Uuid,
-        label: Option<&str>,
-        kind: api::Kind,
-        at: (BlockPos, Option<&str>),
-        now: std::time::Instant,
-    ) -> Option<Result<api::Queued, Refusal>> {
-        let (place, hold) = match held_job(inner, player, label, at)? {
-            Ok(held) => held,
-            Err(refusal) => return Some(Err(refusal)),
-        };
-        Some(match kind {
-            api::Kind::Arm | api::Kind::Standby => hold
-                .extend(now, ARM_WINDOW)
-                .map(|()| api::Queued::Extended(ARM_WINDOW.as_secs()))
-                .map_err(Refusal::Denied),
-            api::Kind::Pull => {
-                if waiting(inner, player) || !hold.fire() {
-                    return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
-                }
-                let (tx, rx) = oneshot::channel();
-                inner.waiters.insert(player, tx);
-                Ok(api::Queued::Fired(place, rx))
+/// A request from a player with a hold (see [`held_job`]): `/arm` and
+/// `/standby` extend it, `/pull` fires it (no cooldown, no "already
+/// queued").
+pub(super) fn held(
+    inner: &mut Inner,
+    player: Uuid,
+    label: Option<&str>,
+    kind: api::Kind,
+    at: (BlockPos, Option<&str>),
+    now: std::time::Instant,
+) -> Option<Result<api::Queued, Refusal>> {
+    let (place, hold) = match held_job(inner, player, label, at)? {
+        Ok(held) => held,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    Some(match kind {
+        api::Kind::Arm | api::Kind::Standby => hold
+            .extend(now, ARM_WINDOW)
+            .map(|()| api::Queued::Extended(ARM_WINDOW.as_secs()))
+            .map_err(Refusal::Denied),
+        api::Kind::Pull => {
+            if waiting(inner, player) || !hold.fire(false) {
+                return Some(Err(Refusal::Denied(request::Deny::AlreadyQueued)));
             }
+            let (tx, rx) = oneshot::channel();
+            inner.waiters.insert(player, tx);
+            Ok(api::Queued::Fired(place, rx))
+        }
+    })
+}
+
+/// One `/pull`, `/arm` or `/standby` of the API, with what it read from
+/// the bot.
+pub(super) struct PullRequest<'a> {
+    pub(super) player: Uuid,
+    /// The name the API knows the player by, for one who is offline.
+    pub(super) name: Option<String>,
+    /// Their name in the tab list, if they are online.
+    pub(super) online: Option<String>,
+    pub(super) label: Option<&'a str>,
+    pub(super) kind: api::Kind,
+    /// Where the bot is: its position and dimension.
+    pub(super) at: (BlockPos, Option<&'a str>),
+    pub(super) now: std::time::Instant,
+}
+
+/// Queue (or extend, or fire) what `r` asks for. The bot is connected and
+/// nobody is attached.
+pub(super) fn pull(
+    inner: &mut Inner,
+    hooks: &Webhooks,
+    r: PullRequest<'_>,
+) -> Result<api::Queued, Refusal> {
+    // the API pulls the chamber it names or none (404): a caller that
+    // sends a label never gets another chamber pulled instead, whatever
+    // `chat.unknown_label` says about a word in chat
+    request::check_label(&inner.registry, r.player, r.label, r.at)?;
+    if let Some(queued) = held(inner, r.player, r.label, r.kind, r.at, r.now) {
+        return queued;
+    }
+    let holds = r.kind != api::Kind::Pull;
+    let name = match (r.online, holds) {
+        (Some(name), _) => name,
+        (None, false) => return Err(Refusal::NotOnline),
+        (None, true) => r.name.unwrap_or_else(|| r.player.to_string()),
+    };
+    if inner.running() == Some(r.player) || waiting(inner, r.player) {
+        return Err(Refusal::Denied(request::Deny::AlreadyQueued));
+    }
+    let running_held = inner.running_job.as_ref().is_some_and(|j| j.hold.is_some());
+    if holds && inner.queue.armed() + usize::from(running_held) >= MAX_ARMED {
+        return Err(Refusal::Denied(request::Deny::TooManyArmed));
+    }
+    let hold = holds.then(|| Hold::new(r.now, ARM_WINDOW, r.kind == api::Kind::Standby));
+    let place = request_pull(
+        &inner.registry,
+        &mut inner.queue,
+        (r.player, name.clone()),
+        (r.label, UnknownLabel::Refuse),
+        r.at,
+        hold,
+        false,
+    )?;
+    let job = inner.queue.last().cloned();
+    inner.set_pull(r.player, job.as_ref(), "queued");
+    let rx = (r.kind == api::Kind::Pull).then(|| {
+        let (tx, rx) = oneshot::channel();
+        inner.waiters.insert(r.player, tx);
+        rx
+    });
+    let place = place + usize::from(inner.busy);
+    hooks.send(Hook::PullQueued {
+        player: name,
+        uuid: r.player,
+        place,
+        via: "api",
+    });
+    Ok(api::Queued::New(place, rx))
+}
+
+/// End `player`'s armed pull or standby. False: nothing to cancel.
+pub(super) fn cancel(inner: &mut Inner, hooks: &Webhooks, player: Uuid) -> bool {
+    let running = inner
+        .running_job
+        .as_ref()
+        .filter(|j| j.uuid == player)
+        .and_then(|j| j.hold.clone());
+    if let Some(hold) = running {
+        // the job sees it on its next tick and ends as cancelled
+        return hold.cancel();
+    }
+    let queued = inner.queue.find(player).and_then(|(_, j)| j.hold.clone());
+    if !queued.is_some_and(|h| h.cancel()) {
+        return false;
+    }
+    let Some(job) = inner.queue.remove(player) else {
+        return false;
+    };
+    // never started: report it here as the job would have
+    let outcome = Outcome::Failed(pull::Reason::Cancelled);
+    println!("pull for {}: {outcome:?} (queued)", job.player);
+    inner.set_pull(player, None, "failed");
+    if let Some(p) = inner.pull_states.get_mut(&player) {
+        p.reason = Some(pull::Reason::Cancelled);
+    }
+    if let Some(waiter) = inner.waiters.remove(&player) {
+        let _ = waiter.send(outcome);
+    }
+    hooks.send(Hook::PullFailed {
+        player: job.player,
+        uuid: player,
+        trapdoor: job.trapdoor,
+        reason: pull::Reason::Cancelled.key(),
+        message: outcome.text(),
+    });
+    true
+}
+
+/// A player's `/status`.
+pub(super) fn status(inner: &Inner, player: Uuid, connected: bool, attached: bool) -> Value {
+    json!({
+        "connected": connected,
+        "attached": attached,
+        "in_queue": inner.queue.contains(player) || inner.running() == Some(player),
+        "queue_len": inner.queue.len(),
+        "last_failure": inner.last_failure.get(&player).map(|r| r.key()),
+        "last_failure_message": inner
+            .last_failure
+            .get(&player)
+            .map(|&r| Outcome::Failed(r).text()),
+        "pull": inner.pull_states.get(&player).map(PullState::json),
+    })
+}
+
+/// What the admin's status reads from the bot itself. All `None` while it
+/// is offline.
+#[derive(Default)]
+pub(super) struct BotView {
+    pub(super) connected: bool,
+    pub(super) attached: bool,
+    pub(super) username: Option<String>,
+    pub(super) position: Option<BlockPos>,
+    pub(super) pearls: Option<u32>,
+    pub(super) food: Option<u32>,
+    pub(super) health: Option<f32>,
+    pub(super) hunger: Option<u32>,
+}
+
+/// The admin's `/status`. `name_of` gives a player's name from the tab
+/// list (the running job's owner is shown by name).
+pub(super) fn admin_status(
+    inner: &mut Inner,
+    bot: BotView,
+    name_of: impl Fn(Uuid) -> Option<String>,
+    now: std::time::Instant,
+) -> Value {
+    let server_queue = match inner.session.phase(now) {
+        server_list::Phase::Queue {
+            position,
+            eta,
+            queued,
+            ..
+        } => json!({
+            "position": position,
+            "eta_s": eta.map(|d| d.as_secs()),
+            "queued_s": queued.as_secs(),
+        }),
+        _ => Value::Null,
+    };
+    let running = inner
+        .running()
+        .map(|uuid| name_of(uuid).unwrap_or_else(|| uuid.to_string()));
+    let last_pull = inner.last_pull.as_ref().map(|(player, outcome, time)| {
+        json!({
+            "player": player,
+            "result": if *outcome == Outcome::Pulled { "pulled" } else { "failed" },
+            "reason": match outcome {
+                Outcome::Pulled => None,
+                Outcome::Failed(r) => Some(r.key()),
+            },
+            "message": match outcome {
+                Outcome::Pulled => None,
+                Outcome::Failed(_) => Some(outcome.text()),
+            },
+            "time": time,
         })
+    });
+    json!({
+        "admin": true,
+        "connected": bot.connected,
+        "online_since": inner.online_since,
+        "username": bot.username,
+        "attached": bot.attached,
+        "busy": inner.busy,
+        "running": running,
+        "queue_len": inner.queue.len(),
+        "server_queue": server_queue,
+        "queue_server": inner.session.had_queue(),
+        "chambers": inner.registry.chambers.len(),
+        "pearls": bot.pearls,
+        "food": bot.food,
+        "health": bot.health,
+        "hunger": bot.hunger,
+        "position": bot.position,
+        "home": inner.home.as_ref().map(|h| h.pos),
+        "home_dimension": inner.home.as_ref().map(|h| h.dimension.as_str()),
+        "last_pull": last_pull,
+        "pulls_done": inner.pulls.0,
+        "pulls_failed": inner.pulls.1,
+    })
+}
+
+impl BotApi {
+    /// What the admin's status shows of the bot itself.
+    fn view(&self) -> BotView {
+        let bot = &self.bot;
+        let attached = attach_active(bot, &self.state);
+        if !bot.logged_in() {
+            return BotView {
+                attached,
+                ..BotView::default()
+            };
+        }
+        let (pearls, food) = supplies::counts(bot);
+        BotView {
+            connected: true,
+            attached,
+            username: Some(bot.username()),
+            position: bot.position().ok().map(BlockPos::from),
+            pearls: Some(pearls),
+            food: Some(food),
+            health: bot.health().ok(),
+            hunger: bot.hunger().ok().map(|h| h.food),
+        }
     }
 }
 
@@ -95,19 +320,8 @@ impl api::Backend for BotApi {
     }
 
     fn status(&self, player: Uuid) -> Value {
-        let inner = self.state.inner.lock();
-        json!({
-            "connected": self.bot.logged_in(),
-            "attached": attach_active(&self.bot, &self.state),
-            "in_queue": inner.queue.contains(player) || inner.running() == Some(player),
-            "queue_len": inner.queue.len(),
-            "last_failure": inner.last_failure.get(&player).map(|r| r.key()),
-            "last_failure_message": inner
-                .last_failure
-                .get(&player)
-                .map(|&r| Outcome::Failed(r).text()),
-            "pull": inner.pull_states.get(&player).map(PullState::json),
-        })
+        let (connected, attached) = (self.bot.logged_in(), attach_active(&self.bot, &self.state));
+        status(&self.state.inner.lock(), player, connected, attached)
     }
 
     /// Labels and age only: a player's coordinates never leave the bot
@@ -129,7 +343,7 @@ impl api::Backend for BotApi {
         let connected = bot.logged_in();
         let inner = self.state.inner.lock();
         json!({
-            "bot": connected.then(|| bot.username()),
+            "bot": connected.then(|| inner.username.clone().unwrap_or_else(|| bot.username())),
             "server": self.state.cfg.server,
             "connected": connected,
             "attached": attach_active(bot, &self.state),
@@ -139,72 +353,10 @@ impl api::Backend for BotApi {
     }
 
     fn admin_status(&self) -> Value {
-        let bot = &self.bot;
-        let connected = bot.logged_in();
-        let attached = attach_active(bot, &self.state);
-        let mut inner = self.state.inner.lock();
-        let server_queue = match inner.session.phase(std::time::Instant::now()) {
-            server_list::Phase::Queue {
-                position,
-                eta,
-                queued,
-                ..
-            } => json!({
-                "position": position,
-                "eta_s": eta.map(|d| d.as_secs()),
-                "queued_s": queued.as_secs(),
-            }),
-            _ => Value::Null,
-        };
-        let running = inner
-            .running()
-            .map(|uuid| pull::name_of(bot, uuid).unwrap_or_else(|| uuid.to_string()));
-        let last_pull = inner.last_pull.as_ref().map(|(player, outcome, time)| {
-            json!({
-                "player": player,
-                "result": if *outcome == Outcome::Pulled { "pulled" } else { "failed" },
-                "reason": match outcome {
-                    Outcome::Pulled => None,
-                    Outcome::Failed(r) => Some(r.key()),
-                },
-                "message": match outcome {
-                    Outcome::Pulled => None,
-                    Outcome::Failed(_) => Some(outcome.text()),
-                },
-                "time": time,
-            })
-        });
-        let position = connected
-            .then(|| bot.position().ok().map(BlockPos::from))
-            .flatten();
-        let (pearl_count, food_count) = if connected {
-            let c = supplies::counts(bot);
-            (Some(c.0), Some(c.1))
-        } else {
-            (None, None)
-        };
-        json!({
-            "admin": true,
-            "connected": connected,
-            "online_since": inner.online_since,
-            "username": connected.then(|| bot.username()),
-            "attached": attached,
-            "busy": inner.busy,
-            "running": running,
-            "queue_len": inner.queue.len(),
-            "server_queue": server_queue,
-            "queue_server": inner.session.had_queue(),
-            "chambers": inner.registry.chambers.len(),
-            "pearls": pearl_count,
-            "food": food_count,
-            "health": connected.then(|| bot.health().ok()).flatten(),
-            "hunger": connected.then(|| bot.hunger().ok().map(|h| h.food)).flatten(),
-            "position": position,
-            "home": inner.home,
-            "last_pull": last_pull,
-            "pulls_done": inner.pulls.0,
-            "pulls_failed": inner.pulls.1,
-        })
+        let view = self.view();
+        let name_of = |uuid| pull::name_of(&self.bot, uuid);
+        let now = std::time::Instant::now();
+        admin_status(&mut self.state.inner.lock(), view, name_of, now)
     }
 
     fn all_chambers(&self) -> Value {
@@ -218,98 +370,25 @@ impl api::Backend for BotApi {
         label: Option<String>,
         kind: api::Kind,
     ) -> Result<api::Queued, Refusal> {
-        if !self.bot.logged_in() {
-            return Err(Refusal::Busy);
-        }
-        if attach_active(&self.bot, &self.state) {
+        if !self.bot.logged_in() || attach_active(&self.bot, &self.state) {
             return Err(Refusal::Busy);
         }
         let from = self.bot.position().map(BlockPos::from).unwrap_or_default();
         let dimension = self.bot.world_name().ok().map(|w| w.to_string());
-        let at = (from, dimension.as_deref());
-        let now = std::time::Instant::now();
-        {
-            let mut inner = self.state.inner.lock();
-            if let Some(queued) = self.held(&mut inner, player, label.as_deref(), kind, at, now) {
-                return queued;
-            }
-        }
-        let held = kind != api::Kind::Pull;
-        let online = pull::name_of(&self.bot, player);
-        let name = match (online, held) {
-            (Some(name), _) => name,
-            (None, false) => return Err(Refusal::NotOnline),
-            (None, true) => name.unwrap_or_else(|| player.to_string()),
+        let request = PullRequest {
+            player,
+            name,
+            online: pull::name_of(&self.bot, player),
+            label: label.as_deref(),
+            kind,
+            at: (from, dimension.as_deref()),
+            now: std::time::Instant::now(),
         };
-        let mut inner = self.state.inner.lock();
-        let inner = &mut *inner;
-        if inner.running() == Some(player) || waiting(inner, player) {
-            return Err(Refusal::Denied(request::Deny::AlreadyQueued));
-        }
-        let running_held = inner.running_job.as_ref().is_some_and(|j| j.hold.is_some());
-        if held && inner.queue.armed() + usize::from(running_held) >= MAX_ARMED {
-            return Err(Refusal::Denied(request::Deny::TooManyArmed));
-        }
-        let hold = held.then(|| Hold::new(now, ARM_WINDOW, kind == api::Kind::Standby));
-        let place = request_pull(
-            &inner.registry,
-            &mut inner.queue,
-            (player, name.clone()),
-            label.as_deref(),
-            at,
-            hold,
-        )?;
-        let job = inner.queue.last().cloned();
-        inner.set_pull(player, job.as_ref(), "queued");
-        let (tx, rx) = oneshot::channel();
-        inner.waiters.insert(player, tx);
-        let place = place + usize::from(inner.busy);
-        self.state.hooks.send(Hook::PullQueued {
-            player: name,
-            uuid: player,
-            place,
-            via: "api",
-        });
-        Ok(api::Queued::New(place, rx))
+        pull(&mut self.state.inner.lock(), &self.state.hooks, request)
     }
 
     fn cancel(&self, player: Uuid) -> bool {
-        let mut inner = self.state.inner.lock();
-        let inner = &mut *inner;
-        let running = inner
-            .running_job
-            .as_ref()
-            .filter(|j| j.uuid == player)
-            .and_then(|j| j.hold.clone());
-        if let Some(hold) = running {
-            // the job sees it on its next tick and ends as cancelled
-            return hold.cancel();
-        }
-        let queued = inner.queue.find(player).and_then(|(_, j)| j.hold.clone());
-        if !queued.is_some_and(|h| h.cancel()) {
-            return false;
-        }
-        let Some(job) = inner.queue.remove(player) else {
-            return false;
-        };
-        // never started: report it here as the job would have
-        let outcome = Outcome::Failed(pull::Reason::Cancelled);
-        println!("pull for {}: {outcome:?} (queued)", job.player);
-        inner.set_pull(player, None, "failed");
-        if let Some(p) = inner.pull_states.get_mut(&player) {
-            p.reason = Some(pull::Reason::Cancelled);
-        }
-        if let Some(waiter) = inner.waiters.remove(&player) {
-            let _ = waiter.send(outcome);
-        }
-        self.state.hooks.send(Hook::PullFailed {
-            player: job.player,
-            uuid: player,
-            trapdoor: job.trapdoor,
-            reason: pull::Reason::Cancelled.key(),
-            message: outcome.text(),
-        });
-        true
+        cancel(&mut self.state.inner.lock(), &self.state.hooks, player)
     }
 
     fn detach(&self) -> Option<bool> {
@@ -327,12 +406,24 @@ impl api::Backend for BotApi {
         json!({"lines": lines, "last": inner.chat_seq})
     }
 
+    /// The console's line goes out through the outbox like every other
+    /// line of the bot's: at once if nothing was said in the last second,
+    /// else in its turn (or after the detach, while a person is attached).
     fn send_chat(&self, text: &str) -> Result<(), &'static str> {
         if !self.bot.logged_in() {
             return Err("the bot isn't online");
         }
         println!("console: {text}");
-        self.bot.chat(text);
+        let attached = attach_active(&self.bot, &self.state);
+        let mut inner = self.state.inner.lock();
+        let (tick, dropped) = (inner.tick, inner.outbox.dropped());
+        match inner.outbox.send(attached, tick, text.to_owned()) {
+            Some(line) => self.bot.chat(line),
+            None if inner.outbox.dropped() > dropped => {
+                return Err("too much chat is waiting to go out");
+            }
+            None => {}
+        }
         Ok(())
     }
 }

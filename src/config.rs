@@ -69,6 +69,10 @@ pub struct Config {
     pub auto_kill: AutoKill,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
+    /// The view distance the bot asks the server for, in chunks (2 to 32).
+    /// Small by default: the bot only needs the chunks around its chambers,
+    /// and every chunk it is sent costs memory and CPU.
+    pub view_distance: u8,
     /// Things worth telling the admin at startup (old keys that were
     /// mapped). Not a setting.
     #[serde(skip)]
@@ -197,6 +201,7 @@ impl Default for Config {
             auto_totem: true,
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
+            view_distance: 4,
             warnings: Vec::new(),
         }
     }
@@ -232,6 +237,15 @@ fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
         if let Some(messages) = messages {
             messages.entry("saved").or_insert(text);
         }
+    }
+    // a reason no pull ever ends with any more: dropped, not an error
+    let reasons = root
+        .get_mut("chat")
+        .and_then(|c| c.get_mut("messages"))
+        .and_then(|m| m.get_mut("reasons"))
+        .and_then(Value::as_object_mut);
+    if reasons.is_some_and(|r| r.remove("combat").is_some()) {
+        warnings.push("\"chat.messages.reasons.combat\" is no longer used".to_owned());
     }
     if let Some(chat) = root.get_mut("chat").and_then(Value::as_object_mut)
         && let Some(on) = chat.remove("reply_public")
@@ -276,6 +290,28 @@ impl Config {
         if !(1..=MAX_QUEUE).contains(&config.queue_cap) {
             eyre::bail!("queue_cap must be 1 to {MAX_QUEUE}");
         }
+        for (key, text) in [("server", &config.server), ("account", &config.account)] {
+            if text.trim().is_empty() {
+                eyre::bail!("{key} can't be empty");
+            }
+        }
+        if config.verify_ticks == 0 {
+            eyre::bail!("verify_ticks must be at least 1 (20 is one second)");
+        }
+        if !(2..=32).contains(&config.view_distance) {
+            eyre::bail!("view_distance must be 2 to 32 chunks");
+        }
+        // 0 would swing the arm on every tick
+        if config.anti_afk.every_s == 0 {
+            eyre::bail!("anti_afk.every_s must be at least 1 (anti_afk.enabled turns it off)");
+        }
+        if config.supplies.eat_below > 20 {
+            eyre::bail!("supplies.eat_below must be 0 to 20 (the food bar has 20 points)");
+        }
+        let look = config.auto_look.range;
+        if !(look.is_finite() && look >= 0.0) {
+            eyre::bail!("auto_look.range must be 0 or more blocks");
+        }
         // added to clock readings: past this they would overflow them
         for (key, secs) in [
             ("cooldown_s", config.cooldown_s),
@@ -295,13 +331,16 @@ impl Config {
         {
             eyre::bail!("the API is enabled but has no users or an empty password");
         }
-        // an empty bind is no local listener (the peer one may be all there is)
-        if api.enabled && !api.allow_public_bind && !api.bind.is_empty() {
+        // an empty bind is no local listener (the peer one may be all there
+        // is). The address is checked whatever allow_public_bind says: a
+        // typo must not wait for the listener to fail, over and over
+        if api.enabled && !api.bind.is_empty() {
             let addr: std::net::SocketAddr = api
                 .bind
                 .parse()
                 .map_err(|_| eyre::eyre!("api.bind: not an address:port"))?;
-            if !addr.ip().is_loopback() && !tailscale_ip(addr.ip()) {
+            let private = addr.ip().is_loopback() || tailscale_ip(addr.ip());
+            if !private && !api.allow_public_bind {
                 eyre::bail!(
                     "api.bind must be loopback or Tailscale (plaintext passwords); \
                      set api.allow_public_bind behind a TLS proxy"
@@ -312,9 +351,10 @@ impl Config {
             ("auth_cache", &config.auth_cache),
             ("chambers_file", &config.chambers_file),
         ] {
-            let inside = path
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            let inside = !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
             if !inside {
                 eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
             }
@@ -345,6 +385,9 @@ impl Config {
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
             attach.server_list.check().map_err(|e| eyre::eyre!(e))?;
+            if matches!(attach.refresh, RefreshMode::On) && config.view_distance <= 2 {
+                eyre::bail!("attach.refresh = \"on\" requires view_distance > 2");
+            }
         }
         config.chat.check().map_err(|e| eyre::eyre!(e))?;
         for (i, hook) in config.webhooks.iter().enumerate() {
@@ -439,6 +482,56 @@ mod tests {
         }
         let c = Config::parse(r#"{"reach": 4.5, "queue_cap": 256, "cooldown_s": 86400}"#);
         assert!(c.is_ok());
+    }
+
+    #[test]
+    fn empty_names_and_out_of_range_settings_are_refused() {
+        for bad in [
+            r#"{"server": ""}"#,
+            r#"{"server": "  "}"#,
+            r#"{"account": ""}"#,
+            r#"{"chambers_file": ""}"#,
+            r#"{"auth_cache": ""}"#,
+            r#"{"verify_ticks": 0}"#,
+            r#"{"anti_afk": {"every_s": 0}}"#,
+            r#"{"anti_afk": {"enabled": false, "every_s": 0}}"#,
+            r#"{"supplies": {"eat_below": 21}}"#,
+            r#"{"auto_look": {"range": -1}}"#,
+            r#"{"auto_look": {"range": -0.5}}"#,
+            r#"{"view_distance": 1}"#,
+            r#"{"view_distance": 33}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        // a float too big for JSON never reaches the range check
+        assert!(Config::parse(r#"{"auto_look": {"range": 1e999}}"#).is_err());
+        let c = Config::parse(
+            r#"{"verify_ticks": 1, "anti_afk": {"every_s": 1}, "supplies": {"eat_below": 20},
+                "auto_look": {"range": 0}, "view_distance": 2}"#,
+        )
+        .unwrap();
+        assert_eq!((c.verify_ticks, c.view_distance), (1, 2));
+        assert_eq!(Config::parse("{}").unwrap().view_distance, 4, "small");
+        assert_eq!(
+            Config::parse(r#"{"view_distance": 32}"#)
+                .unwrap()
+                .view_distance,
+            32
+        );
+    }
+
+    #[test]
+    fn an_unused_reason_is_dropped_with_a_warning() {
+        let c = Config::parse(
+            r#"{"chat": {"messages": {"reasons": {"combat": "fight", "stuck": "lag"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.chat.messages.reasons.stuck, "lag");
+        assert_eq!(c.warnings.len(), 1);
+        assert!(c.warnings[0].contains("combat"), "{:?}", c.warnings);
+        // a typo next to it is still an error
+        let typo = r#"{"chat": {"messages": {"reasons": {"combat": "x", "stukc": "y"}}}}"#;
+        assert!(Config::parse(typo).is_err());
     }
 
     #[test]
@@ -547,6 +640,25 @@ mod tests {
                 .unwrap();
         assert!(e.to_string().contains("offline needs a loopback"), "{e}");
         assert!(Config::parse(r#"{"attach": {"bind": "127.0.0.1:1", "typo": 1}}"#).is_err());
+        // attach.refresh = "on" needs view_distance > 2 to oscillate cleanly
+        let e = Config::parse(&format!(
+            r#"{{"view_distance": 2, "attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"], "refresh": "on"}}}}"#
+        ))
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("view_distance > 2"), "{e}");
+        assert!(
+            Config::parse(&format!(
+                r#"{{"view_distance": 3, "attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"], "refresh": "on"}}}}"#
+            ))
+            .is_ok()
+        );
+        assert!(
+            Config::parse(&format!(
+                r#"{{"view_distance": 2, "attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"], "refresh": "off"}}}}"#
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -579,6 +691,11 @@ mod tests {
         assert!(api("100.64.0.1:8095", false).is_ok());
         assert!(api("0.0.0.0:8095", false).is_err());
         assert!(api("0.0.0.0:8095", true).is_ok());
+        // a bind that is no address is refused, public or not
+        for bad in ["localhost", "0.0.0.0", "127.0.0.1:99999", ":8095", "nope:1"] {
+            assert!(api(bad, false).is_err(), "{bad}");
+            assert!(api(bad, true).is_err(), "{bad} with allow_public_bind");
+        }
         // no local listener is allowed when the peer one is there
         let peer = r#""peer_bind": "100.101.102.103:8097", "peer_password": "0123456789abcdef""#;
         let only_peer = format!(r#"{{"api": {{"enabled": true, "bind": "", {peer}}}}}"#);

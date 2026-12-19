@@ -19,6 +19,7 @@ A JSON file, every field optional:
   "max_clicks": 4,
   "cooldown_s": 30,
   "queue_cap": 8,
+  "view_distance": 4,
   "chambers_file": "chambers.json",
   "drop_pearls": 1,
   "pearl_limit": 10,
@@ -60,7 +61,7 @@ A JSON file, every field optional:
     },
     "messages": {
       "saved": "pearl saved",
-      "on_my_way": "on my way, {left}",
+      "on_my_way": "on my way ({label}), {left}",
       "failed": "failed: {reason}",
       "reasons": { "stuck": "the server is lagging, try again" }
     }
@@ -68,11 +69,12 @@ A JSON file, every field optional:
 }
 ```
 
-- `server`: the server address. If the connection drops, the bot rejoins after 5 s. Each
+- `server`, `account`: the server address and the account's name (its email address with
+  `"auth": "microsoft"`). Neither may be empty. If the connection drops, the bot rejoins after 5 s. Each
   quick disconnect in a row doubles the wait, up to 10 minutes. A session of 5 minutes or
   more starts over at 5 s.
 - `auth_cache`, `chambers_file`: file names inside the bot's folder (no absolute paths, no
-  `..`).
+  `..`, not empty). A folder in the name (`data/chambers.json`) is made if it's missing.
 - `chambers_file`: the saved chambers, readable by the bot's user only. The bot won't start
   if it is corrupt. A chamber is forgotten when it was pulled, when its trapdoor is no
   longer a wooden or copper trapdoor, when the server removes its pearl while the bot is
@@ -95,7 +97,8 @@ A JSON file, every field optional:
   more than 100 blocks (in x or z) from that spot and from every chamber is replaced by that
   spot, with a log line, because the bot would walk off after each pull. The bot skips the
   walk home when another pull is waiting, and a pull that comes in during the walk starts
-  from where the bot is.
+  from where the bot is. Home belongs to the dimension it was settled in: from another
+  dimension the bot doesn't walk to the same coordinates.
 - `whitelist`: player UUIDs. If not empty, only these players may use the bot. Everyone can
   only ever pull their own chambers. Someone not on it gets no answer at all, not even
   `pearl saved`. The log says so (`... but they aren't on the whitelist`, `ignored a
@@ -106,7 +109,12 @@ A JSON file, every field optional:
   time still works but gets no answer. Pulls have no cooldown. Maximum 86400, as for
   `anti_afk.every_s` and `supplies.restock_every_s`.
 - `queue_cap` (1 to 256, default 8): jobs waiting at once. The bot runs one job at a time.
-  The place in line (`{place}`) counts the running job.
+  The place in line (`{place}`) counts the running job. If the bot loses the connection,
+  the pulls still waiting fail with `disconnected` (ask again once it's back); armed pulls
+  and standbys stay.
+- `view_distance` (2 to 32 chunks, default 4): the render distance the bot asks the server
+  for. It only needs its chambers around it, and fewer chunks cost less memory, CPU and
+  traffic. A pearl is seen when it is thrown inside this distance.
 - `reach` (over 0, at most 6, default 4.5, vanilla's block reach): how close the bot's eyes
   get to a trapdoor or barrel. A chamber already in reach is clicked without a step, also
   through another trapdoor or glass, so park `home` within 4.5 blocks of your chambers for
@@ -125,11 +133,13 @@ A JSON file, every field optional:
     `keep_food` food items (only if `eat_below` is above 0), takes whole stacks until it
     has enough, and walks home.
   - `restock_every_s`: at most one trip in this time. A trip that fails or brings nothing
-    doubles the wait, up to 1 hour; a good trip resets it.
-  - `eat_below`: the bot eats when its food bar (0 to 20) is below this. 0 never eats. It
+    doubles the wait, up to 1 hour; a good trip resets it. A trip that an attach or a pull
+    cut short isn't counted, and the bot goes again within 30 s.
+  - `eat_below` (0 to 20): the bot eats when its food bar is below this. 0 never eats. It
     eats anything with food value except chorus fruit, rotten flesh, spider eyes, poisonous
-    potatoes, pufferfish, suspicious stew and golden apples. If the food bar doesn't go up,
-    it tries again after 10 s, doubling up to 5 minutes.
+    potatoes, pufferfish, suspicious stew and golden apples. It never uses the food on the
+    block it looks at (after a pull, that is your trapdoor). If the food bar doesn't go up
+    within 8 s, it lets the food go and tries again after 10 s, doubling up to 5 minutes.
 
   Restocking and eating happen only while no pull is queued or running and nobody is
   attached. An attach or a new pull stops a trip or a meal where it is. On a Hard server
@@ -139,12 +149,16 @@ A JSON file, every field optional:
 - `anti_afk`, `auto_look`, `auto_kill`: what the bot does while nothing is queued or running
   and nobody is attached. Once a minute it also walks back home if it is more than `reach`
   (and at most 100 blocks) away.
-  - `anti_afk`: swings its arm every `every_s` seconds so the server doesn't kick it for
-    being AFK.
-  - `auto_look`: looks at the nearest player within `range` blocks.
-  - `auto_kill` (off by default): attacks the nearest mob within `range` blocks (at most 6;
-    vanilla reach is 3) with its best sword or axe, one full-strength hit each time its
-    attack cooldown runs out. `mobs` picks the targets: entity ids such as
+  - `anti_afk`: swings its arm about every `every_s` seconds (at least 1; give or take a
+    fifth, so the swings don't come on the dot) so the server doesn't kick it for being AFK.
+  - `auto_look`: looks at the nearest player within `range` blocks (0 or more).
+  - `auto_kill` (off by default): attacks the nearest mob within `range` blocks of its eyes,
+    measured to the nearest point of the mob (at most 6; vanilla reach is 3, and more than
+    3 counts as 3), with its best sword or axe, one full-strength hit each time its attack
+    cooldown runs out. Like a player it looks at the mob first and hits a moment later,
+    only with the mob under its crosshair and no block in between. A weapon in the hotbar
+    is used on the move; one in the main inventory is only fetched while the bot stands
+    still. `mobs` picks the targets: entity ids such as
     `"zombified_piglin"`, plus `"hostile"` for every hostile mob except endermen and
     zombified piglins. Empty means `["hostile"]`. An unknown id stops the bot at startup.
     Players and non-living entities are never attacked. With `skip_named` (on by default)
@@ -156,8 +170,11 @@ A JSON file, every field optional:
     "auto_kill": { "enabled": true, "range": 3.0, "mobs": ["zombified_piglin"] }
     ```
 - `auto_totem` (on by default): keeps a totem of undying in the offhand whenever nobody is
-  attached, also during pulls.
-- `verify_ticks`: server ticks to wait for the pearl once the trapdoor flipped, counted from
+  attached, also during pulls. A totem in the hotbar gets there with the swap-hands key,
+  also on the move. One in the main inventory needs a click in the inventory, which the bot
+  only makes while it stands idle (clicks made while walking get a bot flagged), so keep a
+  spare totem in the hotbar.
+- `verify_ticks` (at least 1): server ticks to wait for the pearl once the trapdoor flipped, counted from
   the server's time updates, not the bot's clock. After 30 seconds the bot gives up and
   tells you it's stuck. A pull is done when the server removes the pearl and you are still
   online half a second later. If you logged out instead, the pearl went with you and the
@@ -221,25 +238,25 @@ with a warning at startup.
   you have one chamber, so `pull up` said to a friend doesn't spend a pearl.
 - `prefix`: a public command must start with this, for example `"!"` for `!load base`.
   Whispers never need it. No spaces.
-- `reply_to`: where answers to commands go. `"whisper"` (default) always whispers, even for
-  a command said in public chat. `"same"` answers where the command came from. `"public"`
-  always answers in public chat.
-- `notify_to`: where unprompted messages go (pearl saved, pull done or failed, pearl limit).
-  `"whisper"` (default), `"public"`, or `"same"`, which follows the player's last command
-  and whispers if they haven't sent one yet (so one player can get some messages by whisper
-  and some in public).
+- `reply_to`: accepted for compatibility; command replies, refusals, and failures always go by `/msg`.
+- `notify_to`: accepted for compatibility; all notifications go by `/msg`, except a successful pull asked for in public chat which replies `{player}, pulled` in global chat (using `public_format` and `messages.pulled`).
 - `whisper_format`: how the bot whispers. A command with `{player}` and `{message}`, for
   example `"/w {player} {message}"` or `"/tell {player} {message}"` for servers where `/msg`
   is taken. Incoming whispers are read in these forms: `Bob whispers: x`,
   `Bob whispers to you: x`, `[Bob -> me] x`, `From Bob: x`, `Bob -> me: x` and
   `Bob whispered to you: x`. A whisper in another form is ignored, with a log line.
 - `public_format`: how a public answer looks. It must contain `{message}` and may contain
-  `{player}`.
+  `{player}`. It can't start with `/`: a public answer is never a command.
+- Every line the bot says is one chat line: `whisper_format`, `public_format`, the
+  `anti_spam` settings and all `messages` can't contain a line break or `§` (servers kick
+  for both). The bot sends at most one line a second, whoever it is for; lines that come
+  faster wait their turn (up to 8; past that, new lines are dropped).
 - `anti_spam`: appends a random tag to every line the bot sends, so a server's
   repeated-message filter doesn't block it. `length` (1 to 64) characters are picked from
   `chars` and put where `{}` is in `format` (exactly one `{}`). For example `" [{}]"` gives
   `on my way [mrqtl7b7]` with `length` 8. `whispers`: tag whispers too. Lines are cut to 256
-  characters, keeping the tag.
+  characters, keeping the tag and the whisper command with the player's name: the message
+  is what gets shorter.
 - `commands`: the words for each command. Single words without spaces; no word in two
   lists. Matching ignores case.
 - `messages`: every line the bot says. Set only the ones you want to change; `""` turns that
@@ -249,8 +266,8 @@ with a warning at startup.
   |---|---|---|
   | `saved` | pearl saved | |
   | `limit_reached` | you already have {limit} pearls saved, not this one | `{limit}` |
-  | `on_my_way` | on my way, {left} | `{left}` |
-  | `queued` | queued #{place}, {left} | `{place}`, `{left}` |
+  | `on_my_way` | on my way ({label}), {left} | `{label}`, `{left}` |
+  | `queued` | queued #{place} ({label}), {left} | `{place}`, `{label}`, `{left}` |
   | `pearls_none_left` | last pearl | |
   | `pearls_one_left` | 1 pearl left | |
   | `pearls_left` | {count} pearls left | `{count}` |

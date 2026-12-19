@@ -4,7 +4,10 @@
 
 use std::time::Duration;
 
-use azalea::{BlockPos, entity::inventory::Inventory, prelude::*};
+use azalea::{
+    BlockPos, entity::inventory::Inventory, prelude::*,
+    protocol::packets::game::s_player_action::Action,
+};
 use azalea_inventory::{
     ItemStack,
     components::Food,
@@ -15,13 +18,16 @@ use serde::Deserialize;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::act;
+
 /// Player inventory menu slots: main inventory then hotbar.
 pub(crate) const INVENTORY: std::ops::RangeInclusive<usize> = 9..=44;
 const HOTBAR_START: usize = 36;
 /// The hotbar slot food is moved to for eating, when none is in the hotbar.
 const EAT_SLOT: u8 = 8;
-/// Eating takes 32 ticks; wait a bit longer for the server's answer.
-const EAT_TICKS: usize = 40;
+/// The longest to wait for the food bar to go up. Eating takes 32 server
+/// ticks: 1.6 s at 20 TPS, 6.4 s on a server down to 5.
+const EAT_WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -190,6 +196,12 @@ pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bo
 }
 
 /// Eat one food item. Returns whether the food bar went up.
+///
+/// The item is used on nothing (`UseItem`), never on what the bot looks at:
+/// after a pull that is the chamber's trapdoor, and a click on it would
+/// flip it back. If this is cancelled halfway (an attach, a pull), or the
+/// bar doesn't go up in time, the item is let go (`ReleaseUseItem`) so the
+/// bot doesn't stay stuck eating.
 pub async fn eat(bot: &Client) -> bool {
     let Some(slot) = find_to_click(bot, |m| find(m, is_food)) else {
         return false;
@@ -197,37 +209,71 @@ pub async fn eat(bot: &Client) -> bool {
     let hotbar = if slot >= HOTBAR_START {
         (slot - HOTBAR_START) as u8
     } else {
-        let Ok(inv) = bot.get_inventory() else {
+        if !act::stationary(bot) {
+            return false;
+        }
+        // a click with the inventory open, closed again when `inv` drops
+        let Ok(Some(inv)) = bot.open_inventory() else {
             return false;
         };
         inv.click(SwapClick {
             source_slot: slot as u16,
             target_slot: EAT_SLOT,
         });
+        drop(inv);
         bot.wait_ticks(2).await;
         EAT_SLOT
     };
-    let before = bot.hunger().map(|h| h.food).unwrap_or_default();
+    let food = |bot: &Client| bot.hunger().map(|h| h.food).unwrap_or_default();
+    let before = food(bot);
     bot.set_selected_hotbar_slot(hotbar);
-    bot.wait_ticks(1).await;
-    bot.start_use_item();
-    bot.wait_ticks(EAT_TICKS).await;
-    bot.hunger().is_ok_and(|h| h.food > before)
+    // the server must have the new slot before the item in it is used
+    bot.wait_ticks(act::AIM_TICKS).await;
+    if !act::use_item(bot) {
+        return false;
+    }
+    let release = act::OnDrop::new(|| act::player_action(bot, Action::ReleaseUseItem));
+    let mut min_food = before;
+    let bar_went_up = async {
+        loop {
+            let now = food(bot);
+            if now > min_food {
+                break;
+            }
+            min_food = min_food.min(now);
+            bot.wait_ticks(1).await;
+        }
+    };
+    let ate = tokio::time::timeout(EAT_WAIT, bar_went_up).await.is_ok();
+    if ate {
+        // the server ended the meal itself: nothing to let go
+        release.disarm();
+    }
+    ate
 }
 
 /// Drop up to `n` pearls toward the player with this UUID (standing where
 /// their pulled pearl took them). Returns how many were dropped.
+///
+/// The pearls are thrown out of the open inventory, which is closed again
+/// (`ContainerClose`) when this returns or is cancelled: clicks with no
+/// close after them are something no vanilla client sends.
 pub async fn drop_pearls(bot: &Client, player: Uuid, n: u32) -> u32 {
     if let Some(pos) = bot.entity_by_uuid(player).and_then(|e| e.position().ok()) {
         bot.look_at(pos.up(1.0));
-        bot.wait_ticks(1).await;
+        bot.wait_ticks(act::AIM_TICKS).await;
     }
+    if !act::stationary(bot) {
+        return 0;
+    }
+    let Ok(Some(inv)) = bot.open_inventory() else {
+        return 0;
+    };
     let mut dropped = 0;
     while dropped < n {
         let Some(slot) = find_to_click(bot, |m| find(m, is_pearl)) else {
             break;
         };
-        let Ok(inv) = bot.get_inventory() else { break };
         inv.click(ThrowClick::Single { slot: slot as u16 });
         dropped += 1;
         bot.wait_ticks(2).await;
@@ -252,8 +298,21 @@ pub async fn restock(
     }
     // what the bot carries before it takes anything
     let (have_pearls, have_food) = counts(bot);
-    let opened = tokio::time::timeout_at(deadline, bot.open_container_at(barrel)).await;
-    let Ok(Ok(Some(handle))) = opened else {
+    // as a player opens it: look at it first, click once the server has the
+    // look, and swing after the click
+    act::aim_at_block(bot, barrel);
+    bot.wait_ticks(act::AIM_TICKS).await;
+    let Some(floor) = act::click_floor(bot) else {
+        return Err("couldn't open the barrel");
+    };
+    let open = async {
+        tokio::join!(
+            bot.open_container_at(barrel),
+            act::swing_after_click(bot, floor)
+        )
+        .0
+    };
+    let Ok(Ok(Some(handle))) = tokio::time::timeout_at(deadline, open).await else {
         return Err("couldn't open the barrel");
     };
     let Some(contents) = handle.contents() else {
@@ -268,7 +327,8 @@ pub async fn restock(
         handle.shift_click(slot);
         bot.wait_ticks(2).await;
     }
-    handle.close();
+    // closes it (dropping the handle is the close)
+    drop(handle);
     // the inventory menu is back once the close went through
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(counts(bot))

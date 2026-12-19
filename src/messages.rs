@@ -69,7 +69,6 @@ pub struct Reasons {
     pub flipped: String,
     pub no_change: String,
     pub stuck: String,
-    pub combat: String,
     pub owner_left: String,
     pub attached: String,
     pub expired: String,
@@ -87,8 +86,8 @@ impl Default for Messages {
         Self {
             saved: s("pearl saved"),
             limit_reached: s("you already have {limit} pearls saved, not this one"),
-            on_my_way: s("on my way, {left}"),
-            queued: s("queued #{place}, {left}"),
+            on_my_way: s("on my way ({label}), {left}"),
+            queued: s("queued #{place} ({label}), {left}"),
             pearls_none_left: s("last pearl"),
             pearls_one_left: s("1 pearl left"),
             pearls_left: s("{count} pearls left"),
@@ -123,7 +122,6 @@ impl Default for Reasons {
             flipped: s("trapdoor flipped, pearl didn't go"),
             no_change: s("trapdoor didn't respond, ask an admin"),
             stuck: s("server didn't answer in time"),
-            combat: s("stopped for a fight"),
             owner_left: s("you left"),
             attached: s("bot is being controlled"),
             expired: s("you didn't rejoin in time"),
@@ -140,7 +138,102 @@ pub fn fill(template: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String
     })
 }
 
+impl Reasons {
+    /// Every template, with its config key.
+    fn all(&self) -> [(&'static str, &str); 12] {
+        [
+            ("reasons.owner_offline", &self.owner_offline),
+            ("reasons.unreachable", &self.unreachable),
+            ("reasons.pearl_missing", &self.pearl_missing),
+            ("reasons.disconnected", &self.disconnected),
+            ("reasons.flipped", &self.flipped),
+            ("reasons.no_change", &self.no_change),
+            ("reasons.stuck", &self.stuck),
+            ("reasons.owner_left", &self.owner_left),
+            ("reasons.attached", &self.attached),
+            ("reasons.expired", &self.expired),
+            ("reasons.standby_expired", &self.standby_expired),
+            ("reasons.cancelled", &self.cancelled),
+        ]
+    }
+}
+
 impl Messages {
+    /// Every template the bot may say, with its config key (the two unused
+    /// ones too: they are checked like the rest).
+    pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let own: [(&'static str, &str); 21] = [
+            ("saved", &self.saved),
+            ("limit_reached", &self.limit_reached),
+            ("on_my_way", &self.on_my_way),
+            ("queued", &self.queued),
+            ("pearls_none_left", &self.pearls_none_left),
+            ("pearls_one_left", &self.pearls_one_left),
+            ("pearls_left", &self.pearls_left),
+            ("labelled", &self.labelled),
+            ("no_chamber", &self.no_chamber),
+            ("bad_label", &self.bad_label),
+            ("other_world", &self.other_world),
+            ("forgot", &self.forgot),
+            ("unknown_chamber", &self.unknown_chamber),
+            ("not_online", &self.not_online),
+            ("busy", &self.busy),
+            ("pull_cooldown", &self.pull_cooldown),
+            ("already_queued", &self.already_queued),
+            ("queue_full", &self.queue_full),
+            ("reply_cooldown", &self.reply_cooldown),
+            ("pulled", &self.pulled),
+            ("failed", &self.failed),
+        ];
+        own.into_iter()
+            .chain([("pulled_public", self.pulled_public.as_str())])
+            .chain(self.reasons.all())
+    }
+
+    /// Format `template` filling optional `{label}` (collapsing empty parens or
+    /// spaces when `label` is `None`) along with `values`.
+    pub fn fill_label(
+        template: &str,
+        label: Option<&str>,
+        values: &[(&str, &dyn std::fmt::Display)],
+    ) -> String {
+        if let Some(label) = label {
+            let mut all = Vec::with_capacity(values.len() + 1);
+            all.push(("label", &label as &dyn std::fmt::Display));
+            all.extend_from_slice(values);
+            return fill(template, &all);
+        }
+        let mut all = Vec::with_capacity(values.len() + 2);
+        all.push(("label", &"" as &dyn std::fmt::Display));
+        all.push(("pos", &"" as &dyn std::fmt::Display));
+        all.extend_from_slice(values);
+        let mut words = fill(template, &all)
+            .replace(" ()", "")
+            .replace("()", "")
+            .replace(" ,", ",");
+        while let Some(i) = words.find("  ") {
+            words.remove(i);
+        }
+        words.trim().to_owned()
+    }
+
+    /// Answer to `pull` when starting immediately, with optional chamber `label`.
+    pub fn on_my_way_msg(&self, label: Option<&str>, left: &str) -> String {
+        Self::fill_label(&self.on_my_way, label, &[("left", &left)])
+    }
+
+    /// Answer to `pull` when waiting behind others in queue.
+    pub fn queued_msg(&self, place: usize, label: Option<&str>, left: &str) -> String {
+        Self::fill_label(&self.queued, label, &[("place", &place), ("left", &left)])
+    }
+
+    /// The answer to `forget`: `forgot` with the chamber's label, or with
+    /// the gap an unnamed chamber leaves closed (`forgot chamber`, not
+    /// `forgot chamber ` with a space at the end).
+    pub fn forgot(&self, label: Option<&str>) -> String {
+        Self::fill_label(&self.forgot, label, &[("pos", &"")])
+    }
+
     /// The end of a `pull` answer: pearls left after this one.
     pub fn left(&self, n: usize) -> String {
         match n {
@@ -163,10 +256,24 @@ impl Messages {
         }
     }
 
+    #[cfg(test)]
     pub fn outcome(&self, o: Outcome) -> String {
+        self.outcome_for(o, None)
+    }
+
+    /// Format a job's outcome for `/msg`, including `label` when named.
+    pub fn outcome_for(&self, o: Outcome, label: Option<&str>) -> String {
         let r = &self.reasons;
         let reason = match o {
-            Outcome::Pulled => return self.pulled.clone(),
+            Outcome::Pulled => {
+                if self.pulled.contains("{label}") {
+                    return Self::fill_label(&self.pulled, label, &[]);
+                }
+                return match (self.pulled.is_empty(), label) {
+                    (false, Some(l)) => format!("{} ({l})", self.pulled),
+                    _ => self.pulled.clone(),
+                };
+            }
             Outcome::Failed(reason) => match reason {
                 Reason::OwnerOffline => &r.owner_offline,
                 Reason::Unreachable => &r.unreachable,
@@ -182,7 +289,7 @@ impl Messages {
                 Reason::Cancelled => &r.cancelled,
             },
         };
-        fill(&self.failed, &[("reason", reason)])
+        Self::fill_label(&self.failed, label, &[("reason", reason)])
     }
 }
 
@@ -232,6 +339,33 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_an_unnamed_chamber_leaves_no_gap() {
+        let mut m = Messages::default();
+        assert_eq!(m.forgot(Some("base")), "forgot chamber base");
+        assert_eq!(m.forgot(None), "forgot chamber", "no space at the end");
+        m.forgot = s("forgot {label} at {pos} for good");
+        assert_eq!(m.forgot(Some("x")), "forgot x at  for good");
+        assert_eq!(m.forgot(None), "forgot at for good");
+        m.forgot = s("{label}");
+        assert_eq!(m.forgot(None), "", "says nothing");
+    }
+
+    #[test]
+    fn every_template_is_listed_once() {
+        let m = Messages::default();
+        let keys: Vec<&str> = m.all().map(|(k, _)| k).collect();
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(keys.len(), unique.len());
+        assert_eq!(keys.len(), 21 + 1 + 12);
+        assert!(
+            m.all()
+                .any(|(k, t)| k == "reasons.stuck" && t == m.reasons.stuck)
+        );
+    }
+
+    #[test]
     fn templates_fill_and_unknown_keys_stay() {
         assert_eq!(
             fill(
@@ -247,6 +381,32 @@ mod tests {
         assert_eq!(
             m.outcome(Outcome::Failed(Reason::Stuck)),
             "no luck (server didn't answer in time)"
+        );
+    }
+
+    #[test]
+    fn pulling_responses_format_labels_cleanly_and_keep_global_pulled_exact() {
+        let m = Messages::default();
+        assert_eq!(
+            m.on_my_way_msg(None, "2 pearls left"),
+            "on my way, 2 pearls left"
+        );
+        assert_eq!(
+            m.on_my_way_msg(Some("base"), "2 pearls left"),
+            "on my way (base), 2 pearls left"
+        );
+        assert_eq!(
+            m.queued_msg(2, None, "1 pearl left"),
+            "queued #2, 1 pearl left"
+        );
+        assert_eq!(
+            m.queued_msg(2, Some("base"), "1 pearl left"),
+            "queued #2 (base), 1 pearl left"
+        );
+        assert_eq!(m.outcome_for(Outcome::Pulled, None), "pulled");
+        assert_eq!(
+            m.outcome_for(Outcome::Pulled, Some("base")),
+            "pulled (base)"
         );
     }
 }

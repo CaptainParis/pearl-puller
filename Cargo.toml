@@ -10,7 +10,11 @@ name = "pearl_puller"
 path = "src/main.rs"
 
 [dependencies]
-azalea = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
+# No default features: `packet-event` (an event and a task for every packet
+# from the server) is left out, and src/packets.rs reads the few packets the
+# bot needs in the ECS. Dripleaf's azalea-attach still turns the feature on
+# for the whole build (as of da2eb70e), so the saving comes once it stops.
+azalea = { git = "https://github.com/CaptainParis/dripleaf", branch = "main", default-features = false, features = ["log", "serde", "online-mode"] }
 azalea-attach = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
 azalea-inventory = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
 azalea-registry = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
@@ -22,6 +26,7 @@ rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11"
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 uuid = { version = "1.28.0", features = ["serde"] }
 

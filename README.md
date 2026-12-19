@@ -14,7 +14,7 @@ cargo run --release -- config.json
 Whisper the bot (`/msg`):
 
 - `pull` pulls your nearest chamber (`load`, `pearl`, `tp`, `teleport`, `warp` and `home`
-  work too). The bot answers `on my way, 2 pearls left`.
+  work too). The bot whispers `on my way, 2 pearls left` (or `on my way (base), 2 pearls left`).
 - `pull <label>` pulls your nearest chamber with that label. A word that names none of
   your chambers pulls the nearest one (see `chat.unknown_label`).
 - `label <name>` names your newest chamber (`name` and `set` work too). A name is 1 to 32
@@ -25,9 +25,11 @@ Commands work only on your own chambers in the world the bot is in. Public chat 
 are off by default, because nickname plugins can make anyone look like anyone there; see
 [Chat](CONFIG.md#chat) to turn them on. In public chat only `pull` works.
 
-The bot walks to the chamber, flips the trapdoor, waits for the pearl to go, whispers you
-the result and walks home. It never breaks or places blocks. It runs one pull at a time and
-queues the rest.
+The bot walks to the chamber, flips the trapdoor, waits for the pearl to go, and walks home.
+All acknowledgements, notifications, and failures go via `/msg`; when a pull requested in
+global chat succeeds, the bot replies `{player}, pulled` in global chat (and whispers for
+whisper/API pulls). It never breaks or places blocks. It runs one pull at a time and queues
+the rest.
 
 ## Setting up a chamber
 
@@ -56,7 +58,8 @@ The config is a JSON file and every field is optional. Minimum:
 [CONFIG.md](CONFIG.md) lists every key with its limits and defaults: Microsoft accounts
 (the default is an offline account), the whitelist, supplies, what the bot does between
 pulls, and the chat settings. `pearl_puller config.json --check` checks the config and the
-chambers file.
+chambers file. The command line takes one config file and one flag (`--check` or `--login`);
+anything more is an error.
 
 For the fastest pulls, set `home` within `reach` (4.5 blocks) of your chambers, so the bot
 doesn't have to walk.

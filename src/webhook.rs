@@ -23,6 +23,12 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const TRIES: u32 = 3;
 /// The longest a rate limit (429) may make us wait before a retry.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+/// The most a Discord message's `content` may hold (Discord refuses more
+/// with a 400), counted the way Discord does, in UTF-16 units.
+const DISCORD_MAX_CONTENT: usize = 2000;
+/// The most of an answer's body read before the connection is given up
+/// instead of kept for the next event.
+const MAX_DRAIN: usize = 16 * 1024;
 
 /// Which events a webhook gets. Empty means all of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -172,7 +178,7 @@ impl Event {
             }
             // `parse: []` stops every @mention, labels and names included
             Format::Discord => json!({
-                "content": discord_escape(&Text(self, coords).to_string()),
+                "content": discord_content(&Text(self, coords).to_string()),
                 "allowed_mentions": { "parse": [] },
             }),
         }
@@ -236,17 +242,37 @@ impl fmt::Display for Text<'_> {
     }
 }
 
-/// Escape Discord markdown so names and labels show as written.
-fn discord_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// A Discord message's content: `s` with Discord's markdown escaped, so
+/// names and labels show as written, cut to [`DISCORD_MAX_CONTENT`] with an
+/// ellipsis (a server's disconnect reason can be any length). The cut never
+/// falls between a backslash and what it escapes.
+fn discord_content(s: &str) -> String {
+    const ELLIPSIS: char = '…';
+    // room for the ellipsis, should it be needed
+    let limit = DISCORD_MAX_CONTENT - ELLIPSIS.len_utf16();
+    let mut out = String::with_capacity(s.len().min(DISCORD_MAX_CONTENT));
+    let mut units = 0;
+    // where the text is cut if it turns out too long, in bytes of `out`
+    let mut cut = None;
     for c in s.chars() {
-        if matches!(
+        let escaped = matches!(
             c,
             '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '#' | '-' | '[' | ']' | '(' | ')'
-        ) {
+        );
+        let width = c.len_utf16() + usize::from(escaped);
+        if cut.is_none() && units + width > limit {
+            cut = Some(out.len());
+        }
+        if units + width > DISCORD_MAX_CONTENT {
+            out.truncate(cut.unwrap_or(0));
+            out.push(ELLIPSIS);
+            return out;
+        }
+        if escaped {
             out.push('\\');
         }
         out.push(c);
+        units += width;
     }
     out
 }
@@ -261,8 +287,13 @@ pub struct Webhooks {
 }
 
 impl Webhooks {
-    /// Start one sending task per URL. Needs a Tokio runtime.
+    /// Start one sending task per URL. Needs a Tokio runtime, unless there
+    /// are no URLs: then nothing is started, and no HTTP client (with its
+    /// TLS root certificates) is built at all.
     pub fn start(configs: &[WebhookConfig]) -> Self {
+        if configs.is_empty() {
+            return Self::default();
+        }
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -318,17 +349,26 @@ async fn deliver(
                 .send()
                 .await
             {
-                Ok(res) if res.status().is_success() => break,
-                Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    retry_after(&res).unwrap_or(Duration::from_secs(2))
+                Ok(res) if res.status().is_success() => {
+                    drain(res).await;
+                    break;
                 }
-                Ok(res) if res.status().is_server_error() => Duration::from_secs(2),
+                Ok(res) if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    let wait = retry_after(&res).unwrap_or(Duration::from_secs(2));
+                    drain(res).await;
+                    wait
+                }
+                Ok(res) if res.status().is_server_error() => {
+                    drain(res).await;
+                    Duration::from_secs(2)
+                }
                 Ok(res) => {
                     println!(
                         "webhook {i}: {:?} refused with {}",
                         event.kind(),
                         res.status()
                     );
+                    drain(res).await;
                     break;
                 }
                 // reqwest's error text can hold the URL: don't print it
@@ -347,6 +387,19 @@ async fn deliver(
                 break;
             }
             tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await;
+        }
+    }
+}
+
+/// Read a small answer to its end, so the connection goes back to the pool
+/// and the next event doesn't pay for a new TLS handshake. An answer over
+/// [`MAX_DRAIN`] isn't read out: its connection is dropped instead.
+async fn drain(mut res: reqwest::Response) {
+    let mut read = 0;
+    while let Ok(Some(chunk)) = res.chunk().await {
+        read += chunk.len();
+        if read > MAX_DRAIN {
+            return;
         }
     }
 }
@@ -449,6 +502,56 @@ mod tests {
         let content = v["content"].as_str().unwrap();
         assert!(content.contains(r"\*\*hi\*\*"), "{content}");
         assert!(v.get("event").is_none());
+    }
+
+    /// Discord refuses a message over 2000 characters, so a long disconnect
+    /// reason is cut (and says so), never sent whole.
+    #[test]
+    fn discord_content_is_cut_to_2000() {
+        let units = |s: &str| s.encode_utf16().count();
+        let content = |reason: String| {
+            let e = Event::Disconnected {
+                bot: "Bot".into(),
+                reason: Some(reason),
+            };
+            let body = e.body(Format::Discord, 0, false);
+            body["content"].as_str().unwrap().to_owned()
+        };
+        // short: untouched
+        assert_eq!(content("bye".into()), "Bot disconnected: bye");
+        // exactly at the limit: whole, no ellipsis
+        let prefix = "Bot disconnected: ".len();
+        let fits = content("x".repeat(DISCORD_MAX_CONTENT - prefix));
+        assert_eq!(units(&fits), DISCORD_MAX_CONTENT);
+        assert!(fits.ends_with('x'));
+        // one more: cut, with an ellipsis, still inside the limit
+        let cut = content("x".repeat(DISCORD_MAX_CONTENT - prefix + 1));
+        assert_eq!(units(&cut), DISCORD_MAX_CONTENT);
+        assert!(cut.ends_with("x…"), "{}", &cut[cut.len() - 8..]);
+        // escapes count, and a cut never leaves a backslash on its own
+        let stars = content("*".repeat(5000));
+        assert!(units(&stars) <= DISCORD_MAX_CONTENT);
+        assert!(stars.ends_with("\\*…"), "{}", &stars[stars.len() - 8..]);
+        // characters outside the BMP count twice, as Discord counts them
+        let emoji = content("🙂".repeat(3000));
+        assert!(units(&emoji) <= DISCORD_MAX_CONTENT);
+        assert!(emoji.ends_with("🙂…"));
+        // the JSON format is never cut
+        let long = Event::Disconnected {
+            bot: "Bot".into(),
+            reason: Some("y".repeat(5000)),
+        };
+        let json = long.body(Format::Json, 0, false);
+        assert_eq!(json["reason"].as_str().unwrap().len(), 5000);
+    }
+
+    /// No webhooks: nothing is started (this test has no Tokio runtime, and
+    /// would panic on a spawn), and sending is a no-op.
+    #[test]
+    fn no_webhooks_start_nothing() {
+        let hooks = Webhooks::start(&[]);
+        assert!(hooks.hooks.is_empty());
+        hooks.send(Event::Detached);
     }
 
     #[test]
