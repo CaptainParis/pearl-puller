@@ -452,8 +452,9 @@ async fn main() -> AppExit {
     let account = loop {
         match account(&cfg, flag("--login")).await {
             Ok(account) => break account,
-            // exiting would make systemd sign in again in seconds and keep the limit going
-            Err(e) if !flag("--login") && e.to_string().contains("HTTP 429") => {
+            // exiting would make systemd or the panel sign in again in seconds and keep the
+            // limit going; the Microsoft sign-in is already cached, so a retry doesn't ask again
+            Err(e) if e.to_string().contains("HTTP 429") => {
                 eprintln!(
                     "can't log in as {}: too many sign-ins from this address; trying again in {} min",
                     cfg.account,
