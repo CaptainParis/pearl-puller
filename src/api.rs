@@ -89,7 +89,7 @@ pub trait Backend: Send + Sync {
     /// Say something in chat as the bot (a `/command` too). Err: why not.
     fn send_chat(&self, text: &str) -> Result<(), &'static str>;
     /// Set the base name (`off` or empty clears it): the name now in use.
-    fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str>;
+    fn set_base_name(&self, text: &str) -> Result<Option<String>, BaseNameError>;
 }
 
 /// The admin console's text: 1 to 256 characters, no control characters.
@@ -99,6 +99,21 @@ fn chat_text(body: &[u8]) -> Option<&str> {
         && text.chars().count() <= 256
         && !text.chars().any(|c| c.is_control() || c == '§'))
     .then_some(text)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BaseNameError {
+    Invalid,
+    Save,
+}
+
+impl BaseNameError {
+    pub fn text(&self) -> &'static str {
+        match self {
+            Self::Invalid => "a base name is 1 to 32 letters, digits, _ or -",
+            Self::Save => "couldn't save the change, nothing changed",
+        }
+    }
 }
 
 pub struct Auth {
@@ -547,7 +562,8 @@ fn route_admin(
             let text = std::str::from_utf8(body).unwrap_or("\u{0}");
             match backend.set_base_name(text) {
                 Ok(name) => (200, json!({"result": "set", "base_name": name}).to_string()),
-                Err(why) => (400, failed("bad_base_name", why)),
+                Err(e @ BaseNameError::Invalid) => (400, failed("bad_base_name", e.text())),
+                Err(e @ BaseNameError::Save) => (500, failed("save_failed", e.text())),
             }
         }
         ("POST", "/detach") => detach(backend),
@@ -870,8 +886,8 @@ mod tests {
             self.said.lock().push(text.to_owned());
             Ok(())
         }
-        fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str> {
-            crate::station::parse_name(text).map_err(|()| "bad")
+        fn set_base_name(&self, text: &str) -> Result<Option<String>, BaseNameError> {
+            crate::station::parse_name(text).map_err(|()| BaseNameError::Invalid)
         }
     }
 

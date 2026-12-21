@@ -419,7 +419,13 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
     // its box starts 3.7 blocks from the eyes; `range` is 6
     let kill = zombie_east(&mut game, 4.5);
     let mut attack = idle::Attack::default();
-    assert!(!game.bot(|bot| idle::attack_nearest(bot, &kill, &mut attack, (100, true, false), None)));
+    assert!(!game.bot(|bot| idle::attack_nearest(
+        bot,
+        &kill,
+        &mut attack,
+        (100, true, false),
+        None
+    )));
     assert!(!attack.aiming());
     // in reach, but behind a two-block wall
     let mut game = self::game();
@@ -433,7 +439,9 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
     for tick in 100..120 {
         let scan = tick % 4 == 0;
         fighting.push(
-            game.bot(|bot| idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None)),
+            game.bot(|bot| {
+                idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None)
+            }),
         );
         game.ticks(1);
     }

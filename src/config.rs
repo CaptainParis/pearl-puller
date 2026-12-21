@@ -285,6 +285,17 @@ impl Config {
         };
         config.warnings = warnings;
         config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
+        if !config.base_name.is_empty()
+            && crate::station::parse_name(&config.base_name)
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            eyre::bail!("base_name must be 1 to 32 letters, digits, _ or -");
+        }
+        if config.chambers_file.file_name() == Some("station.json".as_ref()) {
+            eyre::bail!("chambers_file can't be station.json: the admin's changes go there");
+        }
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
         }

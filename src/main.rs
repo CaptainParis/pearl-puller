@@ -605,7 +605,10 @@ async fn main() -> AppExit {
         println!("logged in as {} ({})", account.username(), account.uuid());
         std::process::exit(0);
     }
-    let station = station::Station::load(&cfg.chambers_file);
+    let station = station::Station::load(&cfg.chambers_file).unwrap_or_else(|e| {
+        eprintln!("{e} (fix or delete it)");
+        std::process::exit(1);
+    });
     let whitelist = Arc::new(parking_lot::RwLock::new(station::Whitelist::from_config(
         &cfg,
     )));
@@ -1574,32 +1577,24 @@ fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber
 /// line sent or delivered twice must not pull a second chamber.
 const PULL_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether a public pull names one of `owner`'s chambers here. In public
-/// chat a pull needs a name: every bot on the server reads the same line.
 /// The admin sets the base name (`off` or nothing clears it); kept across
 /// restarts.
 fn set_base_name(
     state: &State,
     inner: &mut Inner,
     text: &str,
-) -> Result<Option<String>, &'static str> {
-    let name =
-        station::parse_name(text).map_err(|()| "a base name is 1 to 32 letters, digits, _ or -")?;
-    inner.station.base_name = Some(name.clone().unwrap_or_default());
-    save_station(state, inner)?;
+) -> Result<Option<String>, api::BaseNameError> {
+    let name = station::parse_name(text).map_err(|()| api::BaseNameError::Invalid)?;
+    let mut next = inner.station.clone();
+    next.base_name = Some(name.clone().unwrap_or_else(|| "off".to_owned()));
+    admin::commit(state, inner, next).map_err(|_| api::BaseNameError::Save)?;
     println!("base name: {}", name.as_deref().unwrap_or("off"));
     inner.base_name.clone_from(&name);
     Ok(name)
 }
 
-/// Keep the admin's changes for the next start.
-pub(crate) fn save_station(state: &State, inner: &Inner) -> Result<(), &'static str> {
-    inner.station.save(&state.cfg.chambers_file).map_err(|e| {
-        eprintln!("can't save station.json: {e}");
-        "couldn't save the change"
-    })
-}
-
+/// Whether a public pull names one of `owner`'s chambers here. In public
+/// chat a pull needs a name: every bot on the server reads the same line.
 fn public_pull_named(
     registry: &Registry,
     owner: Uuid,

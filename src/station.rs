@@ -48,29 +48,41 @@ pub fn file(chambers_file: &Path) -> PathBuf {
 }
 
 impl Station {
-    /// The file's settings; none if it is missing. A broken file is
-    /// reported and ignored (the config's settings apply).
-    pub fn load(chambers_file: &Path) -> Self {
+    /// The file's settings; none if it is missing. An unreadable or broken
+    /// file is an error: falling back to the config would quietly undo the
+    /// admin's changes (and the next save would overwrite them).
+    pub fn load(chambers_file: &Path) -> Result<Self, String> {
         let path = file(chambers_file);
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                eprintln!("{} is broken, using the config: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+        };
+        let mut s: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} is broken: {e}", path.display()))?;
+        // a bad kill aura value goes alone, the rest stays
+        if s.killaura_range.is_some_and(|r| !(r > 0.0 && r <= 6.0)) {
+            eprintln!("station.json: killaura_range out of range, ignored");
+            s.killaura_range = None;
         }
+        if s.killaura_mobs
+            .as_ref()
+            .is_some_and(|m| m.is_empty() || crate::idle::Targets::parse(m).is_err())
+        {
+            eprintln!("station.json: killaura_mobs has an unknown mob, ignored");
+            s.killaura_mobs = None;
+        }
+        Ok(s)
     }
 
     pub fn save(&self, chambers_file: &Path) -> std::io::Result<()> {
-        let path = file(chambers_file);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(tmp, path)
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        crate::registry::write_private(&file(chambers_file), &bytes)
     }
 
     pub fn base_name(&self, cfg: &Config) -> Option<String> {
-        let name = self.base_name.as_deref().unwrap_or(&cfg.base_name).trim();
-        valid_label(name).then(|| name.to_owned())
+        let name = self.base_name.as_deref().unwrap_or(&cfg.base_name);
+        parse_name(name).ok().flatten()
     }
 
     pub fn attach_allow(&self, cfg: &Config) -> HashSet<Uuid> {
@@ -168,7 +180,7 @@ mod tests {
             whitelist: HashSet::from([Uuid::from_u128(1)]),
             ..Config::default()
         };
-        let s = Station::load(&chambers);
+        let s = Station::load(&chambers).unwrap();
         assert_eq!(s.base_name(&cfg), Some("hogwarts".into()));
         assert!(s.attach_allow(&cfg).is_empty(), "no attach in the config");
         let s = Station {
@@ -183,13 +195,38 @@ mod tests {
             ..Station::default()
         };
         s.save(&chambers).unwrap();
-        let back = Station::load(&chambers);
+        let back = Station::load(&chambers).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.base_name(&cfg), None, "turned off stays off");
         assert!(back.attach_allow(&cfg).contains(&Uuid::from_u128(2)));
         let k = back.auto_kill(&cfg);
         assert!(k.enabled);
         assert_eq!(k.range, 3.0);
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_and_a_bad_value_goes_alone() {
+        let chambers = dir("broken");
+        std::fs::write(file(&chambers), b"{oops").unwrap();
+        assert!(Station::load(&chambers).is_err());
+        std::fs::write(
+            file(&chambers),
+            br#"{"base_name": "castle", "killaura_range": 50, "killaura_mobs": ["nope"]}"#,
+        )
+        .unwrap();
+        let s = Station::load(&chambers).unwrap();
+        assert_eq!((s.killaura_range, s.killaura_mobs.clone()), (None, None));
+        assert_eq!(s.base_name.as_deref(), Some("castle"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            s.save(&chambers).unwrap();
+            let mode = std::fs::metadata(file(&chambers))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

@@ -79,8 +79,9 @@ pub fn parse(command: &str) -> Command {
         }),
         "leave" | "disconnect" => Command::Leave,
         "base" | "name" => Command::Base(words.collect::<Vec<_>>().join(" ")),
-        "home" => Command::Home,
-        "reset" => Command::Reset,
+        // nothing after these: "/pp reset no" must not count as a reset
+        "home" if words.clone().next().is_none() => Command::Home,
+        "reset" if words.clone().next().is_none() => Command::Reset,
         "setup" => Command::Setup(words.collect::<Vec<_>>().join(" ")),
         "whitelist" | "wl" => Command::Whitelist(words.map(str::to_owned).collect()),
         "killaura" | "ka" => Command::Killaura(words.map(str::to_lowercase).collect()),
@@ -364,11 +365,14 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
     let Some(a) = info.as_ref().filter(|a| a.phase == AttachPhase::Human) else {
         if info.is_none() {
             inner.overlay.clear();
+            inner.confirm = None;
         }
         return;
     };
     if inner.overlay.attach_since != Some(a.since) {
         inner.overlay.new_pilot(a.since);
+        // the last pilot's half-said reset isn't this one's
+        inner.confirm = None;
         handle.notice("§b[pp] §7/pp help");
     }
     for command in handle.take_commands() {
@@ -503,7 +507,7 @@ fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) ->
             let mut names: Vec<String> = inner
                 .attach_allow
                 .iter()
-                .map(|u| tab_or_short(bot, *u))
+                .map(|u| crate::pull::name_of(bot, *u).unwrap_or_else(|| u.to_string()))
                 .collect();
             names.sort();
             vec![
@@ -647,7 +651,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         C::Base(text) => match crate::set_base_name(state, inner, &text) {
             Ok(Some(b)) => vec![format!("§b[pp] §fbase name set: §bload {b} §fpulls")],
             Ok(None) => vec!["§b[pp] §fbase name off".to_owned()],
-            Err(e) => vec![format!("§b[pp] §c{e}")],
+            Err(e) => vec![format!("§b[pp] §c{}", e.text())],
         },
         C::Home => match crate::admin::set_home_here(bot, state, inner) {
             Ok(pos) => vec![format!("§b[pp] §fhome set to §b{pos}")],
@@ -660,11 +664,14 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                     inner.registry.chambers.len()
                 )];
             }
-            match crate::admin::reset_chambers(inner) {
-                Ok(n) => vec![format!(
-                    "§b[pp] §f{n} chambers forgotten (backup: chambers.json.bak); pearls \
-                     still in place are found again when seen"
-                )],
+            match crate::admin::reset_chambers(state, inner) {
+                Ok(backup) => vec![
+                    "§b[pp] §fchambers forgotten: pearls must be thrown again".to_owned(),
+                    format!(
+                        "§7backup: {}",
+                        backup.as_deref().unwrap_or("none (there were none)")
+                    ),
+                ],
                 Err(e) => vec![format!("§b[pp] §c{e}")],
             }
         }
@@ -681,13 +688,17 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                     inner.registry.chambers.len()
                 )];
             }
-            let done = crate::admin::reset_chambers(inner)
-                .and_then(|_| crate::set_base_name(state, inner, &name))
-                .and_then(|_| crate::admin::set_home_here(bot, state, inner));
-            match done {
-                Ok(pos) => vec![format!(
-                    "§b[pp] §fstation §b{name}§f set up: home §b{pos}§f, chambers reset, §bload {name} §fpulls"
-                )],
+            match crate::admin::setup(bot, state, inner, &name) {
+                Ok((pos, backup)) => vec![
+                    format!(
+                        "§b[pp] §fstation §b{name}§f set up: home §b{pos}§f, chambers reset, \
+                         §bload {name} §fpulls"
+                    ),
+                    format!(
+                        "§7backup: {}",
+                        backup.as_deref().unwrap_or("none (there were none)")
+                    ),
+                ],
                 Err(e) => vec![format!("§b[pp] §c{e}")],
             }
         }

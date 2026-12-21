@@ -119,12 +119,13 @@ server (a typo like `/ppp` does go to the server).
 | `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
 | `/pp killaura [on\|off\|range <n>\|mobs <ids>]` | the kill aura (`auto_kill`); no argument shows it |
 | `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
-| `/pp reset` | forget every chamber (say it twice); the old file is kept as `chambers.json.bak` |
+| `/pp reset` | forget every chamber (say it twice); they are kept in `chambers.json.bak-<time>` first, and pearls must be thrown again |
 | `/pp leave` | disconnect and give the bot back |
 | `/pp help` | this list |
 
 What these commands change is kept in `station.json` next to `chambers.json` and wins over
-the config, across restarts. Delete the file to go back to the config.
+the config, across restarts. Delete the file to go back to the config; a broken one stops the
+bot at startup rather than quietly undoing the changes.
 
 The overlay is on when you attach and only your client sees it. Every chamber of the
 bot's world glows in its owner's colour with a label above it (owner, chamber label); a

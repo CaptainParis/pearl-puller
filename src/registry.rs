@@ -448,17 +448,21 @@ impl Registry {
 
     /// Label the owner's newest chamber in `dimension`. Fails if the label
     /// isn't one the API takes ([`valid_label`]) or the owner has none there.
-    /// Forget every chamber (a new station). The file as it was is copied
-    /// to `chambers.json.bak` first, so a reset can be undone by hand.
-    pub fn reset(&mut self) -> io::Result<()> {
-        if self.path.exists() {
-            fs::copy(&self.path, self.path.with_extension("json.bak"))?;
+    /// Forget every chamber (a new station). The chambers are written to a
+    /// backup first (`chambers.json.bak-<unix time>`, never overwritten), so
+    /// a reset can be undone by putting it back. The backup's name, if any.
+    pub fn reset(&mut self, now: u64) -> io::Result<Option<PathBuf>> {
+        let backup = (!self.chambers.is_empty())
+            .then(|| self.path.with_extension(format!("json.bak-{now}")));
+        if let Some(b) = &backup {
+            let bytes = serde_json::to_vec_pretty(&self.chambers).map_err(io::Error::other)?;
+            write_private(b, &bytes)?;
         }
         self.chambers.clear();
         self.used_labels.clear();
         self.gone.clear();
         self.dirty = true;
-        Ok(())
+        Ok(backup)
     }
 
     pub fn set_label(
@@ -509,11 +513,19 @@ impl Save {
     /// Owner-only (it holds coordinates), from the moment it is created.
     /// The file's folder (`data/chambers.json`) is made if it's missing.
     pub fn write(&self) -> io::Result<()> {
-        let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty());
+        write_private(&self.path, &self.bytes)
+    }
+}
+
+/// Write `bytes` to `path` atomically (a temp file, synced, renamed), never
+/// readable by others: the files hold coordinates.
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         if let Some(dir) = dir {
             fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = path.with_extension("json.tmp");
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -529,9 +541,9 @@ impl Save {
             // also a temp file left over from before, with other modes
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.write_all(&self.bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, &self.path)?;
+        fs::rename(&tmp, path)?;
         File::open(dir.unwrap_or(".".as_ref()))?.sync_all()
     }
 }

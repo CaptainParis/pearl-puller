@@ -1,11 +1,43 @@
 //! The admin's station changes (from `/pp` while attached): base name,
-//! home, whitelist, kill aura, and a reset of the chambers. Each is kept
-//! in `station.json` (see [`crate::station`]).
+//! home, who may attach, kill aura, and a reset of the chambers. Each is
+//! kept in `station.json` (see [`crate::station`]): the file is written
+//! first, and only a change that was saved is applied.
 
 use azalea::{BlockPos, Client};
 use uuid::Uuid;
 
-use crate::{Inner, State, job::HomeSpot, registry, save_station, station};
+use crate::{Inner, State, job::HomeSpot, station, unix_now};
+
+/// Save `next` as the station, then make it the bot's.
+pub fn commit(
+    state: &State,
+    inner: &mut Inner,
+    next: station::Station,
+) -> Result<(), &'static str> {
+    next.save(&state.cfg.chambers_file).map_err(|e| {
+        eprintln!("can't save station.json: {e}");
+        "couldn't save the change, nothing changed"
+    })?;
+    inner.station = next;
+    Ok(())
+}
+
+/// Where the bot stands, as a home.
+fn here(bot: &Client) -> Result<station::Home, &'static str> {
+    let pos = BlockPos::from(bot.position().map_err(|_| "the bot isn't in a world")?);
+    let dimension = bot
+        .world_name()
+        .map_err(|_| "the bot isn't in a world")?
+        .to_string();
+    Ok(station::Home { pos, dimension })
+}
+
+fn apply_home(inner: &mut Inner, home: &station::Home) {
+    inner.home = Some(HomeSpot {
+        pos: home.pos,
+        dimension: home.dimension.clone(),
+    });
+}
 
 /// Make where the bot stands its home.
 pub fn set_home_here(
@@ -13,36 +45,71 @@ pub fn set_home_here(
     state: &State,
     inner: &mut Inner,
 ) -> Result<BlockPos, &'static str> {
-    let pos = BlockPos::from(bot.position().map_err(|_| "the bot isn't in a world")?);
-    let dimension = bot.world_name().map_or_else(
-        |_| registry::DEFAULT_DIMENSION.to_owned(),
-        |w| w.to_string(),
-    );
-    inner.station.home = Some(station::Home {
-        pos,
-        dimension: dimension.clone(),
-    });
-    save_station(state, inner)?;
-    inner.home = Some(HomeSpot { pos, dimension });
-    println!("home set to {pos}");
-    Ok(pos)
+    let home = here(bot)?;
+    let mut next = inner.station.clone();
+    next.home = Some(home.clone());
+    commit(state, inner, next)?;
+    apply_home(inner, &home);
+    println!("home set to {}", home.pos);
+    Ok(home.pos)
 }
 
-/// Forget every chamber (a backup of the file is kept). Not while a pull
-/// waits or runs: it would be for a chamber that's gone.
-pub fn reset_chambers(inner: &mut Inner) -> Result<usize, &'static str> {
+/// Why the chambers can't be reset now, if they can't: a pull would be
+/// for a chamber that's gone, and a save under way would write them back.
+fn reset_blocked(inner: &Inner) -> Option<&'static str> {
     if inner.busy || !inner.queue.is_empty() {
-        return Err("pulls are waiting: try again once the queue is empty");
+        return Some("pulls are waiting: try again once the queue is empty");
+    }
+    inner
+        .saving
+        .then_some("the chambers are being saved: try again in a moment")
+}
+
+/// Forget every chamber. The backup file's name, if there were any.
+pub fn reset_chambers(state: &State, inner: &mut Inner) -> Result<Option<String>, &'static str> {
+    if let Some(why) = reset_blocked(inner) {
+        return Err(why);
     }
     let n = inner.registry.chambers.len();
-    inner.registry.reset().map_err(|e| {
-        eprintln!("can't back up the chambers file: {e}");
-        "couldn't back up the chambers file, nothing changed"
+    let backup = inner.registry.reset(unix_now()).map_err(|e| {
+        eprintln!("can't back up the chambers: {e}");
+        "couldn't back up the chambers, nothing changed"
     })?;
     inner.known_trapdoors.clear();
     inner.tracker.clear();
-    println!("chambers reset: {n} forgotten (backup in chambers.json.bak)");
-    Ok(n)
+    state.pearls.set_live(false);
+    let backup = backup.map(|b| b.display().to_string());
+    println!(
+        "chambers reset: {n} forgotten (backup {})",
+        backup.as_deref().unwrap_or("none")
+    );
+    Ok(backup)
+}
+
+/// A new station: base name, home where the bot stands, chambers
+/// forgotten. Everything is checked and saved before anything is wiped.
+pub fn setup(
+    bot: &Client,
+    state: &State,
+    inner: &mut Inner,
+    name: &str,
+) -> Result<(BlockPos, Option<String>), &'static str> {
+    let name = station::parse_name(name)
+        .ok()
+        .flatten()
+        .ok_or("a base name is 1 to 32 letters, digits, _ or -")?;
+    if let Some(why) = reset_blocked(inner) {
+        return Err(why);
+    }
+    let home = here(bot)?;
+    let mut next = inner.station.clone();
+    next.base_name = Some(name.clone());
+    next.home = Some(home.clone());
+    commit(state, inner, next)?;
+    inner.base_name = Some(name);
+    apply_home(inner, &home);
+    let backup = reset_chambers(state, inner)?;
+    Ok((home.pos, backup))
 }
 
 /// Let a player attach to the bot, or stop letting them (one attached
@@ -65,8 +132,9 @@ pub fn attach_allow(
     if players.is_empty() {
         return Err("that would leave nobody able to join");
     }
-    inner.station.attach_allow = Some(players.clone());
-    save_station(state, inner)?;
+    let mut next = inner.station.clone();
+    next.attach_allow = Some(players.clone());
+    commit(state, inner, next)?;
     handle.set_allow(players.iter().copied());
     println!(
         "attach list: {} {player}",
@@ -91,14 +159,17 @@ pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(),
         ["range", r] => {
             next.killaura_range = Some(r.parse().map_err(|_| "range is a number of blocks")?);
         }
-        ["mobs", list @ ..] if !list.is_empty() => {
-            next.killaura_mobs = Some(
-                list.join(",")
-                    .split(',')
-                    .map(|m| m.trim().to_owned())
-                    .filter(|m| !m.is_empty())
-                    .collect(),
-            );
+        ["mobs", list @ ..] => {
+            let mobs: Vec<String> = list
+                .join(",")
+                .split(',')
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if mobs.is_empty() {
+                return Err("name the mobs: mobs zombie,hostile".into());
+            }
+            next.killaura_mobs = Some(mobs);
         }
         _ => return Err("use on, off, range <blocks>, mobs <id,...> or tps on|off".into()),
     }
@@ -111,9 +182,10 @@ pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(),
     }
     k.tps_adapt = next.killaura_tps.unwrap_or(k.tps_adapt);
     k.check()?;
-    inner.station = next;
-    save_station(state, inner).map_err(str::to_owned)?;
+    commit(state, inner, next).map_err(str::to_owned)?;
     inner.auto_kill = k;
+    // a mob aimed at may not be a target any more
+    inner.attack = Default::default();
     Ok(())
 }
 

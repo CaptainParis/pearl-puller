@@ -411,7 +411,7 @@ impl api::Backend for BotApi {
     /// The console's line goes out through the outbox like every other
     /// line of the bot's: at once if nothing was said in the last second,
     /// else in its turn (or after the detach, while a person is attached).
-    fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str> {
+    fn set_base_name(&self, text: &str) -> Result<Option<String>, api::BaseNameError> {
         let mut inner = self.state.inner.lock();
         crate::set_base_name(&self.state, &mut inner, text)
     }
