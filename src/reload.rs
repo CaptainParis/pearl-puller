@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{State, settings};
 
 /// How often the file's modification time is looked at.
-const EVERY: Duration = Duration::from_secs(3);
+const EVERY: Duration = Duration::from_secs(10);
 
 /// Top-level keys only read at startup.
 const AT_START: &[&str] = &[

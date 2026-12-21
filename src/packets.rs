@@ -119,16 +119,37 @@ impl EventFilter {
 /// Whether the server's queue texts are read (the tab list header and the
 /// action bar): set by the config, so a switch applies at once.
 #[derive(Clone, Default)]
-pub struct TextFilter(Arc<AtomicBool>);
+pub struct TextFilter(Arc<AtomicBool>, Arc<AtomicBool>);
 
 impl TextFilter {
     pub fn set(&self, on: bool) {
         self.0.store(on, Ordering::SeqCst);
     }
 
-    pub fn get(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+    /// Hold the texts back though they are wanted: the bot is in the game
+    /// for good and nothing reads a queue any more (see [`texts_quiet`]).
+    pub fn set_quiet(&self, quiet: bool) {
+        self.1.store(quiet, Ordering::SeqCst);
     }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst) && !self.1.load(Ordering::SeqCst)
+    }
+}
+
+/// How long the bot is in the game before its queue texts stop.
+pub const TEXTS_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the queue texts are held back: the bot has been in the game
+/// (online, in no queue) since `in_game_since` for [`TEXTS_GRACE`], and
+/// nothing configured (`needed_in_game`) reads the queue in the game.
+pub fn texts_quiet(
+    in_game_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+    needed_in_game: bool,
+) -> bool {
+    !needed_in_game
+        && in_game_since.is_some_and(|t| now.saturating_duration_since(t) >= TEXTS_GRACE)
 }
 
 /// What the tap passes on beyond the always-read packets.
@@ -553,6 +574,13 @@ mod tests {
             rx.try_recv().as_deref(),
             Ok(ClientboundGamePacket::SetActionBarText(_))
         ));
+        // in the game for good: held back, and back on at the next login
+        texts.set_quiet(true);
+        send(&mut app, vec![action_bar()]);
+        assert!(rx.try_recv().is_err());
+        texts.set_quiet(false);
+        send(&mut app, vec![action_bar()]);
+        assert!(rx.try_recv().is_ok());
         texts.set(false);
 
         // thunder always passes, pops only when the autolog wants them
@@ -592,5 +620,19 @@ mod tests {
             Ok(ClientboundGamePacket::RemoveEntities(_))
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn texts_stop_after_the_grace_in_the_game_unless_needed() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let after = |s| t0 + Duration::from_secs(s);
+        assert!(!texts_quiet(None, after(999), false), "not in the game");
+        assert!(!texts_quiet(Some(t0), after(29), false), "the grace");
+        assert!(texts_quiet(Some(t0), after(30), false));
+        assert!(
+            !texts_quiet(Some(t0), after(999), true),
+            "something reads it"
+        );
     }
 }

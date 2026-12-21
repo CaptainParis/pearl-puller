@@ -377,12 +377,12 @@ pub async fn head_icon(skin_url: Option<String>) -> String {
 const MAX_SKIN: usize = 256 * 1024;
 
 async fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
+    let mut r = crate::webhook::http_client()
+        .get(url)
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let mut r = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !r.status().is_success() {
         return Err(format!("HTTP {}", r.status()));
     }

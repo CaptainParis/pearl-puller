@@ -11,9 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 # No default features: `packet-event` (an event and a task for every packet
-# from the server) is left out, and src/packets.rs reads the few packets the
-# bot needs in the ECS. Dripleaf's azalea-attach still turns the feature on
-# for the whole build (as of da2eb70e), so the saving comes once it stops.
+# from the server) stays off, and src/packets.rs reads the few packets the
+# bot needs in the ECS.
 azalea = { git = "https://github.com/CaptainParis/dripleaf", branch = "main", default-features = false, features = ["log", "serde", "online-mode"] }
 azalea-attach = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }
 azalea-inventory = { git = "https://github.com/CaptainParis/dripleaf", branch = "main" }

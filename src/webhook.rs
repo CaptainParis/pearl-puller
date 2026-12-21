@@ -21,6 +21,19 @@ use uuid::Uuid;
 const QUEUE: usize = 64;
 /// Per request, connecting included.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The one HTTP client of the bot (a clone shares its connections and TLS
+/// setup). It follows no redirects; each request sets its own timeout.
+pub fn http_client() -> reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("an HTTP client with these settings always builds")
+    });
+    CLIENT.clone()
+}
 /// Tries per event (the first send and the retries).
 const TRIES: u32 = 3;
 /// The longest a rate limit (429) may make us wait before a retry.
@@ -596,11 +609,7 @@ impl Webhooks {
         if configs.is_empty() {
             return std::sync::Arc::new([]);
         }
-        let client = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("an HTTP client with these settings always builds");
+        let client = http_client();
         let hooks = configs
             .iter()
             .enumerate()
@@ -662,6 +671,7 @@ async fn deliver(
             let wait = match client
                 .post(&cfg.url)
                 .header("content-type", "application/json")
+                .timeout(TIMEOUT)
                 .body(bytes.clone())
                 .send()
                 .await

@@ -3,7 +3,10 @@
 //! sees: a glowing outline and a floating label on every chamber (whose it
 //! is and its label), where the bot stands, and the resupply barrel.
 
-use std::hash::{Hash, Hasher};
+use std::{
+    collections::HashSet,
+    hash::{Hash, Hasher},
+};
 
 use azalea::{
     BlockPos, Client, FormattedText, Vec3,
@@ -1188,13 +1191,18 @@ pub fn remember_trapdoors(inner: &mut Inner) {
         registry,
         ..
     } = inner;
+    let mut known: usize = known_trapdoors.values().map(HashSet::len).sum();
     for c in &registry.chambers {
-        if known_trapdoors.len() >= KNOWN_TRAPDOORS_CAP {
+        if known >= KNOWN_TRAPDOORS_CAP {
             break;
         }
-        let key = (c.dimension().to_owned(), c.trapdoor);
-        if !known_trapdoors.contains(&key) {
-            known_trapdoors.insert(key);
+        // looked up by &str: nothing is allocated for one that is known
+        match known_trapdoors.get_mut(c.dimension()) {
+            Some(set) => known += usize::from(set.insert(c.trapdoor)),
+            None => {
+                known_trapdoors.insert(c.dimension().to_owned(), HashSet::from([c.trapdoor]));
+                known += 1;
+            }
         }
     }
 }
@@ -1272,6 +1280,15 @@ fn claim_owner(state: &State, inner: &mut Inner, pilot: Uuid) {
     }
 }
 
+/// How far from the bot a mark is drawn: what the client can see.
+pub const VIEW_BLOCKS: f64 = 96.0;
+
+/// Whether `pos` is in the client's view from `me` (anywhere if the bot's
+/// position isn't known).
+pub fn in_view(me: Option<Vec3>, pos: BlockPos) -> bool {
+    me.is_none_or(|me| me.distance_squared_to(pos.center()) <= VIEW_BLOCKS * VIEW_BLOCKS)
+}
+
 /// What the overlay marks in the bot's current world.
 fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
     // no world known (a world change under way): nothing
@@ -1286,11 +1303,12 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
             .and_then(|w| w.read().get_block_state(pos))
             .unwrap_or_default()
     };
+    let me = bot.position().ok();
     let mut marks: Vec<Mark> = inner
         .registry
         .chambers
         .iter()
-        .filter(|c| c.in_dimension(dim))
+        .filter(|c| c.in_dimension(dim) && in_view(me, c.trapdoor))
         .map(|c| Mark {
             pos: c.trapdoor,
             block: block_at(c.trapdoor),
@@ -1303,8 +1321,12 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
         })
         .collect();
     // chambers whose pearl is gone: still a trapdoor, nobody's
-    for (d, pos) in &inner.known_trapdoors {
-        if dim.is_some_and(|dim| dim != d) {
+    for (d, pos) in inner
+        .known_trapdoors
+        .iter()
+        .flat_map(|(d, set)| set.iter().map(move |p| (d, p)))
+    {
+        if dim.is_some_and(|dim| dim != d) || !in_view(me, *pos) {
             continue;
         }
         let block = block_at(*pos);
@@ -2291,6 +2313,56 @@ mod tests {
             color: 0x55FFFF,
             pad: false,
         }
+    }
+
+    #[test]
+    fn only_marks_in_view_are_drawn_and_nothing_is_resent() {
+        let me = Some(Vec3::new(0.0, -50.0, 0.0));
+        let all: Vec<i32> = (0..300).map(|i| i * 4).collect();
+        let near: Vec<Mark> = all
+            .iter()
+            .filter(|x| in_view(me, BlockPos::new(**x, -50, 0)))
+            .map(|x| mark(*x))
+            .collect();
+        // 0..=92 every 4 blocks (a block's centre is half a block further)
+        assert_eq!(near.len(), 24);
+        assert!(in_view(None, BlockPos::new(5000, 0, 0)), "no position: all");
+        let mut o = Overlay::default();
+        o.new_pilot(1);
+        assert_eq!(o.update(&near).len(), 24 * 4);
+        assert!(o.update(&near).is_empty(), "unchanged: nothing sent");
+        let mut o = Overlay::default();
+        o.new_pilot(1);
+        let everything: Vec<Mark> = all.iter().map(|x| mark(*x)).collect();
+        assert_eq!(o.update(&everything).len(), 300 * 4);
+    }
+
+    #[test]
+    fn remembering_trapdoors_keeps_each_once_per_dimension() {
+        let mut inner = Inner::default();
+        let chamber = |x: i32, dim: Option<&str>| crate::registry::Chamber {
+            pos: BlockPos::new(x, 0, 0),
+            trapdoor: BlockPos::new(x, 1, 0),
+            owner: Uuid::from_u128(1),
+            pearl_uuid: Uuid::from_u128(u128::from(x as u32) * 10 + u128::from(dim.is_some())),
+            label: None,
+            owner_name: None,
+            seen_at: 0,
+            dimension: dim.map(str::to_owned),
+            removed_at: None,
+        };
+        for c in [
+            chamber(1, None),
+            chamber(2, None),
+            chamber(1, Some("minecraft:the_nether")),
+        ] {
+            inner.registry.upsert(c);
+        }
+        remember_trapdoors(&mut inner);
+        remember_trapdoors(&mut inner);
+        let total: usize = inner.known_trapdoors.values().map(HashSet::len).sum();
+        assert_eq!(total, 3);
+        assert_eq!(inner.known_trapdoors.len(), 2);
     }
 
     /// A new world shows the overlay again, still on or off as it was.

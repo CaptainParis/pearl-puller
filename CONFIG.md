@@ -6,7 +6,7 @@ Config file and chat settings for [pearl_puller](README.md).
 
 A JSON file, every field optional. Nothing in it has to be edited by hand: an owner changes
 it all in game (see [README](README.md#owners)), and what they change is kept in `station.json`
-and wins over this file. The bot reads it again a few seconds after it changes,
+and wins over this file. The bot reads it again within about 10 seconds after it changes,
 no restart needed: `server`, `account`, `auth`, `auth_cache`, `api`, `chambers_file` and
 `attach` (except `attach.commands`, `attach.chat_prefix`, `attach.allow` and
 `attach.spectator_allow`) keep their running

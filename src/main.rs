@@ -366,7 +366,7 @@ struct Inner {
     overlay: pilot::Overlay,
     /// Every chamber trapdoor seen this run (with its dimension), so the
     /// overlay can show the ones emptied before the attach.
-    known_trapdoors: HashSet<(String, BlockPos)>,
+    known_trapdoors: HashMap<String, HashSet<BlockPos>>,
     /// The admin's changes, kept in `station.json` (see [`station`]).
     station: station::Station,
     /// `load <base name>` pulls the sender's nearest chamber.
@@ -418,6 +418,9 @@ struct Inner {
     chat: chat::ChatConfig,
     /// Online time and queue, for the attach listener's server list.
     session: server_list::Session,
+    /// Since when the bot has been in the game without a break (for the
+    /// queue texts, see [`packets::texts_quiet`]).
+    game_since: Option<std::time::Instant>,
     /// The last chat lines (line number, unix time, text), for the admin
     /// console.
     chat_log: std::collections::VecDeque<(u64, u64, String)>,
@@ -1111,6 +1114,8 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.username = Some(name.clone());
             inner.online_since = Some(unix_now());
             inner.session.logged_in(now);
+            inner.game_since = None;
+            state.texts.set_quiet(false);
             // players the packets showed before this event are listed
             inner.reseed = true;
             inner.session_id += 1;
@@ -1147,6 +1152,8 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.stalk.reset();
                 inner.connect_tasks = false;
                 inner.session.disconnected();
+                inner.game_since = None;
+                state.texts.set_quiet(false);
                 // the weather and a pop are the old session's
                 inner.autolog.new_world();
                 drop_stale_on_disconnect(&state.hooks, &mut inner);
@@ -1265,6 +1272,13 @@ fn is_server_line(chat: &ChatPacket, text: &str) -> Option<Option<u32>> {
     (chat.split_sender_and_content().0.is_none()).then_some(position)
 }
 
+/// Whether the world `id` is the dimension written as `text`
+/// (`minecraft:overworld`, or without the namespace).
+fn same_dimension(id: &azalea::registry::identifier::Identifier, text: &str) -> bool {
+    let (namespace, path) = text.split_once(':').unwrap_or(("minecraft", text));
+    id.namespace() == namespace && id.path() == path
+}
+
 /// The listener's server list text: name, online time, queue (as
 /// `attach.server_list` words it).
 fn update_server_list(bot: &Client, state: &State, inner: &mut Inner) {
@@ -1273,15 +1287,26 @@ fn update_server_list(bot: &Client, state: &State, inner: &mut Inner) {
     };
     let phase = inner.session.phase(std::time::Instant::now());
     let pilot = handle.attached().map(|a| a.name);
-    // called every second: only a MOTD that reads differently is written
-    let name = inner.username.clone().unwrap_or_else(|| bot.username());
-    let shown = (phase.shown(), name, pilot);
-    if inner.motd.as_ref() == Some(&shown) {
+    // called every second: only a MOTD that reads differently is written,
+    // and the check allocates nothing unless the bot has no name yet
+    let fallback;
+    let name = match inner.username.as_deref() {
+        Some(n) => n,
+        None => {
+            fallback = bot.username();
+            &fallback
+        }
+    };
+    let shown = phase.shown();
+    if let Some((s, n, p)) = &inner.motd
+        && *s == shown
+        && n == name
+        && *p == pilot
+    {
         return;
     }
-    let (_, name, pilot) = &shown;
     handle.set_motd(Some(cfg.server_list.motd(&phase, name, pilot.as_deref())));
-    inner.motd = Some(shown);
+    inner.motd = Some((shown, name.to_owned(), pilot));
 }
 
 /// Set the listener's icon if it isn't set yet: at the first spawn, then
@@ -1416,6 +1441,8 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         state.pearls.set_live(false);
         inner.forget_players();
         inner.session.leave_queue();
+        inner.game_since = None;
+        state.texts.set_quiet(false);
         state.players.set_live(false);
         inner.world_since = tick;
         inner.autolog.new_world();
@@ -1652,6 +1679,16 @@ fn watch_tick(bot: &Client, state: &State, inner: &mut Inner) {
     let cfg = state.cfg();
     let now = std::time::Instant::now();
     let phase = inner.session.phase(now);
+    if inner.session.in_game(now) {
+        inner.game_since.get_or_insert(now);
+    } else {
+        inner.game_since = None;
+    }
+    state.texts.set_quiet(packets::texts_quiet(
+        inner.game_since,
+        now,
+        cfg.reads_queue_in_game(),
+    ));
     let (queue, online) = match phase {
         server_list::Phase::Queue { position, .. } => (Some(position), None),
         server_list::Phase::Game { online } => (None, Some(online)),
@@ -1773,9 +1810,17 @@ fn on_tick(bot: &Client, state: &State) {
         let eligible = tick >= inner.world_since + SWEEP_AFTER_WORLD_TICKS;
         // nothing on file in this world: nothing to sweep, no locks taken
         let dimension = eligible
-            .then(|| bot.world_name().ok().map(|w| w.to_string()))
-            .flatten()
-            .filter(|dim| inner.registry.has_any_in(dim));
+            .then(|| {
+                // compared in place: the name is only copied when needed
+                let world = bot.component::<azalea::world::WorldName>().ok()?;
+                inner
+                    .registry
+                    .chambers
+                    .iter()
+                    .any(|c| same_dimension(&world.0, c.dimension()))
+                    .then(|| world.to_string())
+            })
+            .flatten();
         let mut pending_owners: Vec<Uuid> = Vec::new();
         if let Some(dim) = dimension.as_deref() {
             for c in &inner.registry.chambers {

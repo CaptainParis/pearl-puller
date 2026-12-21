@@ -6,8 +6,11 @@ you teleport back to it from anywhere.
 Built on [Dripleaf](https://github.com/CaptainParis/dripleaf).
 
 ```sh
-cargo run --release -- config.json
+cargo run --profile dist -- config.json
 ```
+
+Build the bot you deploy with `cargo build --profile dist --locked` (what the release
+workflow builds: fat LTO, stripped). `--release` is for development and tests.
 
 ## Using it
 

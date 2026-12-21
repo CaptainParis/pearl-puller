@@ -1731,3 +1731,22 @@ fn the_start_delay_is_fixed_per_account_and_spread() {
     sorted.dedup();
     assert_eq!(sorted.len(), 8, "{delays:?}");
 }
+
+#[test]
+fn a_world_is_compared_with_a_dimension_text_in_place() {
+    let id = azalea::registry::identifier::Identifier::new("minecraft:the_nether");
+    assert!(same_dimension(&id, "minecraft:the_nether"));
+    assert!(same_dimension(&id, "the_nether"));
+    assert!(!same_dimension(&id, "minecraft:overworld"));
+    assert!(!same_dimension(&id, "other:the_nether"));
+}
+
+#[test]
+fn only_some_settings_read_the_queue_in_the_game() {
+    let reads = |j: &str| Config::parse(j).unwrap().reads_queue_in_game();
+    assert!(!reads("{}"));
+    assert!(!reads(r#"{"attach": {"bind": "127.0.0.1:25570"}}"#));
+    assert!(reads(r#"{"queue_warning": [10]}"#));
+    assert!(reads(r#"{"stalk": ["Steve"]}"#));
+    assert!(reads(r#"{"session_limit": {"minutes": 60}}"#));
+}

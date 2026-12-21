@@ -142,6 +142,15 @@ impl Config {
         self.auto_disconnect.watches_pops() || self.totem.watches_pops()
     }
 
+    /// Whether the queue's texts are still wanted once the bot is in the
+    /// game: what acts on a queue position or the tab list over time.
+    pub fn reads_queue_in_game(&self) -> bool {
+        !self.queue_warning.is_empty()
+            || !self.stalk.is_empty()
+            || !self.tasks.is_empty()
+            || self.session_limit.minutes > 0
+    }
+
     pub fn reads_queue(&self) -> bool {
         self.attach.is_some()
             || self.api.enabled
