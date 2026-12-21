@@ -361,7 +361,10 @@ mod tests {
         let mut m = Messages::default();
         assert_eq!(m.forgot(Some("base")), "forgot chamber base");
         assert_eq!(m.forgot(None), "forgot chamber", "no space at the end");
-        assert_eq!(m.pearl_gone(Some("base")), "your pearl (base) is gone, throw a new one");
+        assert_eq!(
+            m.pearl_gone(Some("base")),
+            "your pearl (base) is gone, throw a new one"
+        );
         assert_eq!(m.pearl_gone(None), "your pearl is gone, throw a new one");
         m.forgot = s("forgot {label} at {pos} for good");
         assert_eq!(m.forgot(Some("x")), "forgot x at  for good");

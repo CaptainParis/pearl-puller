@@ -1,8 +1,7 @@
 //! For the person attached to the bot: `/pp` commands (answered in their
 //! chat, never sent to the server) and an overlay that only their client
 //! sees: a glowing outline and a floating label on every chamber (whose it
-//! is, its label, how old the pearl is), where the bot stands, and the
-//! resupply barrel.
+//! is and its label), where the bot stands, and the resupply barrel.
 
 use std::hash::{Hash, Hasher};
 
@@ -27,8 +26,8 @@ use crate::{Inner, State, server_list, supplies, unix_now};
 /// The command word: `/pp status`.
 pub const PREFIX: &str = "pp";
 
-/// Overlay entity ids: far above anything a server hands out.
-const FIRST_ID: i32 = 0x7EAD_0000;
+/// Overlay entity ids: negative, where servers hand out none.
+const FIRST_ID: i32 = -0x7EAD_0000;
 
 /// Chamber marks shown at most (the nearest). Each is four packets and the
 /// attach queue keeps 4096.
@@ -107,7 +106,10 @@ pub struct Overlay {
     /// The attach it was built for (the attach's start time).
     pub attach_since: Option<u64>,
     pub enabled: bool,
-    ids: Vec<i32>,
+    /// Ids handed out since the pilot came: `FIRST_ID..FIRST_ID + high`.
+    high: i32,
+    /// Some of them may be on the pilot's screen.
+    maybe_shown: bool,
     shown: Option<u64>,
 }
 
@@ -126,9 +128,9 @@ impl Overlay {
     }
 
     /// The pilot's client got a new world (a respawn or a dimension
-    /// change): nothing of the overlay is shown any more; on or off stays.
+    /// change): draw again; on or off stays. The removal still goes out:
+    /// a redraw may have reached the new world before this was known.
     pub fn new_view(&mut self) {
-        self.ids.clear();
         self.shown = None;
     }
 
@@ -144,25 +146,30 @@ impl Overlay {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if !self.ids.is_empty() {
+        // every id ever used: each update stands alone, so a dropped one
+        // leaves nothing behind
+        if self.maybe_shown {
             out.push(ClientboundGamePacket::RemoveEntities(
                 ClientboundRemoveEntities {
-                    entity_ids: self.ids.drain(..).map(MinecraftEntityId).collect(),
+                    entity_ids: (0..self.high)
+                        .map(|i| MinecraftEntityId(FIRST_ID + i))
+                        .collect(),
                 },
             ));
+            self.maybe_shown = false;
         }
         if want.is_some() {
             let mut next = FIRST_ID;
             for m in marks {
                 out.extend(outline_packets(next, m));
-                self.ids.push(next);
                 next += 1;
                 if !m.label.is_empty() {
                     out.extend(label_packets(next, m));
-                    self.ids.push(next);
                     next += 1;
                 }
             }
+            self.high = self.high.max(next - FIRST_ID);
+            self.maybe_shown = next > FIRST_ID;
         }
         self.shown = want;
         out
@@ -172,7 +179,7 @@ impl Overlay {
 fn add(id: i32, kind: EntityKind, position: Vec3) -> ClientboundGamePacket {
     ClientboundGamePacket::AddEntity(ClientboundAddEntity {
         id: MinecraftEntityId(id),
-        uuid: Uuid::from_u128(0x7EAD_0000_0000_0000_0000_0000_0000_0000 | id as u128),
+        uuid: Uuid::from_u128(0x7EAD_0000_0000_0000_0000_0000_0000_0000 | u128::from(id as u32)),
         entity_type: kind,
         position,
         x_rot: 0,
@@ -306,15 +313,15 @@ fn owner_name(bot: &Client, c: &crate::registry::Chamber) -> String {
 /// Every chamber trapdoor seen this run (and its dimension), so the overlay
 /// can show the ones emptied before the attach. Called from the tick.
 pub fn remember_trapdoors(inner: &mut Inner) {
-    if inner.known_trapdoors.len() >= KNOWN_TRAPDOORS_CAP {
-        return;
-    }
     let Inner {
         known_trapdoors,
         registry,
         ..
     } = inner;
     for c in &registry.chambers {
+        if known_trapdoors.len() >= KNOWN_TRAPDOORS_CAP {
+            break;
+        }
         let key = (c.dimension().to_owned(), c.trapdoor);
         if !known_trapdoors.contains(&key) {
             known_trapdoors.insert(key);
@@ -341,6 +348,10 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
         handle.notice("§b[pp] §7/pp help");
     }
     for command in handle.take_commands() {
+        if parse(&command) == Command::Leave {
+            handle.detach();
+            return;
+        }
         for line in answer(bot, state, inner, &command) {
             handle.notice(line);
         }
@@ -349,15 +360,17 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
         return;
     }
     let marks = marks(bot, state, inner);
-    for packet in inner.overlay.update(&marks) {
-        handle.send_to_client([packet]);
-    }
+    // one batch: the attach keeps or drops it whole
+    handle.send_to_client(inner.overlay.update(&marks));
 }
 
 /// What the overlay marks in the bot's current world.
 fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
-    let dimension = bot.world_name().ok().map(|w| w.to_string());
-    let dim = dimension.as_deref();
+    // no world known (a world change under way): nothing
+    let Ok(dimension) = bot.world_name().map(|w| w.to_string()) else {
+        return Vec::new();
+    };
+    let dim = Some(dimension.as_str());
     let world = bot.world().ok();
     let block_at = |pos: BlockPos| {
         world
@@ -400,11 +413,11 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
             });
         }
     }
-    if marks.len() > MAX_MARKS
-        && let Ok(me) = bot.position()
-    {
-        let far = |m: &Mark| me.distance_squared_to(m.pos.center()) as i64;
-        marks.select_nth_unstable_by_key(MAX_MARKS, far);
+    if marks.len() > MAX_MARKS {
+        if let Ok(me) = bot.position() {
+            let far = |m: &Mark| me.distance_squared_to(m.pos.center()) as i64;
+            marks.select_nth_unstable_by_key(MAX_MARKS, far);
+        }
         marks.truncate(MAX_MARKS);
     }
     marks.sort_by_key(|m| (m.pos.x, m.pos.y, m.pos.z));
@@ -421,7 +434,14 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
             pad: true,
         });
     }
-    if let Some(barrel) = state.cfg.supplies.barrel {
+    // the barrel is where home is
+    let home_dim = inner
+        .home
+        .as_ref()
+        .map_or(crate::registry::DEFAULT_DIMENSION, |h| h.dimension.as_str());
+    if let Some(barrel) = state.cfg.supplies.barrel
+        && home_dim == dimension
+    {
         marks.push(Mark {
             pos: barrel,
             block: block_at(barrel),
@@ -505,13 +525,16 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 return vec!["§b[pp] §fqueue empty".to_owned()];
             }
             let mut lines = vec!["§b[pp] §fqueue (runs when you leave):".to_owned()];
-            for (i, job) in inner.queue.jobs().enumerate() {
+            for (i, job) in inner.queue.jobs().enumerate().take(20) {
                 lines.push(format!(
                     "§f{}. §b{} §7at §f{}",
                     i + 1,
                     job.player,
                     job.trapdoor
                 ));
+            }
+            if inner.queue.len() > 20 {
+                lines.push(format!("§7... and {} more", inner.queue.len() - 20));
             }
             lines
         }
@@ -528,8 +551,6 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         }
         C::Leave => {
             if let Some(handle) = &state.attach {
-                // said before the detach, or the pilot never sees it
-                handle.notice("§b[pp] §fdisconnecting");
                 handle.detach();
             }
             Vec::new()
@@ -581,7 +602,7 @@ mod tests {
         assert_eq!(o.update(&[mark(8)]).len(), 4);
         o.new_view();
         let again = o.update(&[mark(8)]);
-        assert_eq!(again.len(), 4, "no removal of the old world's ids");
+        assert_eq!(again.len(), 5, "the removal goes out anyway");
         assert!(o.enabled);
         o.enabled = false;
         o.new_view();
@@ -610,6 +631,11 @@ mod tests {
         bare.label.clear();
         o.enabled = true;
         assert_eq!(o.update(&[bare]).len(), 2);
+        // a later removal covers every id used, not just the last draw's
+        let ClientboundGamePacket::RemoveEntities(r) = &o.update(&[mark(8)])[0] else {
+            panic!()
+        };
+        assert_eq!(r.entity_ids.len(), 4);
         // every packet encodes
         for p in first {
             let mut buf = Vec::new();

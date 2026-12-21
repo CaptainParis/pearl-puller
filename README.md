@@ -109,7 +109,7 @@ server (a typo like `/ppp` does go to the server).
 
 | command | |
 |---|---|
-| `/pp status` | time online, queue position, pulls done and failed, who's waiting, chambers, pearls, food, health |
+| `/pp status` | time online, queue position, pulls done and failed, how many are waiting, chambers, pearls, food, health |
 | `/pp chambers` | every chamber: owner (the name saved with it), label, trapdoor, how old the pearl is |
 | `/pp pulls` | who's waiting for a pull (pulls run when you leave) |
 | `/pp esp [on\|off]` | the overlay (below) |

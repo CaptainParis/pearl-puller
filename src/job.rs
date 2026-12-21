@@ -5,8 +5,8 @@ use azalea::{BlockPos, prelude::*};
 use tokio::time::Instant;
 
 use super::{
-    BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, PULL_LOCKOUT, State, announce, attach_active, attach_started,
-    job_queued, record_outcome, tell_prio, unix_now,
+    BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, PULL_LOCKOUT, State, announce, attach_active,
+    attach_started, job_queued, record_outcome, tell_prio, unix_now,
 };
 use crate::pull::Outcome;
 use crate::request::Job;
@@ -70,7 +70,15 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
-        finish(&bot, &state, &mut inner, attached, &job, (outcome, arrived), dimension.as_deref());
+        finish(
+            &bot,
+            &state,
+            &mut inner,
+            attached,
+            &job,
+            (outcome, arrived),
+            dimension.as_deref(),
+        );
         if outcome == Outcome::Pulled {
             inner.last_done.retain(|_, t| t.elapsed() < PULL_LOCKOUT);
             inner.last_done.insert(job.uuid, std::time::Instant::now());

@@ -496,10 +496,17 @@ impl Outbox {
     }
 
     /// [`Self::send`] with a priority for when the queue is full.
-    pub fn send_prio(&mut self, attached: bool, tick: u64, line: String, prio: u8) -> Option<String> {
+    pub fn send_prio(
+        &mut self,
+        attached: bool,
+        tick: u64,
+        line: String,
+        prio: u8,
+    ) -> Option<String> {
         self.new_dropped = false;
         let before = self.held.len();
-        self.held.retain(|(at, _, _)| tick.saturating_sub(*at) <= OUTBOX_TTL);
+        self.held
+            .retain(|(at, _, _)| tick.saturating_sub(*at) <= OUTBOX_TTL);
         self.dropped += (before - self.held.len()) as u64;
         if !attached && self.held.is_empty() && self.due(tick) {
             self.last_sent = Some(tick);
@@ -543,6 +550,7 @@ impl Outbox {
         self.last_sent = None;
     }
 
+    #[cfg(test)]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -569,7 +577,11 @@ mod tests {
         assert_eq!(o.dropped(), 3);
         assert_eq!(o.release(true, 100), None, "still attached");
         // after the detach, oldest first, one per gap
-        assert_eq!(o.release(false, 200), Some("m3".to_owned()), "the oldest went");
+        assert_eq!(
+            o.release(false, 200),
+            Some("m3".to_owned()),
+            "the oldest went"
+        );
         assert_eq!(o.release(false, 201), None);
         // a new reply queues behind the held ones
         assert_eq!(o.send(false, 201, "late".into()), None);
@@ -605,7 +617,10 @@ mod tests {
         }
         assert_eq!(out.len(), OUTBOX_CAP);
         assert_eq!(out[0], "m0");
-        assert!(out.iter().all(|l| l == "m0" || l.starts_with('o')), "{out:?}");
+        assert!(
+            out.iter().all(|l| l == "m0" || l.starts_with('o')),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -614,7 +629,10 @@ mod tests {
         for i in 0..OUTBOX_CAP {
             o.send_prio(true, 0, format!("o{i}"), PRIO_OUTCOME);
         }
-        assert_eq!(o.send_prio(true, OUTBOX_TTL + 1, "ack".into(), PRIO_ACK), None);
+        assert_eq!(
+            o.send_prio(true, OUTBOX_TTL + 1, "ack".into(), PRIO_ACK),
+            None
+        );
         assert!(!o.new_dropped(), "the stale ones went, not the new line");
         assert_eq!(o.release(false, OUTBOX_TTL + 2), Some("ack".to_owned()));
     }

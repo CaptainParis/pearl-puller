@@ -175,8 +175,13 @@ impl Registry {
             .position(|old| old.pearl_uuid == c.pearl_uuid && old.trapdoor != c.trapdoor)
         {
             let old = self.chambers.remove(i);
-            if c.label.is_none() && old.owner == c.owner {
-                c.label = old.label;
+            if old.owner == c.owner {
+                if c.label.is_none() {
+                    c.label = old.label;
+                }
+                if c.owner_name.is_none() {
+                    c.owner_name = old.owner_name;
+                }
             }
             self.dirty = true;
         }
@@ -204,6 +209,9 @@ impl Registry {
             Some(old) => {
                 if old.owner == c.owner {
                     c.label = old.label.take();
+                    if c.owner_name.is_none() {
+                        c.owner_name = old.owner_name.take();
+                    }
                 }
                 *old = c;
                 self.dirty = true;

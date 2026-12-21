@@ -93,8 +93,10 @@ pub trait Backend: Send + Sync {
 /// The admin console's text: 1 to 256 characters, no control characters.
 fn chat_text(body: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(body).ok()?.trim();
-    (!text.is_empty() && text.chars().count() <= 256 && !text.chars().any(|c| c.is_control() || c == '§'))
-        .then_some(text)
+    (!text.is_empty()
+        && text.chars().count() <= 256
+        && !text.chars().any(|c| c.is_control() || c == '§'))
+    .then_some(text)
 }
 
 pub struct Auth {

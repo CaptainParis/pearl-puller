@@ -83,11 +83,17 @@ fn a_public_pull_needs_a_chamber_name() {
     assert!(!public_pull_named(&r, me, Some("base"), (from, None)));
     r.chambers.push(chamber(0, None));
     assert!(!public_pull_named(&r, me, None, (from, None)), "bare load");
-    assert!(!public_pull_named(&r, me, Some("up"), (from, None)), "one unnamed chamber");
+    assert!(
+        !public_pull_named(&r, me, Some("up"), (from, None)),
+        "one unnamed chamber"
+    );
     r.chambers.push(chamber(4, Some("base")));
     assert!(!public_pull_named(&r, me, None, (from, None)));
     assert!(!public_pull_named(&r, me, Some("up"), (from, None)));
-    assert!(public_pull_named(&r, me, Some("Base"), (from, None)), "case-blind");
+    assert!(
+        public_pull_named(&r, me, Some("Base"), (from, None)),
+        "case-blind"
+    );
     // another player's names don't count
     let mut other = chamber(8, Some("stash"));
     other.owner = Uuid::from_u128(2);

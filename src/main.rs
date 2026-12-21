@@ -337,7 +337,13 @@ fn announce(bot: &Client, inner: &mut Inner, attached: bool, text: &str) {
 /// if a person is attached (the bot's own chat doesn't reach the server
 /// meanwhile). An empty `text` sends nothing.
 fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str, public: bool) {
-    tell_prio(bot, inner, attached, (player, text, public), request::PRIO_ACK);
+    tell_prio(
+        bot,
+        inner,
+        attached,
+        (player, text, public),
+        request::PRIO_ACK,
+    );
 }
 
 /// [`tell`] with an outbox priority.
@@ -995,7 +1001,15 @@ fn on_tick(bot: &Client, state: &State) {
                 let outcome = Outcome::Failed(pull::Reason::ran_out(standby));
                 println!("pull for {}: {outcome:?} (queued)", job.player);
                 let dimension = bot.world_name().ok().map(|w| w.to_string());
-                finish(bot, state, &mut inner, attached, &job, (outcome, true), dimension.as_deref());
+                finish(
+                    bot,
+                    state,
+                    &mut inner,
+                    attached,
+                    &job,
+                    (outcome, true),
+                    dimension.as_deref(),
+                );
             }
         }
         update_server_list(bot, state, &mut inner);
@@ -1357,7 +1371,9 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
         {
             // the chamber's owner is offline, so their pearl isn't loaded:
             // it is still theirs, and a pull would take both pearls
-            println!("a pearl of {owner} landed in an offline player's chamber at {trapdoor}: not saved");
+            println!(
+                "a pearl of {owner} landed in an offline player's chamber at {trapdoor}: not saved"
+            );
             inner.tracker.ignore(id);
         }
         Some(owner) => {
@@ -1487,7 +1503,13 @@ fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber
     }
     if let Some(name) = pull::name_of(bot, c.owner) {
         let attached = attach_active(bot, state);
-        tell_prio(bot, inner, attached, (&name, &text, false), request::PRIO_NORMAL);
+        tell_prio(
+            bot,
+            inner,
+            attached,
+            (&name, &text, false),
+            request::PRIO_NORMAL,
+        );
     }
     let (bot, state, owner, trapdoor) = (bot.clone(), state.clone(), c.owner, c.trapdoor);
     let session = inner.online_since;
@@ -1504,7 +1526,13 @@ fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber
             .iter()
             .any(|c| c.owner == owner && c.trapdoor == trapdoor);
         if inner.online_since.is_some() && inner.online_since == session && !refilled {
-            tell_prio(&bot, &mut inner, attached, (&name, &text, false), request::PRIO_NORMAL);
+            tell_prio(
+                &bot,
+                &mut inner,
+                attached,
+                (&name, &text, false),
+                request::PRIO_NORMAL,
+            );
         }
     });
 }
@@ -1686,7 +1714,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         && !public_pull_named(&inner.registry, uuid, label.as_deref(), (from, dim))
     {
         drop(inner);
-        log_ignored(&name, "a public pull needs the name of one of their chambers");
+        log_ignored(
+            &name,
+            "a public pull needs the name of one of their chambers",
+        );
         return;
     }
     if matches!(cmd, Command::Pull(_))
