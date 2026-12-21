@@ -481,6 +481,19 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
     }
 }
 
+/// A counted pop: what the admin is told, and the webhook events, for
+/// `left` totems after the pop.
+pub fn pop_alerts(opts: &crate::idle::TotemOptions, left: u32) -> Vec<Hook> {
+    let mut out = Vec::new();
+    if opts.pop_alert {
+        out.push(Hook::TotemPop { left });
+    }
+    if opts.no_totems_alert && left == 0 {
+        out.push(Hook::NoTotems);
+    }
+    out
+}
+
 /// Once per tick: health, thunder, a counted pop, strangers.
 pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     if inner.in_game() {
@@ -488,7 +501,26 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     }
     let cfg = state.cfg();
     let ad = &cfg.auto_disconnect;
+    // a pop is counted for the alerts too, whether or not the bot leaves
+    let mut left = None;
+    if inner.autolog.pop_at.is_some_and(|at| tick >= at) {
+        inner.autolog.pop_at = None;
+        let count = supplies::with_inventory(bot, totem_count);
+        println!("totem popped: {count} left");
+        for alert in pop_alerts(&cfg.totem, count) {
+            let text = match &alert {
+                Hook::NoTotems => "§c[pp] out of totems".to_owned(),
+                _ => format!("§c[pp] totem popped §7({count} left)"),
+            };
+            notify_pilot(state, &text);
+            state.hooks.send(alert);
+        }
+        left = Some(count);
+    }
     if !ad.enabled || inner.autolog.pending.is_some() {
+        if left.is_some() {
+            inner.autolog.pop_at = inner.autolog.recount_at(tick);
+        }
         return;
     }
     let known = inner.autolog.health_known;
@@ -497,11 +529,10 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         let dimension = bot.world_name().ok().map(|w| w.to_string());
         thundering(ad, inner.autolog.thundering, dimension.as_deref())
     });
-    if reason.is_none() && inner.autolog.pop_at.is_some_and(|at| tick >= at) {
-        inner.autolog.pop_at = None;
-        let left = supplies::with_inventory(bot, totem_count);
-        println!("totem popped: {left} left");
-        reason = few_totems(ad, left);
+    if reason.is_none()
+        && let Some(count) = left
+    {
+        reason = few_totems(ad, count);
         if reason.is_none() {
             // a second pop's update may still be on its way
             inner.autolog.pop_at = inner.autolog.recount_at(tick);
@@ -815,5 +846,33 @@ mod tests {
             "\"never\""
         );
         assert_eq!(serde_json::to_string(&Reconnect::After(5)).unwrap(), "5");
+    }
+
+    #[test]
+    fn pops_are_told_by_their_switches() {
+        use crate::idle::TotemOptions;
+        let off = TotemOptions::default();
+        assert!(pop_alerts(&off, 0).is_empty(), "silent by default");
+        let pop = TotemOptions {
+            pop_alert: true,
+            ..off.clone()
+        };
+        assert_eq!(pop_alerts(&pop, 2), [Hook::TotemPop { left: 2 }]);
+        assert_eq!(pop_alerts(&pop, 0), [Hook::TotemPop { left: 0 }]);
+        let none = TotemOptions {
+            no_totems_alert: true,
+            ..off.clone()
+        };
+        assert!(pop_alerts(&none, 1).is_empty(), "some left");
+        assert_eq!(pop_alerts(&none, 0), [Hook::NoTotems]);
+        let both = TotemOptions {
+            pop_alert: true,
+            no_totems_alert: true,
+            health: 0,
+        };
+        assert_eq!(
+            pop_alerts(&both, 0),
+            [Hook::TotemPop { left: 0 }, Hook::NoTotems]
+        );
     }
 }

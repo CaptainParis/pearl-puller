@@ -27,18 +27,25 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   "chambers_file": "chambers.json",
   "drop_pearls": 1,
   "pearl_limit": 10,
-  "anti_afk": { "enabled": true, "every_s": 60 },
+  "anti_afk": { "enabled": true, "swing": true, "every_s": 60, "rotate": false, "walk": false, "jump": false, "sneak": false },
   "auto_look": { "enabled": true, "range": 12.0 },
   "auto_totem": true,
+  "totem": { "health": 0, "pop_alert": false, "no_totems_alert": false },
+  "auto_armor": false,
+  "auto_respawn": { "enabled": true, "delay_ms": 0 },
+  "auto_reconnect": { "delay_s": 5, "max_attempts": 0 },
+  "notify": { "events": [] },
   "friends": [],
   "auto_disconnect": { "enabled": false, "health": true, "health_below": 6, "totem_pop": false, "min_totems": 1, "unknown_player": true, "thunder": true, "while_attached": false, "reconnect": 300 },
   "visual_range": { "enabled": false, "enter": true, "leave": true, "ignore": [], "ignore_chamber_owners": true, "cooldown_s": 60 },
-  "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true },
+  "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true, "target_players": false },
   "supplies": {
     "barrel": [104, 64, -20],
     "keep_pearls": 16,
     "keep_food": 16,
     "eat_below": 14,
+    "eat_health": 0,
+    "food_mode": "all",
     "restock_every_s": 60
   },
   "api": {
@@ -143,10 +150,22 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
     doubles the wait, up to 1 hour; a good trip resets it. A trip that an attach or a pull
     cut short isn't counted, and the bot goes again within 30 s.
   - `eat_below` (0 to 20): the bot eats when its food bar is below this. 0 never eats. It
-    eats anything with food value except chorus fruit, rotten flesh, spider eyes, poisonous
-    potatoes, pufferfish, suspicious stew and golden apples. It never uses the food on the
+    eats anything with food value except chorus fruit, golden apples and the unsafe foods
+    (see `unsafe_food`). It never uses the food on the
     block it looks at (after a pull, that is your trapdoor). If the food bar doesn't go up
     within 8 s, it lets the food go and tries again after 10 s, doubling up to 5 minutes.
+    Shortcut: `/pp autoeat` (`eat`); `/pp help autoeat` lists the options below.
+  - `eat_health` (0 to 20 half hearts, default 0 = off): also eat when health is below this,
+    if the food bar isn't full (a full bar can't eat).
+  - `eat_warning` (off): when the bot should eat and has nothing it may eat, log it, tell
+    the attached player and send the webhook event `no_food`, at most every 10 minutes.
+  - `unsafe_food` (off): also eat rotten flesh, spider eyes, poisonous potatoes, pufferfish,
+    raw chicken and suspicious stew. Chorus fruit and golden apples are never eaten, except
+    a golden apple named in a whitelist.
+  - `food_mode` (`all`) and `food_list` (item ids like `"cooked_beef"`, the `minecraft:`
+    prefix optional): `whitelist` eats only the listed items (and those even if unsafe),
+    `blacklist` everything but them. The same rule picks what is taken from the barrel. An
+    unknown id stops the bot at startup (or refuses the setting).
 
   Restocking and eating happen only while no pull is queued or running and nobody is
   attached. An attach or a new pull stops a trip or a meal where it is. On a Hard server
@@ -162,8 +181,17 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
 - `anti_afk`, `auto_look`, `auto_kill`: what the bot does while nothing is queued or running
   and nobody is attached. Once a minute it also walks back home if it is more than `reach`
   (and at most 100 blocks) away.
-  - `anti_afk`: swings its arm about every `every_s` seconds (at least 1; give or take a
-    fifth, so the swings don't come on the dot) so the server doesn't kick it for being AFK.
+  - `anti_afk`: `enabled` is the master switch. With `swing` (on) it swings its arm about
+    every `every_s` seconds (at least 1; give or take a fifth, so the swings don't come on
+    the dot) so the server doesn't kick it for being AFK. More actions, all off by default,
+    each every so many ticks (10 to 1728000, give or take a fifth; the first one a delay after
+    it is turned on) and only while idle: `rotate` (a random look, `rotate_ticks`), `walk`
+    (a step of one or two blocks from home and back, `walk_ticks`), `jump` (`jump_ticks`;
+    `only_in_liquid` jumps only in water or lava), `sneak` (half a second, `sneak_ticks`).
+    `safe_walk` (on) walks only where every block between home and the spot is a full block
+    with two blocks of air above it (never off an edge, onto a trapdoor, water or lava), and
+    only if the bot stands within 2.5 blocks of home. A walk never starts during a pull or an
+    attach and stops if one comes in. Shortcut: `/pp afk` (`antiafk`).
   - `auto_look`: looks at the nearest player within `range` blocks (0 or more).
   - `auto_kill` (off by default): attacks the nearest mob within `range` blocks of its eyes,
     measured to the nearest point of the mob (at most 6; vanilla reach is 3, and more than
@@ -174,10 +202,29 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
     still. `mobs` picks the targets: entity ids such as
     `"zombified_piglin"`, plus `"hostile"` for every hostile mob except endermen and
     zombified piglins. Empty means `["hostile"]`. An unknown id stops the bot at startup.
-    Players and non-living entities are never attacked. With `skip_named` (on by default)
-    mobs with a name tag are left alone. With `tps_adapt` (on by default) the bot waits out
+    Non-living entities are never attacked. With `skip_named` (on by default; ZenithProxy's
+    ignoreNamedMobs) mobs with a name tag are left alone. With `tps_adapt` (on by default) the bot waits out
     the cooldown at the server's speed, measured from the server's clock: at 10 TPS a sword
     hit comes every 1.4 s instead of 0.6 s, so every hit is a full one on a lagging server.
+    More options (shortcut `/pp killaura`, `/pp help killaura`):
+    - `attack_delay_ticks` (0 to 200): ticks to wait after a hit on top of the cooldown.
+    - `target_players` (off): also attack players, never a friend, a chamber owner, someone
+      on `attach.allow`, `whitelist` or `visual_range.ignore`, nor a player the bot can't
+      name from the tab list.
+    - `target_hostile` (on): `"hostile"` in `mobs`; off leaves only the listed ids.
+    - `target_neutral` (off): endermen, zombified piglins, wolves, bees, iron golems, polar
+      bears, llamas, pandas, dolphins and goats. With `only_aggressive` (on) only those that
+      show anger: an enderman that is staring, a wolf or a bee with anger time (the server
+      doesn't say whom they are angry at). The others don't show it, so they are left alone
+      unless `only_aggressive` is off or `mobs` names them.
+    - `weapon_switch` (on) holds the best weapon first; `weapon_type` (`any`, `sword`,
+      `axe`) and `weapon_material` (`any`, `diamond`, `netherite`) narrow the choice (none
+      of that kind: the bot fights with what it holds).
+    - `raycast` (on): check that nothing solid is between bot and mob. Off hits through
+      blocks, which the server may refuse.
+    - `priority`: `nearest` (default) or `none` (the first mob found, no search for the
+      nearest).
+
     For a gold farm, set `home` to the kill spot, give
     the bot a sword and food, and keep `auto_totem` on:
 
@@ -224,7 +271,33 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   attached, also during pulls. A totem in the hotbar gets there with the swap-hands key,
   also on the move. One in the main inventory needs a click in the inventory, which the bot
   only makes while it stands idle (clicks made while walking get a bot flagged), so keep a
-  spare totem in the hotbar.
+  spare totem in the hotbar. Shortcut: `/pp autototem` (`totem`). Options under `totem`:
+  - `health` (0 to 20 half hearts, default 0 = always): take a totem into the offhand only
+    when health is below this (checked every tick). Until then the offhand is left alone,
+    and the old offhand item is not put back afterwards.
+  - `pop_alert` (off): log a pop, tell the attached player and send the webhook event
+    `totem_pop` (with the totems left).
+  - `no_totems_alert` (off): the same when the last totem popped (`no_totems`).
+- `auto_armor` (off): puts on the best armour the bot carries (leather to netherite, by
+  tier): into an empty slot by a shift-click, over a worse piece by swapping with a hotbar
+  slot. Only while idle and standing still, and only with what is in the inventory (it never
+  goes to the barrel). Elytra and other things in an armour slot are left alone. Shortcut:
+  `/pp autoarmor`.
+- `auto_respawn` (on, ZenithProxy's autoRespawn): respawns after dying, `delay_ms` (0 to
+  60000) after the death. Off leaves the bot on the death screen. With someone attached the
+  bot waits for them, and respawns when they leave if it is still dead. A death is logged,
+  told to the attached player and sent as the webhook event `death`. Shortcut: `/pp
+  autorespawn`.
+- `auto_reconnect`: `delay_s` (1 to 3600, default 5) is the wait before the first rejoin
+  after a disconnect or a failed connection; each quick one in a row (a session under
+  5 minutes) doubles it, up to 10 minutes (or `delay_s` if longer). `max_attempts`
+  (default 0 = no limit): after that many quick ones in a row the bot stays offline until
+  `POST /connect` or a restart. `auto_disconnect.reconnect` sets its own wait. Shortcut:
+  `/pp autoreconnect`.
+- `notify`: `events` lists the webhook events that ping the `mention` of a `discord`
+  webhook (see [API.md](API.md#webhooks)): `death`, `disconnected`, `auto_disconnect`,
+  `totem_pop`, `no_totems`, `no_food`, `player_entered`, `connected` or any other event
+  name. Empty (the default) pings nobody. Shortcut: `/pp notify`.
 - `verify_ticks` (at least 1): server ticks to wait for the pearl once the trapdoor flipped, counted from
   the server's time updates, not the bot's clock. After 30 seconds the bot gives up and
   tells you it's stuck. A pull is done when the server removes the pearl and you are still

@@ -16,10 +16,11 @@ use uuid::Uuid;
 use crate::{
     autolog::AutoDisconnect,
     chat::ChatConfig,
-    idle::{AntiAfk, AutoKill, AutoLook},
+    idle::{AntiAfk, AutoKill, AutoLook, TotemOptions},
+    life::{AutoReconnect, AutoRespawn},
     supplies::SuppliesConfig,
     visual::VisualRange,
-    webhook::WebhookConfig,
+    webhook::{Notify, WebhookConfig},
 };
 
 // no Debug: it would print API passwords
@@ -75,6 +76,17 @@ pub struct Config {
     pub auto_look: AutoLook,
     /// Keep a totem of undying in the offhand.
     pub auto_totem: bool,
+    /// When auto-totem holds a totem, and what it tells of pops.
+    pub totem: TotemOptions,
+    /// Put on the best armour the bot carries (it never goes to a barrel
+    /// for it).
+    pub auto_armor: bool,
+    /// What the bot does after dying.
+    pub auto_respawn: AutoRespawn,
+    /// The wait before a rejoin, and how many tries.
+    pub auto_reconnect: AutoReconnect,
+    /// Which events ping a webhook's `mention`.
+    pub notify: Notify,
     /// Attack hostile mobs in reach while idle.
     pub auto_kill: AutoKill,
     /// Alerts when a player comes into or leaves the bot's view.
@@ -104,6 +116,10 @@ impl Config {
     /// Whether the server's queue texts (tab list header, action bar) are
     /// read: something shows them, or alerts and the autolog must not fire
     /// while the bot waits in the queue.
+    pub fn watches_pops(&self) -> bool {
+        self.auto_disconnect.watches_pops() || self.totem.watches_pops()
+    }
+
     pub fn reads_queue(&self) -> bool {
         self.attach.is_some()
             || self.api.enabled
@@ -303,6 +319,11 @@ impl Default for Config {
             anti_afk: AntiAfk::default(),
             auto_look: AutoLook::default(),
             auto_totem: true,
+            totem: TotemOptions::default(),
+            auto_armor: false,
+            auto_respawn: AutoRespawn::default(),
+            auto_reconnect: AutoReconnect::default(),
+            notify: Notify::default(),
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
             visual_range: VisualRange::default(),
@@ -445,13 +466,14 @@ impl Config {
         if !(2..=32).contains(&config.view_distance) {
             eyre::bail!("view_distance must be 2 to 32 chunks");
         }
-        // 0 would swing the arm on every tick
-        if config.anti_afk.every_s == 0 {
-            eyre::bail!("anti_afk.every_s must be at least 1 (anti_afk.enabled turns it off)");
-        }
-        if config.supplies.eat_below > 20 {
-            eyre::bail!("supplies.eat_below must be 0 to 20 (the food bar has 20 points)");
-        }
+        config
+            .anti_afk
+            .check(MAX_SECONDS)
+            .map_err(|e| eyre::eyre!(e))?;
+        config.supplies.check().map_err(|e| eyre::eyre!(e))?;
+        config.totem.check().map_err(|e| eyre::eyre!(e))?;
+        config.auto_respawn.check().map_err(|e| eyre::eyre!(e))?;
+        config.auto_reconnect.check().map_err(|e| eyre::eyre!(e))?;
         let look = config.auto_look.range;
         if !(look.is_finite() && look >= 0.0) {
             eyre::bail!("auto_look.range must be 0 or more blocks");
@@ -459,7 +481,6 @@ impl Config {
         // added to clock readings: past this they would overflow them
         for (key, secs) in [
             ("cooldown_s", config.cooldown_s),
-            ("anti_afk.every_s", config.anti_afk.every_s),
             ("supplies.restock_every_s", config.supplies.restock_every_s),
         ] {
             if secs > MAX_SECONDS {
@@ -951,5 +972,68 @@ mod tests {
         let no_listener = r#"{"api": {"enabled": true, "admin_password": "x",
                                       "peer_password": "0123456789abcdef"}}"#;
         assert!(Config::parse(no_listener).is_err());
+    }
+
+    #[test]
+    fn zenith_options_default_to_the_old_behaviour() {
+        let c = Config::parse("{}").unwrap();
+        let k = &c.auto_kill;
+        assert!(!k.enabled && !k.target_players && k.target_hostile && !k.target_neutral);
+        assert_eq!(
+            (k.attack_delay_ticks, k.weapon_switch, k.raycast),
+            (0, true, true)
+        );
+        let s = &c.supplies;
+        assert_eq!(
+            (s.eat_below, s.eat_health, s.eat_warning, s.unsafe_food),
+            (14, 0, false, false)
+        );
+        assert!(s.food_list.is_empty());
+        assert!(c.auto_totem && c.totem.health == 0 && !c.totem.pop_alert);
+        assert!(!c.auto_armor);
+        assert_eq!((c.auto_respawn.enabled, c.auto_respawn.delay_ms), (true, 0));
+        assert_eq!(
+            (c.auto_reconnect.delay_s, c.auto_reconnect.max_attempts),
+            (5, 0)
+        );
+        assert!(c.notify.events.is_empty(), "nobody is pinged by default");
+        assert!(c.anti_afk.enabled && c.anti_afk.swing && !c.anti_afk.walk);
+        assert!(!c.watches_pops());
+    }
+
+    #[test]
+    fn zenith_options_parse_and_are_checked() {
+        let c = Config::parse(
+            r#"{"auto_kill": {"target_players": true, "weapon_type": "sword",
+                              "weapon_material": "diamond", "priority": "none"},
+                "supplies": {"food_mode": "whitelist", "food_list": ["bread"], "eat_health": 10},
+                "totem": {"health": 8, "pop_alert": true},
+                "anti_afk": {"rotate": true, "rotate_ticks": 50, "walk": true},
+                "auto_armor": true, "auto_respawn": {"delay_ms": 500},
+                "auto_reconnect": {"delay_s": 20, "max_attempts": 5},
+                "notify": {"events": ["death", "no_totems"]},
+                "webhooks": [{"url": "https://x.test/", "format": "discord",
+                              "mention": "123456789012345678"}]}"#,
+        )
+        .unwrap();
+        assert!(c.auto_kill.target_players && c.supplies.eat_health == 10);
+        assert!(c.watches_pops(), "a pop alert counts the pops");
+        assert_eq!(c.webhooks[0].mention, "123456789012345678");
+        for bad in [
+            r#"{"auto_kill": {"weapon_type": "bow"}}"#,
+            r#"{"auto_kill": {"attack_delay_ticks": 500}}"#,
+            r#"{"auto_kill": {"targets": true}}"#,
+            r#"{"supplies": {"food_list": ["bred"]}}"#,
+            r#"{"supplies": {"eat_health": 30}}"#,
+            r#"{"totem": {"health": 21}}"#,
+            r#"{"anti_afk": {"jump_ticks": 1}}"#,
+            r#"{"auto_respawn": {"delay_ms": 70000}}"#,
+            r#"{"auto_reconnect": {"delay_s": 0}}"#,
+            r#"{"auto_reconnect": {"max_attempts": 99999}}"#,
+            r#"{"notify": {"events": ["everyone"]}}"#,
+            r#"{"webhooks": [{"url": "https://x.test/", "mention": "@everyone"}]}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 }

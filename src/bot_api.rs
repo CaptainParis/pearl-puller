@@ -295,7 +295,7 @@ impl BotApi {
                 ..BotView::default()
             };
         }
-        let (pearls, food) = supplies::counts(bot);
+        let (pearls, food) = supplies::counts(bot, &self.state.cfg().supplies);
         BotView {
             connected: true,
             attached,

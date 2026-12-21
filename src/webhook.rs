@@ -1,7 +1,8 @@
 //! Webhooks: the bot POSTs a JSON message to each configured URL when
 //! something happens (a pull is queued, done or failed, a chamber is found
 //! or forgotten, a client attaches or detaches, the bot connects or drops, a
-//! player enters or leaves its view).
+//! player enters or leaves its view, the bot dies, a totem pops). A Discord
+//! webhook with a `mention` pings it for the events in `notify.events`.
 //!
 //! Sending never blocks the bot: events go through a bounded queue to one
 //! task per URL, and when a queue is full the event is dropped (and
@@ -47,10 +48,15 @@ pub enum Kind {
     PlayerEntered,
     PlayerLeft,
     AutoDisconnect,
+    Death,
+    TotemPop,
+    NoTotems,
+    NoFood,
 }
 
 /// `json` sends the event as it is; `discord` sends a Discord message
-/// (`{"content": ...}`) that never pings anyone.
+/// (`{"content": ...}`) that pings only the webhook's `mention`, and only
+/// for the events in `notify.events`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
@@ -73,11 +79,95 @@ pub struct WebhookConfig {
     /// channel) is easy to leak.
     #[serde(default)]
     pub coords: bool,
+    /// Who a `discord` message pings (see [`Mention`]), for the events in
+    /// `notify.events`. Empty pings nobody.
+    #[serde(default)]
+    pub mention: String,
+}
+
+/// Who a Discord message pings: user and role ids only, never everyone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mention {
+    text: String,
+    users: Vec<String>,
+    roles: Vec<String>,
+}
+
+/// The most mentions one webhook has.
+const MAX_MENTIONS: usize = 5;
+
+fn snowflake(s: &str) -> bool {
+    (17..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Mention {
+    /// Words that are a role id (`123...`), `<@user id>`, `<@!user id>` or
+    /// `<@&role id>`. `@everyone` and `@here` are refused. Empty is no one.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        let words: Vec<&str> = spec.split_whitespace().collect();
+        if words.len() > MAX_MENTIONS {
+            return Err(format!("at most {MAX_MENTIONS} mentions"));
+        }
+        let mut shown = Vec::new();
+        for w in words {
+            let inner = w.strip_prefix("<@").and_then(|r| r.strip_suffix('>'));
+            let (kind, id) = match inner {
+                Some(r) => match r.strip_prefix('&') {
+                    Some(id) => ('&', id),
+                    None => ('@', r.strip_prefix('!').unwrap_or(r)),
+                },
+                None => ('&', w),
+            };
+            if !snowflake(id) {
+                return Err(format!(
+                    "{w:?} is not a role id, <@user id> or <@&role id> (no @everyone or @here)"
+                ));
+            }
+            let list = if kind == '&' {
+                &mut out.roles
+            } else {
+                &mut out.users
+            };
+            if !list.iter().any(|i| i == id) {
+                list.push(id.to_owned());
+                shown.push(if kind == '&' {
+                    format!("<@&{id}>")
+                } else {
+                    format!("<@{id}>")
+                });
+            }
+        }
+        out.text = shown.join(" ");
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The text that starts the message.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Discord's `allowed_mentions`: only these ids may ping.
+    fn allowed(&self) -> Value {
+        json!({ "parse": [], "users": self.users, "roles": self.roles })
+    }
+}
+
+/// The events whose messages ping (`notify.events`): none by default.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notify {
+    pub events: Vec<Kind>,
 }
 
 impl WebhookConfig {
     /// Refuse URLs that would send events in plaintext over a network.
     pub fn check(&self) -> Result<(), String> {
+        Mention::parse(&self.mention).map_err(|e| format!("mention: {e}"))?;
         let url = reqwest::Url::parse(&self.url).map_err(|_| "not a valid URL".to_owned())?;
         match url.scheme() {
             "https" => Ok(()),
@@ -98,6 +188,11 @@ impl WebhookConfig {
 
     fn wants(&self, kind: Kind) -> bool {
         self.events.is_empty() || self.events.contains(&kind)
+    }
+
+    /// Whether the message for `kind` pings, given `notify.events`.
+    pub fn pings(&self, kind: Kind, notify: &[Kind]) -> bool {
+        self.format == Format::Discord && !self.mention.trim().is_empty() && notify.contains(&kind)
     }
 }
 
@@ -170,6 +265,20 @@ pub enum Event {
         /// Seconds until it rejoins; none if it stays offline.
         reconnect_s: Option<u64>,
     },
+    /// The bot died.
+    Death {
+        bot: String,
+    },
+    /// The bot's totem popped.
+    TotemPop {
+        left: u32,
+    },
+    /// The bot's totem popped and it has no more.
+    NoTotems,
+    /// The bot should eat and has nothing it may eat.
+    NoFood {
+        food: u32,
+    },
 }
 
 impl Event {
@@ -187,12 +296,29 @@ impl Event {
             Self::PlayerEntered { .. } => Kind::PlayerEntered,
             Self::PlayerLeft { .. } => Kind::PlayerLeft,
             Self::AutoDisconnect { .. } => Kind::AutoDisconnect,
+            Self::Death { .. } => Kind::Death,
+            Self::TotemPop { .. } => Kind::TotemPop,
+            Self::NoTotems => Kind::NoTotems,
+            Self::NoFood { .. } => Kind::NoFood,
         }
     }
 
     /// The body for this format. `time` is Unix seconds. Without `coords`
     /// the trapdoor and position are left out.
+    #[cfg(test)]
     pub fn body(&self, format: Format, time: u64, coords: bool) -> Value {
+        self.body_for(format, time, coords, None)
+    }
+
+    /// [`Self::body`], a `discord` message starting with `mention` (the
+    /// JSON format never has one).
+    pub fn body_for(
+        &self,
+        format: Format,
+        time: u64,
+        coords: bool,
+        mention: Option<&Mention>,
+    ) -> Value {
         match format {
             Format::Json => {
                 let mut v = serde_json::to_value(self).unwrap_or_default();
@@ -203,11 +329,28 @@ impl Event {
                 }
                 v
             }
-            // `parse: []` stops every @mention, labels and names included
-            Format::Discord => json!({
-                "content": discord_content(&Text(self, coords).to_string()),
-                "allowed_mentions": { "parse": [] },
-            }),
+            // `parse: []` stops every @mention, labels and names included;
+            // only the ids of `mention` are let through
+            Format::Discord => match mention.filter(|m| !m.is_empty()) {
+                Some(m) => {
+                    let room = DISCORD_MAX_CONTENT - m.text().encode_utf16().count() - 1;
+                    json!({
+                        "content": format!(
+                            "{} {}",
+                            m.text(),
+                            discord_content(&Text(self, coords).to_string(), room)
+                        ),
+                        "allowed_mentions": m.allowed(),
+                    })
+                }
+                None => json!({
+                    "content": discord_content(
+                        &Text(self, coords).to_string(),
+                        DISCORD_MAX_CONTENT,
+                    ),
+                    "allowed_mentions": { "parse": [] },
+                }),
+            },
         }
     }
 }
@@ -277,19 +420,23 @@ impl fmt::Display for Text<'_> {
                 Some(s) => write!(f, "auto disconnect: {message}, rejoining in {s}s"),
                 None => write!(f, "auto disconnect: {message}, staying offline"),
             },
+            Event::Death { bot } => write!(f, "{bot} died"),
+            Event::TotemPop { left } => write!(f, "totem popped, {left} left"),
+            Event::NoTotems => write!(f, "out of totems"),
+            Event::NoFood { food } => write!(f, "out of food (food level {food})"),
         }
     }
 }
 
 /// A Discord message's content: `s` with Discord's markdown escaped, so
-/// names and labels show as written, cut to [`DISCORD_MAX_CONTENT`] with an
+/// names and labels show as written, cut to `max` units with an
 /// ellipsis (a server's disconnect reason can be any length). The cut never
 /// falls between a backslash and what it escapes.
-fn discord_content(s: &str) -> String {
+fn discord_content(s: &str, max: usize) -> String {
     const ELLIPSIS: char = '…';
     // room for the ellipsis, should it be needed
-    let limit = DISCORD_MAX_CONTENT - ELLIPSIS.len_utf16();
-    let mut out = String::with_capacity(s.len().min(DISCORD_MAX_CONTENT));
+    let limit = max - ELLIPSIS.len_utf16();
+    let mut out = String::with_capacity(s.len().min(max));
     let mut units = 0;
     // where the text is cut if it turns out too long, in bytes of `out`
     let mut cut = None;
@@ -302,7 +449,7 @@ fn discord_content(s: &str) -> String {
         if cut.is_none() && units + width > limit {
             cut = Some(out.len());
         }
-        if units + width > DISCORD_MAX_CONTENT {
+        if units + width > max {
             out.truncate(cut.unwrap_or(0));
             out.push(ELLIPSIS);
             return out;
@@ -316,7 +463,7 @@ fn discord_content(s: &str) -> String {
     out
 }
 
-type Hook = (WebhookConfig, mpsc::Sender<(Event, u64)>);
+type Hook = (WebhookConfig, mpsc::Sender<(Event, u64, bool)>);
 
 /// The senders, one per configured URL. Cheap to clone.
 #[derive(Clone, Default)]
@@ -324,6 +471,8 @@ pub struct Webhooks {
     // shared: the bot's state is cloned for every event it handles; swapped
     // whole when config.json changes
     hooks: std::sync::Arc<parking_lot::RwLock<std::sync::Arc<[Hook]>>>,
+    /// `notify.events`: the events that ping.
+    pings: std::sync::Arc<parking_lot::RwLock<std::sync::Arc<[Kind]>>>,
 }
 
 impl Webhooks {
@@ -334,6 +483,11 @@ impl Webhooks {
         let hooks = Self::default();
         hooks.reload(configs);
         hooks
+    }
+
+    /// The events that ping from now on (`notify.events`).
+    pub fn set_pings(&self, kinds: &[Kind]) {
+        *self.pings.write() = kinds.into();
     }
 
     /// Use `configs` from now on. The old senders are dropped, so their
@@ -369,8 +523,10 @@ impl Webhooks {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let hooks = self.hooks.read().clone();
+        let pings = self.pings.read().clone();
         for (i, (cfg, tx)) in hooks.iter().enumerate() {
-            if cfg.wants(event.kind()) && tx.try_send((event.clone(), time)).is_err() {
+            let ping = cfg.pings(event.kind(), &pings);
+            if cfg.wants(event.kind()) && tx.try_send((event.clone(), time, ping)).is_err() {
                 println!(
                     "webhook {i}: queue full, dropped a {:?} event",
                     event.kind()
@@ -387,10 +543,11 @@ async fn deliver(
     i: usize,
     cfg: WebhookConfig,
     client: reqwest::Client,
-    mut rx: mpsc::Receiver<(Event, u64)>,
+    mut rx: mpsc::Receiver<(Event, u64, bool)>,
 ) {
-    while let Some((event, time)) = rx.recv().await {
-        let body = event.body(cfg.format, time, cfg.coords);
+    while let Some((event, time, ping)) = rx.recv().await {
+        let mention = ping.then(|| Mention::parse(&cfg.mention).ok()).flatten();
+        let body = event.body_for(cfg.format, time, cfg.coords, mention.as_ref());
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         for attempt in 1..=TRIES {
             let wait = match client
@@ -477,6 +634,7 @@ mod tests {
             format: Format::Json,
             events: vec![],
             coords: false,
+            mention: String::new(),
         }
     }
 
@@ -579,6 +737,7 @@ mod tests {
             format: Format::Json,
             events: vec![Kind::PlayerLeft],
             coords: false,
+            mention: String::new(),
         };
         assert!(only_left.wants(Kind::PlayerLeft) && !only_left.wants(Kind::PlayerEntered));
     }
@@ -699,5 +858,87 @@ mod tests {
         let text = String::from_utf8_lossy(&got);
         assert!(text.starts_with("POST /hook "), "{text}");
         assert!(text.contains(r#""event":"detached""#), "{text}");
+    }
+
+    const ROLE: &str = "123456789012345678";
+    const USER: &str = "223456789012345678";
+
+    #[test]
+    fn mentions_are_ids_never_everyone() {
+        assert!(Mention::parse("").unwrap().is_empty());
+        let m = Mention::parse(&format!("{ROLE} <@{USER}> <@!{USER}> <@&{ROLE}>")).unwrap();
+        assert_eq!(m.text(), format!("<@&{ROLE}> <@{USER}>"), "no repeats");
+        for bad in ["@everyone", "@here", "everyone", "<@12>", "<@&abc>", "123"] {
+            assert!(Mention::parse(bad).is_err(), "{bad}");
+        }
+        let many = [ROLE; MAX_MENTIONS + 1].join(" ");
+        assert!(Mention::parse(&many).is_err());
+        let mut h = hook("https://x.test/");
+        h.mention = "@everyone".into();
+        assert!(h.check().unwrap_err().starts_with("mention:"));
+        h.mention = ROLE.into();
+        assert!(h.check().is_ok());
+    }
+
+    #[test]
+    fn only_discord_gets_the_mention_and_only_for_listed_events() {
+        let mut h = hook("https://x.test/");
+        h.mention = ROLE.into();
+        let notify = [Kind::Death, Kind::TotemPop];
+        assert!(!h.pings(Kind::Death, &notify), "json never pings");
+        h.format = Format::Discord;
+        assert!(h.pings(Kind::Death, &notify));
+        assert!(!h.pings(Kind::PullDone, &notify));
+        assert!(!h.pings(Kind::Death, &[]), "nobody by default");
+        h.mention.clear();
+        assert!(!h.pings(Kind::Death, &notify), "no mention set");
+    }
+
+    #[test]
+    fn a_ping_starts_the_message_and_lets_only_its_ids_through() {
+        let e = Event::Death {
+            bot: "@everyone".into(),
+        };
+        let m = Mention::parse(&format!("{ROLE} <@{USER}>")).unwrap();
+        let v = e.body_for(Format::Discord, 0, false, Some(&m));
+        let text = v["content"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("<@&{ROLE}> <@{USER}> ")),
+            "{text}"
+        );
+        assert!(text.ends_with("everyone died"), "{text}");
+        assert_eq!(v["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(v["allowed_mentions"]["roles"], json!([ROLE]));
+        assert_eq!(v["allowed_mentions"]["users"], json!([USER]));
+        // without one, as before: nobody
+        let v = e.body_for(Format::Discord, 0, false, None);
+        assert_eq!(v["allowed_mentions"], json!({ "parse": [] }));
+        // the JSON format has no mention
+        let v = e.body_for(Format::Json, 0, false, Some(&m));
+        assert!(v.get("content").is_none() && v["event"] == "death");
+        // the message still fits Discord's limit with the mention in it
+        let long = Event::Disconnected {
+            bot: "Bot".into(),
+            reason: Some("x".repeat(5000)),
+        };
+        let v = long.body_for(Format::Discord, 0, false, Some(&m));
+        assert!(v["content"].as_str().unwrap().encode_utf16().count() <= DISCORD_MAX_CONTENT);
+    }
+
+    #[test]
+    fn the_new_events_have_keys_and_words() {
+        let left = Event::TotemPop { left: 2 };
+        assert_eq!(left.kind(), Kind::TotemPop);
+        assert_eq!(left.body(Format::Json, 1, false)["left"], 2);
+        assert_eq!(Event::NoTotems.kind(), Kind::NoTotems);
+        let food = Event::NoFood { food: 7 };
+        assert!(
+            food.body(Format::Discord, 1, false)["content"]
+                .as_str()
+                .unwrap()
+                .contains("out of food")
+        );
+        let k: Vec<Kind> = serde_json::from_str(r#"["death", "no_totems", "no_food"]"#).unwrap();
+        assert_eq!(k, [Kind::Death, Kind::NoTotems, Kind::NoFood]);
     }
 }

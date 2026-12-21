@@ -41,9 +41,33 @@ pub struct SuppliesConfig {
     pub keep_food: u32,
     /// Eat when the food bar (0 to 20) is below this. 0 never eats.
     pub eat_below: u32,
+    /// Also eat when health (half hearts) is below this, if the food bar
+    /// isn't full. 0 is off.
+    pub eat_health: u32,
+    /// Tell the admin when the bot should eat and has nothing it may eat.
+    pub eat_warning: bool,
+    /// Eat rotten flesh, spider eyes, poisonous potatoes, pufferfish, raw
+    /// chicken and suspicious stew too.
+    pub unsafe_food: bool,
+    /// `all` food, only `food_list` (`whitelist`), or all but `food_list`.
+    pub food_mode: FoodMode,
+    /// Item ids for `food_mode`, like `"cooked_beef"`.
+    pub food_list: Vec<String>,
     /// Seconds between restock trips, so an empty barrel isn't visited
     /// over and over.
     pub restock_every_s: u64,
+    /// Parsed from `food_list` by [`SuppliesConfig::check`].
+    #[serde(skip)]
+    food_kinds: Vec<ItemKind>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FoodMode {
+    #[default]
+    All,
+    Whitelist,
+    Blacklist,
 }
 
 impl Default for SuppliesConfig {
@@ -53,29 +77,92 @@ impl Default for SuppliesConfig {
             keep_pearls: 16,
             keep_food: 16,
             eat_below: 14,
+            eat_health: 0,
+            eat_warning: false,
+            unsafe_food: false,
+            food_mode: FoodMode::All,
+            food_list: Vec::new(),
             restock_every_s: 60,
+            food_kinds: Vec::new(),
         }
     }
+}
+
+/// Never eaten: it teleports.
+const NEVER: [ItemKind; 1] = [ItemKind::ChorusFruit];
+/// Too valuable to eat as a snack, unless `food_list` names it.
+const VALUABLE: [ItemKind; 2] = [ItemKind::GoldenApple, ItemKind::EnchantedGoldenApple];
+/// Food that hurts: eaten only with `unsafe_food` (or named in a whitelist).
+const UNSAFE: [ItemKind; 6] = [
+    ItemKind::RottenFlesh,
+    ItemKind::SpiderEye,
+    ItemKind::PoisonousPotato,
+    ItemKind::Pufferfish,
+    ItemKind::Chicken,
+    ItemKind::SuspiciousStew,
+];
+
+impl SuppliesConfig {
+    /// Checks the eat levels and parses `food_list`; called once when the
+    /// config loads.
+    pub fn check(&mut self) -> Result<(), String> {
+        if self.eat_below > 20 {
+            return Err("supplies.eat_below must be 0 to 20 (the food bar has 20 points)".into());
+        }
+        if self.eat_health > 20 {
+            return Err("supplies.eat_health must be 0 to 20 (half hearts)".into());
+        }
+        self.food_kinds.clear();
+        for name in &self.food_list {
+            let id = name.trim().to_ascii_lowercase();
+            let kind: ItemKind = id
+                .parse()
+                .map_err(|()| format!("supplies.food_list: {name:?} is not an item id"))?;
+            if !self.food_kinds.contains(&kind) {
+                self.food_kinds.push(kind);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the bot may eat an item of `kind` (that is food).
+    pub fn may_eat(&self, kind: ItemKind) -> bool {
+        if NEVER.contains(&kind) {
+            return false;
+        }
+        let listed = self.food_kinds.contains(&kind);
+        match self.food_mode {
+            FoodMode::Whitelist if !listed => return false,
+            FoodMode::Blacklist if listed => return false,
+            // named on purpose: no further say
+            FoodMode::Whitelist => return true,
+            _ => {}
+        }
+        !VALUABLE.contains(&kind) && (self.unsafe_food || !UNSAFE.contains(&kind))
+    }
+
+    /// Food the bot will eat or take from the barrel.
+    pub fn is_food(&self, item: &ItemStack) -> bool {
+        is_food(item) && self.may_eat(item.kind())
+    }
+}
+
+/// Whether the bot should eat at `food` (0 to 20) and `hp` (half hearts).
+/// A full bar can't eat.
+pub fn hungry(cfg: &SuppliesConfig, food: u32, hp: f32) -> bool {
+    food < 20
+        && ((cfg.eat_below > 0 && food < cfg.eat_below)
+            || (cfg.eat_health > 0 && hp < cfg.eat_health as f32))
 }
 
 pub fn is_pearl(item: &ItemStack) -> bool {
     item.kind() == ItemKind::EnderPearl
 }
 
-/// Food the bot will eat: anything with a food component except food that
-/// hurts, teleports or is too valuable to eat as a snack.
+/// Anything with a food component: [`SuppliesConfig::is_food`] says which
+/// of it the bot eats.
 pub fn is_food(item: &ItemStack) -> bool {
-    const NEVER: [ItemKind; 8] = [
-        ItemKind::ChorusFruit,
-        ItemKind::RottenFlesh,
-        ItemKind::SpiderEye,
-        ItemKind::PoisonousPotato,
-        ItemKind::Pufferfish,
-        ItemKind::SuspiciousStew,
-        ItemKind::GoldenApple,
-        ItemKind::EnchantedGoldenApple,
-    ];
-    !item.is_empty() && !NEVER.contains(&item.kind()) && item.get_component::<Food>().is_some()
+    !item.is_empty() && item.get_component::<Food>().is_some()
 }
 
 /// Slots read by index: a copy (a barrel, tests) or the live inventory menu.
@@ -118,6 +205,7 @@ pub fn plan_take(
     barrel: &[ItemStack],
     (pearls, want_pearls): (u32, u32),
     (food, want_food): (u32, u32),
+    is_food: impl Fn(&ItemStack) -> bool,
 ) -> Vec<usize> {
     let (mut pearls, mut food) = (pearls, food);
     let mut take = Vec::new();
@@ -170,15 +258,33 @@ pub fn pearls(bot: &Client) -> u32 {
 }
 
 /// Pearls and food carried.
-pub fn counts(bot: &Client) -> (u32, u32) {
-    with_inventory(bot, |m| (count(m, is_pearl), count(m, is_food)))
+pub fn counts(bot: &Client, cfg: &SuppliesConfig) -> (u32, u32) {
+    with_inventory(bot, |m| (count(m, is_pearl), count(m, |s| cfg.is_food(s))))
+}
+
+/// Whether the bot should eat now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Need {
+    No,
+    /// Hungry, with something to eat.
+    Food,
+    /// Hungry, with nothing it may eat (at this food level).
+    NoFood(u32),
 }
 
 /// Whether the bot should eat now and has something to eat.
-pub fn wants_to_eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
-    cfg.eat_below > 0
-        && bot.hunger().is_ok_and(|h| h.food < cfg.eat_below)
-        && find_to_click(bot, |m| find(m, is_food)).is_some()
+pub fn eat_need(bot: &Client, cfg: &SuppliesConfig) -> Need {
+    let (Ok(h), Ok(hp)) = (bot.hunger(), bot.health()) else {
+        return Need::No;
+    };
+    if !hungry(cfg, h.food, hp) {
+        return Need::No;
+    }
+    if with_inventory(bot, |m| find(m, |s| cfg.is_food(s)).is_some()) {
+        Need::Food
+    } else {
+        Need::NoFood(h.food)
+    }
 }
 
 /// Whether a trip to the barrel would help.
@@ -187,11 +293,11 @@ pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bo
         return false;
     }
     let needs_pearls = drop_pearls > 0;
-    let needs_food = cfg.eat_below > 0;
+    let needs_food = cfg.eat_below > 0 || cfg.eat_health > 0;
     if !needs_pearls && !needs_food {
         return false;
     }
-    let (pearls, food) = counts(bot);
+    let (pearls, food) = counts(bot, cfg);
     (needs_pearls && pearls < cfg.keep_pearls) || (needs_food && food < cfg.keep_food)
 }
 
@@ -202,8 +308,8 @@ pub fn wants_restock(bot: &Client, cfg: &SuppliesConfig, drop_pearls: u32) -> bo
 /// flip it back. If this is cancelled halfway (an attach, a pull), or the
 /// bar doesn't go up in time, the item is let go (`ReleaseUseItem`) so the
 /// bot doesn't stay stuck eating.
-pub async fn eat(bot: &Client) -> bool {
-    let Some(slot) = find_to_click(bot, |m| find(m, is_food)) else {
+pub async fn eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
+    let Some(slot) = find_to_click(bot, |m| find(m, |s| cfg.is_food(s))) else {
         return false;
     };
     let hotbar = if slot >= HOTBAR_START {
@@ -297,7 +403,7 @@ pub async fn restock(
         return Err("couldn't reach the barrel");
     }
     // what the bot carries before it takes anything
-    let (have_pearls, have_food) = counts(bot);
+    let (have_pearls, have_food) = counts(bot, cfg);
     // as a player opens it: look at it first, click once the server has the
     // look, and swing after the click
     act::aim_at_block(bot, barrel);
@@ -321,7 +427,15 @@ pub async fn restock(
     let take = plan_take(
         &contents,
         (have_pearls, want_pearls),
-        (have_food, if cfg.eat_below > 0 { cfg.keep_food } else { 0 }),
+        (
+            have_food,
+            if cfg.eat_below > 0 || cfg.eat_health > 0 {
+                cfg.keep_food
+            } else {
+                0
+            },
+        ),
+        |s| cfg.is_food(s),
     );
     for slot in take {
         handle.shift_click(slot);
@@ -331,7 +445,7 @@ pub async fn restock(
     drop(handle);
     // the inventory menu is back once the close went through
     tokio::time::sleep(Duration::from_millis(200)).await;
-    Ok(counts(bot))
+    Ok(counts(bot, cfg))
 }
 
 #[cfg(test)]
@@ -342,15 +456,86 @@ mod tests {
         ItemStack::new(kind, n)
     }
 
+    fn checked(json: &str) -> SuppliesConfig {
+        let mut c: SuppliesConfig = serde_json::from_str(json).unwrap();
+        c.check().unwrap();
+        c
+    }
+
     #[test]
     fn food_rules() {
-        assert!(is_food(&stack(ItemKind::Bread, 1)));
-        assert!(is_food(&stack(ItemKind::CookedBeef, 3)));
-        assert!(!is_food(&stack(ItemKind::ChorusFruit, 1)), "teleports");
-        assert!(!is_food(&stack(ItemKind::RottenFlesh, 1)));
-        assert!(!is_food(&stack(ItemKind::GoldenApple, 1)));
-        assert!(!is_food(&stack(ItemKind::EnderPearl, 1)));
-        assert!(!is_food(&ItemStack::Empty));
+        let c = checked("{}");
+        let food = |kind| c.is_food(&stack(kind, 1));
+        assert!(food(ItemKind::Bread));
+        assert!(c.is_food(&stack(ItemKind::CookedBeef, 3)));
+        assert!(!food(ItemKind::ChorusFruit), "teleports");
+        assert!(!food(ItemKind::RottenFlesh));
+        assert!(!food(ItemKind::GoldenApple));
+        assert!(!food(ItemKind::EnderPearl));
+        assert!(!c.is_food(&ItemStack::Empty));
+    }
+
+    #[test]
+    fn unsafe_food_needs_the_switch() {
+        let off = checked("{}");
+        let on = checked(r#"{"unsafe_food": true}"#);
+        for kind in [
+            ItemKind::RottenFlesh,
+            ItemKind::SpiderEye,
+            ItemKind::PoisonousPotato,
+            ItemKind::Pufferfish,
+            ItemKind::Chicken,
+            ItemKind::SuspiciousStew,
+        ] {
+            assert!(!off.is_food(&stack(kind, 1)), "{kind:?}");
+            assert!(on.is_food(&stack(kind, 1)), "{kind:?}");
+        }
+        // gold apples and chorus fruit stay out either way
+        for kind in [
+            ItemKind::GoldenApple,
+            ItemKind::EnchantedGoldenApple,
+            ItemKind::ChorusFruit,
+        ] {
+            assert!(!on.is_food(&stack(kind, 1)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn food_modes_and_lists() {
+        let beef = stack(ItemKind::CookedBeef, 1);
+        let bread = stack(ItemKind::Bread, 1);
+        let gap = stack(ItemKind::GoldenApple, 1);
+        let white = checked(
+            r#"{"food_mode": "whitelist", "food_list": ["cooked_beef", "Minecraft:Golden_Apple"]}"#,
+        );
+        assert!(white.is_food(&beef) && !white.is_food(&bread));
+        assert!(white.is_food(&gap), "named on purpose");
+        let black = checked(r#"{"food_mode": "blacklist", "food_list": ["cooked_beef"]}"#);
+        assert!(!black.is_food(&beef) && black.is_food(&bread));
+        assert!(!black.is_food(&gap));
+        // a list says nothing in `all`; an empty whitelist eats nothing
+        let all = checked(r#"{"food_list": ["cooked_beef"]}"#);
+        assert!(all.is_food(&beef) && all.is_food(&bread));
+        let none = checked(r#"{"food_mode": "whitelist"}"#);
+        assert!(!none.is_food(&bread));
+        let mut bad: SuppliesConfig = serde_json::from_str(r#"{"food_list": ["bred"]}"#).unwrap();
+        assert!(bad.check().unwrap_err().contains("food_list"));
+        assert!(serde_json::from_str::<SuppliesConfig>(r#"{"food_mode": "x"}"#).is_err());
+    }
+
+    #[test]
+    fn hunger_and_health_make_the_bot_eat() {
+        let c = checked("{}");
+        assert!(hungry(&c, 13, 20.0) && !hungry(&c, 14, 20.0));
+        // health is off by default: a wounded bot with a full-ish bar waits
+        assert!(!hungry(&c, 17, 4.0));
+        let h = checked(r#"{"eat_health": 10}"#);
+        assert!(hungry(&h, 17, 9.0) && !hungry(&h, 17, 10.0));
+        assert!(!hungry(&h, 20, 1.0), "a full bar can't eat");
+        let never = checked(r#"{"eat_below": 0}"#);
+        assert!(!hungry(&never, 0, 20.0));
+        let mut over: SuppliesConfig = serde_json::from_str(r#"{"eat_health": 21}"#).unwrap();
+        assert!(over.check().is_err());
     }
 
     fn inventory_with(items: &[(usize, ItemKind, i32)]) -> Vec<ItemStack> {
@@ -389,11 +574,18 @@ mod tests {
             stack(ItemKind::RottenFlesh, 10),
         ];
         // 2 pearls and 0 food, want 16 of each
-        assert_eq!(plan_take(&barrel, (2, 16), (0, 16)), [1, 2, 3, 5]);
+        let c = checked("{}");
+        let food = |s: &ItemStack| c.is_food(s);
+        assert_eq!(plan_take(&barrel, (2, 16), (0, 16), food), [1, 2, 3, 5]);
         // enough of both: nothing
-        assert!(plan_take(&barrel, (16, 16), (20, 16)).is_empty());
+        assert!(plan_take(&barrel, (16, 16), (20, 16), food).is_empty());
         // pearls off (want 0): food only
-        assert_eq!(plan_take(&barrel, (0, 0), (0, 5)), [2]);
+        assert_eq!(plan_take(&barrel, (0, 0), (0, 5), food), [2]);
+        // food the bot won't eat stays in the barrel
+        let beef = checked(r#"{"food_mode": "blacklist", "food_list": ["bread"]}"#);
+        let barrel = vec![stack(ItemKind::Bread, 10), stack(ItemKind::CookedBeef, 10)];
+        let take = plan_take(&barrel, (0, 0), (0, 5), |s| beef.is_food(s));
+        assert_eq!(take, [1]);
     }
 
     /// Slots are only picked for a click while no container is open: the

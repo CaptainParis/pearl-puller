@@ -161,7 +161,11 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
   a password; the bot never logs it.
 - `format`: `json` (default) sends the event itself. `discord` sends a Discord message that
   can't ping anyone (`allowed_mentions` is empty and markdown in names and labels is
-  escaped).
+  escaped), except as `mention` says.
+- `mention` (`discord` only, empty by default): up to 5 role ids (`123456789012345678`),
+  `<@user id>` or `<@&role id>`, separated by spaces. The message for an event listed in the
+  config's `notify.events` starts with them and `allowed_mentions` lets only those ids
+  through. `@everyone` and `@here` are refused. Nothing is pinged unless both are set.
 - `events`: which events to send. Empty or missing means all of them.
 - `coords`: `true` adds chamber coordinates. Off by default, because a leaked webhook would
   leak your stash.
@@ -180,6 +184,10 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
 | `player_entered` | `player`, `uuid`, `position` (only with `coords`); needs `visual_range.enabled` |
 | `player_left` | `player`, `uuid` |
 | `auto_disconnect` | `reason` (`health`, `totem_pop`, `unknown_player`, `thunder`), `message`, `reconnect_s` (seconds until it rejoins, null if it stays offline); never has coordinates |
+| `death` | `bot` |
+| `totem_pop` | `left` (totems left); needs `totem.pop_alert` |
+| `no_totems` | the last totem popped; needs `totem.no_totems_alert` |
+| `no_food` | `food` (the food level); needs `supplies.eat_warning` |
 
 Every JSON message also has `event` (the name above) and `time` (Unix seconds), for example
 `{"event":"pull_done","player":"Notch","uuid":"...","trapdoor":[8,-60,0],"time":1796615074}`.

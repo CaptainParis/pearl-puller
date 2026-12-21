@@ -3,7 +3,7 @@
 //! in `act`, `idle` and `packets` runs. These are the packets an anti-cheat
 //! sees.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use azalea::{
     BlockPos, Client, Vec3,
@@ -24,6 +24,7 @@ use azalea::{
 };
 use azalea_inventory::ItemStack;
 use parking_lot::{Mutex, RwLock};
+use uuid::Uuid;
 
 use crate::{act, idle, packets, pull::ServerView};
 
@@ -348,6 +349,32 @@ fn a_stored_totem_is_clicked_in_only_when_idle_and_the_inventory_closed() {
     assert!(closed_at > clicked_at, "{sent:?}");
 }
 
+fn none() -> HashSet<Uuid> {
+    HashSet::new()
+}
+
+/// Run auto-kill for ticks 100 to 119 (a scan every fourth) and say which
+/// entities were hit.
+fn fight(game: &mut Game, kill: &idle::AutoKill, players: &HashSet<Uuid>) -> Vec<i32> {
+    let mut attack = idle::Attack::default();
+    for tick in 100..120 {
+        let scan = tick % 4 == 0;
+        game.bot(|bot| {
+            idle::attack_nearest(bot, kill, &mut attack, (tick, scan, false), None, players)
+        });
+        game.ticks(1);
+    }
+    let mut hit = attacks(&game.sent());
+    hit.dedup();
+    hit
+}
+
+fn kill_with(json: &str) -> idle::AutoKill {
+    let mut kill: idle::AutoKill = serde_json::from_str(json).unwrap();
+    kill.check().unwrap();
+    kill
+}
+
 /// A zombie standing two blocks east of the player, and auto-kill for it.
 fn zombie_east(game: &mut Game, x: f64) -> idle::AutoKill {
     let zombie = make_basic_add_entity(EntityKind::Zombie, 7, Vec3::new(x, 64., 0.5));
@@ -380,8 +407,9 @@ fn a_mob_is_looked_at_first_and_hit_later() {
     let kill = zombie_east(&mut game, 2.5);
     let mut attack = idle::Attack::default();
     let step = |game: &mut Game, attack: &mut idle::Attack, tick, scan| {
-        let fighting =
-            game.bot(|bot| idle::attack_nearest(bot, &kill, attack, (tick, scan, false), None));
+        let fighting = game.bot(|bot| {
+            idle::attack_nearest(bot, &kill, attack, (tick, scan, false), None, &none())
+        });
         game.ticks(1);
         (fighting, game.sent())
     };
@@ -424,7 +452,8 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
         &kill,
         &mut attack,
         (100, true, false),
-        None
+        None,
+        &none()
     )));
     assert!(!attack.aiming());
     // in reach, but behind a two-block wall
@@ -438,11 +467,9 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
     let mut fighting = Vec::new();
     for tick in 100..120 {
         let scan = tick % 4 == 0;
-        fighting.push(
-            game.bot(|bot| {
-                idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None)
-            }),
-        );
+        fighting.push(game.bot(|bot| {
+            idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None, &none())
+        }));
         game.ticks(1);
     }
     assert!(attacks(&game.sent()).is_empty());
@@ -463,7 +490,9 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
     let mut attack = idle::Attack::default();
     for tick in 100..120 {
         let scan = tick % 4 == 0;
-        game.bot(|bot| idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None));
+        game.bot(|bot| {
+            idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None, &none())
+        });
         game.ticks(1);
     }
     assert!(
@@ -504,4 +533,89 @@ fn the_tap_hands_on_the_games_packets() {
         if matches!(**a, P::Login(_)) && matches!(&**b, P::SetTime(t) if t.game_time == 123)),
         "the login and the time, not the chunk or the block: {got:?}"
     );
+}
+
+/// With `raycast` off the hit goes through a wall; on, it never does.
+#[test]
+fn raycast_off_hits_through_a_wall() {
+    for (raycast, hit) in [(true, false), (false, true)] {
+        let mut game = game();
+        zombie_east(&mut game, 2.5);
+        game.set_block(BlockPos::new(1, 64, 0), BlockKind::Stone.into());
+        game.set_block(BlockPos::new(1, 65, 0), BlockKind::Stone.into());
+        game.ticks(1);
+        game.sent();
+        let kill = kill_with(&format!(
+            r#"{{"enabled": true, "range": 6.0, "raycast": {raycast}}}"#
+        ));
+        assert_eq!(
+            !fight(&mut game, &kill, &none()).is_empty(),
+            hit,
+            "{raycast}"
+        );
+    }
+}
+
+/// Players are hit only with `target_players`, and only the ones the bot
+/// may target: a friend (left out of that set) never is.
+#[test]
+fn players_are_hit_only_when_asked_and_never_friends() {
+    let on = r#"{"enabled": true, "range": 6.0, "target_players": true}"#;
+    let target = |players: &HashSet<Uuid>, json: &str| {
+        let mut game = game();
+        let player = make_basic_add_entity(EntityKind::Player, 9, Vec3::new(2.5, 64., 0.5));
+        game.sim.receive_packet(player);
+        game.ticks(12);
+        game.sent();
+        fight(&mut game, &kill_with(json), players)
+    };
+    let known = HashSet::from([Uuid::from_u128(1234)]);
+    assert_eq!(target(&known, on), [9], "a stranger is hit");
+    assert!(target(&none(), on).is_empty(), "a friend or unknown is not");
+    let off = r#"{"enabled": true, "range": 6.0}"#;
+    assert!(target(&known, off).is_empty(), "players are off by default");
+}
+
+/// Neutral mobs only with `target_neutral`, and by default only angry ones.
+#[test]
+fn neutral_mobs_need_the_switch() {
+    let hit = |json: &str| {
+        let mut game = game();
+        let mob = make_basic_add_entity(EntityKind::Enderman, 11, Vec3::new(2.5, 64., 0.5));
+        game.sim.receive_packet(mob);
+        game.ticks(12);
+        game.sent();
+        fight(&mut game, &kill_with(json), &none())
+    };
+    assert!(hit(r#"{"enabled": true, "range": 6.0}"#).is_empty());
+    let neutral = r#"{"enabled": true, "range": 6.0, "target_neutral": true}"#;
+    assert!(hit(neutral).is_empty(), "calm: left alone");
+    let all =
+        r#"{"enabled": true, "range": 6.0, "target_neutral": true, "only_aggressive": false}"#;
+    assert_eq!(hit(all), [11]);
+}
+
+/// `attack_delay_ticks` holds the next hit back on top of the cooldown.
+#[test]
+fn an_attack_delay_waits_after_a_hit() {
+    let hits = |delay: u32| {
+        let mut game = game();
+        zombie_east(&mut game, 2.5);
+        let kill = kill_with(&format!(
+            r#"{{"enabled": true, "range": 6.0, "attack_delay_ticks": {delay}}}"#
+        ));
+        let mut attack = idle::Attack::default();
+        // far longer than a cooldown, but under it plus the delay
+        for tick in 100..170 {
+            let scan = tick % 4 == 0;
+            game.bot(|bot| {
+                idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None, &none())
+            });
+            game.ticks(1);
+        }
+        attacks(&game.sent()).len()
+    };
+    // the clock is real time in `charged`, so a long delay stops the second hit
+    assert!(hits(0) >= 1);
+    assert_eq!(hits(200), 1, "one hit, then the delay holds");
 }

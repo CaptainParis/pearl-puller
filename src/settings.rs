@@ -261,7 +261,7 @@ fn attach_stub() -> Value {
     })
 }
 
-fn lookup<'a>(tree: &'a Value, path: &str) -> Option<&'a Value> {
+pub fn lookup<'a>(tree: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = tree;
     for s in segments(path) {
         cur = match cur {
@@ -663,6 +663,7 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     // a long wait set under the old values must not outlast them
     if old.anti_afk != live.anti_afk {
         inner.next_swing = None;
+        inner.afk = Default::default();
     }
     if old.supplies.barrel != live.supplies.barrel
         || old.supplies.restock_every_s != live.supplies.restock_every_s
@@ -687,10 +688,11 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
         .set_cooldown(Duration::from_secs(live.cooldown_s));
     state.players.set_enabled(live.tracks_players());
     state.texts.set(live.reads_queue());
-    state.events.set(live.auto_disconnect.watches_pops());
-    if !live.auto_disconnect.watches_pops() {
+    state.events.set(live.watches_pops());
+    if !live.watches_pops() {
         inner.autolog.pop_at = None;
     }
+    state.hooks.set_pings(&live.notify.events);
     if !live.tracks_players() {
         inner.forget_players();
         state.players.set_live(false);
@@ -1552,6 +1554,146 @@ mod tests {
         );
         assert_eq!(inner.base_name, None);
         assert_eq!(state.cfg().base_name, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zenith_options_are_settings() {
+        use crate::{
+            idle::{Priority, WeaponMaterial, WeaponType},
+            supplies::FoodMode,
+            webhook::Kind as Hook,
+        };
+        let b = base(json!({}));
+        let o = Map::new();
+        let get = |path: &str, text: &str| set(&b, &o, path, text).unwrap().live;
+        let c = get("auto_kill.attack_delay_ticks", "5");
+        assert_eq!(c.auto_kill.attack_delay_ticks, 5);
+        assert!(
+            get("auto_kill.target_players", "on")
+                .auto_kill
+                .target_players
+        );
+        assert!(
+            !get("auto_kill.target_hostile", "off")
+                .auto_kill
+                .target_hostile
+        );
+        assert!(
+            get("auto_kill.target_neutral", "on")
+                .auto_kill
+                .target_neutral
+        );
+        assert!(
+            !get("auto_kill.only_aggressive", "off")
+                .auto_kill
+                .only_aggressive
+        );
+        assert!(
+            !get("auto_kill.weapon_switch", "off")
+                .auto_kill
+                .weapon_switch
+        );
+        assert!(!get("auto_kill.raycast", "off").auto_kill.raycast);
+        let k = get("auto_kill.weapon_type", "axe").auto_kill;
+        assert_eq!(k.weapon_type, WeaponType::Axe);
+        let k = get("auto_kill.weapon_material", "netherite").auto_kill;
+        assert_eq!(k.weapon_material, WeaponMaterial::Netherite);
+        assert_eq!(
+            get("auto_kill.priority", "none").auto_kill.priority,
+            Priority::None
+        );
+        assert!(set(&b, &o, "auto_kill.weapon_type", "bow").is_err());
+        assert!(set(&b, &o, "auto_kill.weapon_material", "gold").is_err());
+        assert!(set(&b, &o, "auto_kill.priority", "weakest").is_err());
+        assert!(set(&b, &o, "auto_kill.attack_delay_ticks", "201").is_err());
+        assert!(set(&b, &o, "auto_kill.mobs", "zombie, player").is_err());
+        // supplies
+        let s = get("supplies.eat_health", "12").supplies;
+        assert_eq!(s.eat_health, 12);
+        assert!(get("supplies.eat_warning", "on").supplies.eat_warning);
+        assert!(get("supplies.unsafe_food", "on").supplies.unsafe_food);
+        let s = get("supplies.food_mode", "blacklist").supplies;
+        assert_eq!(s.food_mode, FoodMode::Blacklist);
+        let s = get("supplies.food_list", "cooked_beef,bread").supplies;
+        assert_eq!(s.food_list, ["cooked_beef", "bread"]);
+        assert!(set(&b, &o, "supplies.eat_health", "21").is_err());
+        assert!(set(&b, &o, "supplies.food_list", "cooked_beff").is_err());
+        assert!(set(&b, &o, "supplies.food_mode", "some").is_err());
+        // totem
+        assert_eq!(get("totem.health", "8").totem.health, 8);
+        assert!(get("totem.pop_alert", "on").totem.pop_alert);
+        assert!(get("totem.no_totems_alert", "on").totem.no_totems_alert);
+        assert!(set(&b, &o, "totem.health", "21").is_err());
+        // anti afk
+        let a = get("anti_afk.rotate", "on").anti_afk;
+        assert!(a.rotate && a.swing && a.enabled, "the swing stays");
+        assert_eq!(get("anti_afk.walk_ticks", "100").anti_afk.walk_ticks, 100);
+        assert!(!get("anti_afk.safe_walk", "off").anti_afk.safe_walk);
+        assert!(get("anti_afk.only_in_liquid", "on").anti_afk.only_in_liquid);
+        assert!(!get("anti_afk.swing", "off").anti_afk.swing);
+        assert!(set(&b, &o, "anti_afk.jump_ticks", "5").is_err());
+        assert!(set(&b, &o, "anti_afk.sneak_ticks", "99999999").is_err());
+        // the rest
+        assert!(get("auto_armor", "on").auto_armor);
+        let r = get("auto_respawn.delay_ms", "1500").auto_respawn;
+        assert_eq!((r.enabled, r.delay_ms), (true, 1500));
+        assert!(!get("auto_respawn.enabled", "off").auto_respawn.enabled);
+        assert!(set(&b, &o, "auto_respawn.delay_ms", "60001").is_err());
+        let r = get("auto_reconnect.max_attempts", "3").auto_reconnect;
+        assert_eq!((r.delay_s, r.max_attempts), (5, 3));
+        assert_eq!(
+            get("auto_reconnect.delay_s", "30").auto_reconnect.delay_s,
+            30
+        );
+        assert!(set(&b, &o, "auto_reconnect.delay_s", "0").is_err());
+        let n = get("notify.events", "death, totem_pop").notify;
+        assert_eq!(n.events, [Hook::Death, Hook::TotemPop]);
+        assert!(set(&b, &o, "notify.events", "everyone").is_err());
+        for p in [
+            "auto_kill.raycast",
+            "supplies.food_list",
+            "totem.health",
+            "anti_afk.walk",
+            "auto_armor",
+            "auto_respawn",
+            "auto_reconnect",
+            "notify.events",
+        ] {
+            assert_eq!(kind(p), Kind::Live, "{p}");
+        }
+        // config.json takes the same keys, and a typo is refused
+        let file = json!({"auto_kill": {"target_players": true}, "totem": {"health": 6},
+            "notify": {"events": ["death"]}, "anti_afk": {"jump": true}});
+        let c = check(&base(file), &Map::new()).unwrap();
+        assert!(c.auto_kill.target_players && c.totem.health == 6 && c.anti_afk.jump);
+        assert!(check(&base(json!({"totem": {"helth": 6}})), &Map::new()).is_err());
+    }
+
+    #[test]
+    fn new_options_reach_the_running_bot() {
+        let (state, mut inner, dir) = state_in("zenith_apply", json!({}));
+        // a changed anti-AFK option starts its clocks over
+        inner.afk.due(&state.cfg().anti_afk, 0, || 0);
+        super::set(&state, &mut inner, "anti_afk.rotate", "on").unwrap();
+        assert_eq!(
+            inner.afk.due(&state.cfg().anti_afk, 1, || 0),
+            crate::idle::Afk::default()
+        );
+        // pop alerts need the packets that count them
+        assert!(!state.events.get());
+        super::set(&state, &mut inner, "totem.pop_alert", "on").unwrap();
+        assert!(state.events.get());
+        super::set(&state, &mut inner, "totem.pop_alert", "off").unwrap();
+        assert!(!state.events.get());
+        inner.autolog.popped(0);
+        super::set(&state, &mut inner, "totem.no_totems_alert", "on").unwrap();
+        assert!(inner.autolog.pop_at.is_some());
+        super::set(&state, &mut inner, "totem.no_totems_alert", "off").unwrap();
+        assert!(inner.autolog.pop_at.is_none(), "nothing to count any more");
+        // the kill aura's copy follows
+        super::set(&state, &mut inner, "auto_kill.target_players", "on").unwrap();
+        assert!(inner.auto_kill.target_players);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,6 +13,7 @@ mod config;
 mod detect;
 mod idle;
 mod job;
+mod life;
 mod messages;
 mod packets;
 mod pilot;
@@ -79,8 +80,8 @@ const MAX_PULL_STATES: usize = 512;
 /// change: the new world's chunks and name are still coming in.
 const SWEEP_AFTER_WORLD_TICKS: u64 = 200;
 
-/// The wait before the first reconnect, doubled for each quick disconnect
-/// in a row up to [`RECONNECT_MAX`].
+/// The wait before the first reconnect (`auto_reconnect.delay_s`), doubled
+/// for each quick disconnect in a row up to [`RECONNECT_MAX`].
 const RECONNECT_BASE: Duration = Duration::from_secs(5);
 const RECONNECT_MAX: Duration = Duration::from_secs(600);
 /// A session this long was a real one: the next wait starts over.
@@ -108,7 +109,14 @@ impl Backoff {
         self.logged_in = None;
     }
 
-    fn down(&mut self, now: std::time::Instant) -> Duration {
+    /// `base` is the first wait. `None` once `max_attempts` (0 is no limit)
+    /// quick disconnects came in a row: the bot gives up.
+    fn down(
+        &mut self,
+        now: std::time::Instant,
+        base: Duration,
+        max_attempts: u32,
+    ) -> Option<Duration> {
         let stable = self
             .logged_in
             .take()
@@ -118,8 +126,11 @@ impl Backoff {
         } else {
             self.quick.saturating_add(1)
         };
+        if max_attempts > 0 && self.quick > max_attempts {
+            return None;
+        }
         let shift = (self.quick - 1).min(16);
-        (RECONNECT_BASE * 2u32.pow(shift)).min(RECONNECT_MAX)
+        Some((base * 2u32.pow(shift)).min(RECONNECT_MAX.max(base)))
     }
 }
 
@@ -369,6 +380,14 @@ struct Inner {
     eat_fails: u32,
     /// When the arm swings next (anti-AFK).
     next_swing: Option<std::time::Instant>,
+    /// When the other anti-AFK actions are due.
+    afk: idle::AfkClock,
+    /// No armour click before this tick.
+    armor_next: u64,
+    /// No more "out of food" warnings before this.
+    next_food_warning: Option<std::time::Instant>,
+    /// A death between two ticks (see [`life`]).
+    death: life::Death,
     /// Auto-totem and auto-kill between two ticks.
     totem: idle::Totem,
     attack: idle::Attack,
@@ -844,10 +863,12 @@ async fn main() -> AppExit {
     let players = tap.players();
     players.set_enabled(cfg.tracks_players());
     let events = tap.events();
-    events.set(cfg.auto_disconnect.watches_pops());
+    events.set(cfg.watches_pops());
+    let hooks = Webhooks::start(&cfg.webhooks);
+    hooks.set_pings(&cfg.notify.events);
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
-        hooks: Webhooks::start(&cfg.webhooks),
+        hooks,
         cfg: config::Live::new(cfg),
         base: Arc::new(parking_lot::RwLock::new(base)),
         inner: Arc::new(Mutex::new(inner)),
@@ -875,7 +896,15 @@ async fn main() -> AppExit {
         let name = account.username();
         handle.set_motd(Some(cfg.server_list.motd(&offline, name, None)));
     }
-    let mut builder = ClientBuilder::new()
+    // the bot respawns itself (see [`life`]): after a delay, or not at all
+    use azalea::app::PluginGroup;
+    let mut builder = ClientBuilder::new_without_plugins()
+        .add_plugins(azalea::DefaultPlugins)
+        .add_plugins(
+            azalea::bot::DefaultBotPlugins
+                .build()
+                .disable::<azalea::auto_respawn::AutoRespawnPlugin>(),
+        )
         .set_handler(handle)
         .set_state(state)
         .add_plugins((tap, packets::PickOnTicks));
@@ -1015,7 +1044,21 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                         inner.backoff.reset();
                         p.wait
                     }
-                    None => Some(inner.backoff.down(std::time::Instant::now())),
+                    None => {
+                        let re = &state.cfg().auto_reconnect;
+                        let wait = inner.backoff.down(
+                            std::time::Instant::now(),
+                            re.base(),
+                            re.max_attempts,
+                        );
+                        if wait.is_none() {
+                            println!(
+                                "giving up after {} rejoin attempts (auto_reconnect.max_attempts)",
+                                re.max_attempts
+                            );
+                        }
+                        wait
+                    }
                 };
                 // under the lock, so a connect asked for through the API
                 // can't come between the disconnect and the wait set here
@@ -1025,9 +1068,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                         set_reconnect_delay(&bot, wait);
                     }
                     None => {
-                        println!(
-                            "disconnected: staying offline (auto_disconnect.reconnect is never)"
-                        );
+                        println!("disconnected: staying offline (until /connect or a restart)");
                         park_reconnect(&bot);
                     }
                 }
@@ -1035,9 +1076,24 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::ConnectionFailed(e) => {
             let mut inner = state.inner.lock();
-            let wait = inner.backoff.down(std::time::Instant::now());
-            println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
-            set_reconnect_delay(&bot, wait);
+            let re = &state.cfg().auto_reconnect;
+            let wait = inner
+                .backoff
+                .down(std::time::Instant::now(), re.base(), re.max_attempts);
+            match wait {
+                Some(wait) => {
+                    println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
+                    set_reconnect_delay(&bot, wait);
+                }
+                None => {
+                    println!(
+                        "couldn't connect ({e}): giving up after {} attempts \
+                         (auto_reconnect.max_attempts)",
+                        re.max_attempts
+                    );
+                    park_reconnect(&bot);
+                }
+            }
         }
         Event::AddPlayer(info) | Event::UpdatePlayer(info) => {
             let mut inner = state.inner.lock();
@@ -1631,6 +1687,7 @@ fn on_tick(bot: &Client, state: &State) {
         seed_players(bot, state, &mut inner);
     }
     retry_players(bot, state, &mut inner);
+    life::tick(bot, state, &mut inner);
     autolog::tick(bot, state, &mut inner, tick);
     if let Some(msg) = inner.outbox.release(active, tick) {
         bot.chat(msg);
@@ -1638,10 +1695,18 @@ fn on_tick(bot: &Client, state: &State) {
     // before the idle tick: auto-kill leaves the held slot alone while a
     // totem swap is under way
     let leaving = inner.autolog.pending.is_some();
-    if state.cfg().auto_totem
+    let cfg = state.cfg();
+    // with a health rule the check is every tick (a burst of damage can't
+    // wait half a second); it is a component read until health is low
+    let looks =
+        inner.totem.swapping() || cfg.totem.health > 0 || tick.is_multiple_of(TOTEM_CHECK_TICKS);
+    if cfg.auto_totem
         && !active
         && !leaving
-        && (inner.totem.swapping() || tick.is_multiple_of(TOTEM_CHECK_TICKS))
+        && looks
+        && (inner.totem.swapping()
+            || cfg.totem.health == 0
+            || idle::totem_wanted(cfg.totem.health, bot.health().unwrap_or(20.0)))
         && !state.hands.taken()
     {
         // a click in the inventory only while the bot stands idle
@@ -1681,24 +1746,59 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         // plenty. A mob aimed at is followed up every tick. No new mob
         // (and no weapon change) while auto-totem holds a slot for its swap.
         let scan = tick.is_multiple_of(4);
-        if !inner.totem.swapping()
-            && (scan || inner.attack.aiming())
-            && idle::attack_nearest(
+        if !inner.totem.swapping() && (scan || inner.attack.aiming()) {
+            // who may be hit is read from the tab list, only on a scanning
+            // tick and only with players as targets
+            let players = if scan && inner.auto_kill.target_players {
+                targetable_players(bot, state, inner)
+            } else {
+                HashSet::new()
+            };
+            if idle::attack_nearest(
                 bot,
                 &inner.auto_kill,
                 &mut inner.attack,
                 (tick, scan, act::stationary(bot)),
                 state.server.lock().tps(),
-            )
-        {
-            return;
+                &players,
+            ) {
+                return;
+            }
         }
     }
     let now = std::time::Instant::now();
-    if cfg.anti_afk.enabled && inner.next_swing.is_none_or(|t| now >= t) {
+    if cfg.anti_afk.enabled && cfg.anti_afk.swing && inner.next_swing.is_none_or(|t| now >= t) {
         let every = Duration::from_secs(cfg.anti_afk.every_s);
         inner.next_swing = Some(idle::next_swing(now, every, rand::random()));
         act::swing(bot);
+    }
+    let afk = inner.afk.due(&cfg.anti_afk, tick, rand::random);
+    if afk.unsneak {
+        let _ = bot.set_crouching(false);
+    }
+    if afk.rotate {
+        let yaw = rand::random::<f32>() * 360.0 - 180.0;
+        let pitch = rand::random::<f32>() * 60.0 - 30.0;
+        let _ = bot.set_direction(yaw, pitch);
+    }
+    if afk.jump && idle::may_jump(cfg.anti_afk.only_in_liquid, idle::in_liquid(bot)) {
+        bot.jump();
+    }
+    if afk.sneak {
+        let _ = bot.set_crouching(true);
+    }
+    if afk.walk && act::stationary(bot) && afk_walk(bot, state, inner, &cfg.anti_afk) {
+        return;
+    }
+    if cfg.auto_armor
+        && tick.is_multiple_of(20)
+        && tick >= inner.armor_next
+        && !inner.totem.swapping()
+        && !state.hands.taken()
+        && act::stationary(bot)
+        && idle::equip_armor(bot)
+    {
+        inner.armor_next = tick + idle::ARMOR_SETTLE_TICKS;
     }
     if cfg.auto_look.enabled && tick.is_multiple_of(10) {
         idle::look_at_player(bot, cfg.auto_look.range);
@@ -1720,7 +1820,15 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     if tick.is_multiple_of(20) {
         let cfg = &state.cfg().supplies;
         let now = std::time::Instant::now();
-        if inner.next_eat.is_none_or(|t| now >= t) && supplies::wants_to_eat(bot, cfg) {
+        let need = if inner.next_eat.is_none_or(|t| now >= t) {
+            supplies::eat_need(bot, cfg)
+        } else {
+            supplies::Need::No
+        };
+        if let supplies::Need::NoFood(food) = need {
+            warn_no_food(state, inner, food);
+        }
+        if need == supplies::Need::Food {
             inner.busy = true;
             tokio::spawn(eat(bot.clone(), state.clone()));
         } else if inner.next_restock.is_none_or(|t| now >= t)
@@ -1732,6 +1840,99 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         }
     }
 }
+
+/// How long between two "out of food" warnings (10 minutes).
+const FOOD_WARNING_EVERY: Duration = Duration::from_secs(600);
+
+/// Tell the admin the bot should eat and has nothing it may eat, if
+/// `supplies.eat_warning` is on: the log, an attached pilot and the
+/// webhooks. Not more than once in [`FOOD_WARNING_EVERY`].
+fn warn_no_food(state: &State, inner: &mut Inner, food: u32) {
+    if !state.cfg().supplies.eat_warning {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if inner.next_food_warning.is_some_and(|t| now < t) {
+        return;
+    }
+    inner.next_food_warning = Some(now + FOOD_WARNING_EVERY);
+    println!("out of food (food level {food})");
+    notify_pilot(state, &format!("§c[pp] out of food §7(food level {food})"));
+    state.hooks.send(Hook::NoFood { food });
+}
+
+/// The players auto-kill may hit: in the tab list, and no friend, chamber
+/// owner, ignored player or one who may attach (see [`idle::targetable_players`]).
+fn targetable_players(bot: &Client, state: &State, inner: &Inner) -> HashSet<Uuid> {
+    let Ok(tab) = bot.tab_list() else {
+        return HashSet::new();
+    };
+    let cfg = state.cfg();
+    let owners: HashSet<Uuid> = inner.registry.chambers.iter().map(|c| c.owner).collect();
+    let known = autolog::Known {
+        ignore: &cfg.visual_range.ignore,
+        friends: &cfg.friends,
+        allow: &inner.attach_allow,
+        chamber_owner: false,
+    };
+    // also those who may pull: whitelisted players
+    let mut out = idle::targetable_players(
+        tab.iter().map(|(u, p)| (*u, p.profile.name.as_str())),
+        &known,
+        &owners,
+    );
+    for u in &cfg.whitelist {
+        out.remove(u);
+    }
+    out
+}
+
+/// Step from home and back, as an anti-AFK action: false if nothing is
+/// started (no home, too far from it, no safe spot).
+fn afk_walk(bot: &Client, state: &State, inner: &mut Inner, afk: &idle::AntiAfk) -> bool {
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    let Some(home) = inner.home_in(dimension.as_deref()) else {
+        return false;
+    };
+    let Ok(here) = bot.position() else {
+        return false;
+    };
+    if here.distance_to(home.center()) > idle::WALK_RADIUS + 0.5 {
+        return false;
+    }
+    let Some(target) = idle::walk_target(home, rand::random(), afk.safe_walk, |p| {
+        idle::standable_at(bot, p)
+    }) else {
+        return false;
+    };
+    inner.busy = true;
+    tokio::spawn(afk_walk_task(bot.clone(), state.clone(), home, target));
+    true
+}
+
+/// The walk to `target` and back to `home`, cut short by an attach or a
+/// pull.
+async fn afk_walk_task(bot: Client, state: State, home: BlockPos, target: BlockPos) {
+    let _busy = BusyGuard(state.inner.clone());
+    let deadline = Instant::now() + AFK_WALK_DEADLINE;
+    let walk = async {
+        let there = pull::goto_near(&bot, target, AFK_WALK_REACH, deadline).await;
+        bot.wait_ticks(10).await;
+        let back = pull::goto_near(&bot, home, AFK_WALK_REACH, deadline).await;
+        there && back
+    };
+    if walk_home_stoppable(&bot, &state, walk).await == Home::Failed {
+        // a failed step leaves the bot where it is: the drift check brings
+        // it home
+        println!("anti-AFK walk to {target} failed");
+    }
+}
+
+/// The longest an anti-AFK step may take, there and back.
+const AFK_WALK_DEADLINE: Duration = Duration::from_secs(15);
+/// Eye distance to a block's middle that counts as standing on it: about
+/// half a block sideways.
+const AFK_WALK_REACH: f64 = 1.25;
 
 /// Ticks between two looks at the offhand for auto-totem (half a second).
 const TOTEM_CHECK_TICKS: u64 = 10;
@@ -1755,7 +1956,8 @@ async fn eat(bot: Client, state: State) {
     let _hands = state.hands.take();
     // an attach or a pull that comes in ends it
     let stop = stop_on_attach_or_job(bot.clone(), state.clone());
-    let ate = pull::before_attach(supplies::eat(&bot), stop);
+    let cfg = state.cfg();
+    let ate = pull::before_attach(supplies::eat(&bot, &cfg.supplies), stop);
     let ate = ate.await;
     let mut inner = state.inner.lock();
     match ate {
@@ -1787,7 +1989,7 @@ async fn restock(bot: Client, state: State) {
         0
     };
     settle_home_here(&bot, &state);
-    let before = supplies::counts(&bot);
+    let before = supplies::counts(&bot, &cfg.supplies);
     // Some(false): failed or nothing gained
     let trip = async {
         let got = supplies::restock(&bot, &cfg.supplies, want_pearls, cfg.reach, deadline).await;

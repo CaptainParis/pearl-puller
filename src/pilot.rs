@@ -42,6 +42,8 @@ pub const KNOWN_TRAPDOORS_CAP: usize = 1024;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
+    /// The options of one command (`help killaura`).
+    HelpFor(String),
     Status,
     Chambers,
     Pulls,
@@ -71,11 +73,21 @@ pub enum Command {
     Unset(String),
     /// A shortcut: this setting to this value (`killaura on`).
     Change(&'static str, String),
+    /// Add to, remove from or empty a list setting (`killaura custom add
+    /// wolf`).
+    ListEdit(&'static str, ListOp, String),
     /// A command said wrong: how to say it.
     Usage(&'static str),
     /// Disconnect.
     Leave,
     Unknown(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOp {
+    Add,
+    Del,
+    Clear,
 }
 
 /// The names `/pp help` lists, for "did you mean".
@@ -94,6 +106,10 @@ pub const NAMES: &[&str] = &[
     "friend",
     "autoeat",
     "autototem",
+    "autoarmor",
+    "autorespawn",
+    "autoreconnect",
+    "notify",
     "afk",
     "look",
     "drop",
@@ -147,10 +163,39 @@ fn count(path: &'static str, l: &[&str], usage: &'static str) -> Command {
     }
 }
 
+/// `add|del <id>` or `clear` on a list setting, for `l` after its name.
+fn list_edit(path: &'static str, l: &[&str], usage: &'static str) -> Command {
+    match l {
+        [] => Command::Get(path.to_owned()),
+        ["clear"] => Command::ListEdit(path, ListOp::Clear, String::new()),
+        [verb @ ("add" | "del" | "rm" | "remove"), id] => Command::ListEdit(
+            path,
+            if *verb == "add" {
+                ListOp::Add
+            } else {
+                ListOp::Del
+            },
+            (*id).to_owned(),
+        ),
+        _ => Command::Usage(usage),
+    }
+}
+
 fn killaura(l: &[&str]) -> Command {
-    const USAGE: &str = "killaura [on|off|range <n>|mobs <ids>|tps on|off]";
+    const USAGE: &str = "killaura [on|off|range <n>|mobs <ids>|...] (help killaura)";
+    let sw = |path: &'static str, w: &str| {
+        onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v))
+    };
+    let word = |path: &'static str, w: &str, ok: &[&str]| {
+        if ok.contains(&w) {
+            Command::Change(path, w.to_owned())
+        } else {
+            Command::Usage(USAGE)
+        }
+    };
     match l {
         [] => Command::Killaura,
+        ["custom" | "targetcustom"] => Command::Get("auto_kill.mobs".to_owned()),
         [w] => match (onoff(w), number(w)) {
             (Some(v), _) => Command::Change("auto_kill.enabled", v),
             (_, Some(n)) => Command::Change("auto_kill.range", n),
@@ -162,9 +207,25 @@ fn killaura(l: &[&str]) -> Command {
         ["mobs" | "mob", list @ ..] if !list.is_empty() => {
             Command::Change("auto_kill.mobs", list.join(","))
         }
-        ["tps", w] => onoff(w).map_or(Command::Usage(USAGE), |v| {
-            Command::Change("auto_kill.tps_adapt", v)
+        ["tps", w] => sw("auto_kill.tps_adapt", w),
+        ["delay" | "attackdelay", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_kill.attack_delay_ticks", n)
         }),
+        ["players" | "player", w] => sw("auto_kill.target_players", w),
+        ["hostile", w] => sw("auto_kill.target_hostile", w),
+        ["neutral", w] => sw("auto_kill.target_neutral", w),
+        ["aggressive" | "onlyaggressive", w] => sw("auto_kill.only_aggressive", w),
+        ["custom" | "targetcustom", rest @ ..] => list_edit("auto_kill.mobs", rest, USAGE),
+        ["named" | "ignorenamed", w] => sw("auto_kill.skip_named", w),
+        ["weaponswitch" | "switch", w] => sw("auto_kill.weapon_switch", w),
+        ["weapontype" | "type", t] => word("auto_kill.weapon_type", t, &["any", "sword", "axe"]),
+        ["weaponmaterial" | "material", m] => word(
+            "auto_kill.weapon_material",
+            m,
+            &["any", "diamond", "netherite"],
+        ),
+        ["raycast", w] => sw("auto_kill.raycast", w),
+        ["priority", p] => word("auto_kill.priority", p, &["none", "nearest"]),
         _ => Command::Usage(USAGE),
     }
 }
@@ -224,19 +285,191 @@ fn autolog(l: &[&str]) -> Command {
 }
 
 fn eat(l: &[&str]) -> Command {
-    const USAGE: &str = "autoeat [on|off|<food level>|keep <n>]";
+    const USAGE: &str = "autoeat [on|off|<food level>|keep <n>|...] (help autoeat)";
+    let num = |path: &'static str, n: &str| match n {
+        "off" | "none" => Command::Change(path, "0".to_owned()),
+        n => number(n).map_or(Command::Usage(USAGE), |n| Command::Change(path, n)),
+    };
+    let sw = |path: &'static str, w: &str| {
+        onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v))
+    };
     match l {
         [] => Command::Settings("supplies".to_owned()),
         ["on"] => Command::Change("supplies.eat_below", "14".to_owned()),
         ["off"] => Command::Change("supplies.eat_below", "0".to_owned()),
-        [n] | ["below", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+        ["list", rest @ ..] => list_edit("supplies.food_list", rest, USAGE),
+        [n] | ["below" | "hunger", n] => number(n).map_or(Command::Usage(USAGE), |n| {
             Command::Change("supplies.eat_below", n)
         }),
         ["keep", n] => number(n).map_or(Command::Usage(USAGE), |n| {
             Command::Change("supplies.keep_food", n)
         }),
+        ["health", n] => num("supplies.eat_health", n),
+        ["warning" | "warn", w] => sw("supplies.eat_warning", w),
+        ["unsafe" | "allowunsafefood", w] => sw("supplies.unsafe_food", w),
+        ["mode", m @ ("all" | "whitelist" | "blacklist")] => {
+            Command::Change("supplies.food_mode", (*m).to_owned())
+        }
         _ => Command::Usage(USAGE),
     }
+}
+
+/// `autototem`: on or off, and its options.
+fn totem(l: &[&str]) -> Command {
+    const USAGE: &str = "autototem [on|off|health <n>|popalert on|off|nototems on|off]";
+    let sw = |path: &'static str, w: &str| {
+        onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v))
+    };
+    match l {
+        [] => Command::Get("auto_totem".to_owned()),
+        ["health", "off" | "none" | "always"] => Command::Change("totem.health", "0".to_owned()),
+        ["health", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("totem.health", n)
+        }),
+        ["popalert" | "pop", w] => sw("totem.pop_alert", w),
+        ["nototemsalert" | "nototems" | "none", w] => sw("totem.no_totems_alert", w),
+        [w] => sw("auto_totem", w),
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// `afk`: on or off, a number of seconds, or an action's switch and delay.
+fn afk(l: &[&str]) -> Command {
+    const USAGE: &str = "afk [on|off|<seconds>|rotate|walk|jump|sneak|swing ...] (help afk)";
+    let action = |a: &str| match a {
+        "rotate" => Some(("anti_afk.rotate", "anti_afk.rotate_ticks")),
+        "walk" => Some(("anti_afk.walk", "anti_afk.walk_ticks")),
+        "jump" => Some(("anti_afk.jump", "anti_afk.jump_ticks")),
+        "sneak" => Some(("anti_afk.sneak", "anti_afk.sneak_ticks")),
+        // the swing's delay is the old one, in seconds
+        "swing" => Some(("anti_afk.swing", "anti_afk.every_s")),
+        _ => None,
+    };
+    let sw = |path: &'static str, w: &str| {
+        onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v))
+    };
+    match l {
+        ["walk", "safe", w] | ["safewalk", w] => sw("anti_afk.safe_walk", w),
+        ["jump", "liquid" | "onlyinliquid", w] | ["onlyinliquid", w] => {
+            sw("anti_afk.only_in_liquid", w)
+        }
+        [a, w] if action(a).is_some() => sw(action(a).map_or("", |p| p.0), w),
+        [a, "delay", n] if action(a).is_some() => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change(action(a).map_or("", |p| p.1), n)
+        }),
+        _ => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", l),
+    }
+}
+
+/// `autorespawn`: on or off, and the wait in milliseconds.
+fn respawn(l: &[&str]) -> Command {
+    const USAGE: &str = "autorespawn [on|off|delay <ms>]";
+    match l {
+        [] => Command::Settings("auto_respawn".to_owned()),
+        ["delay", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_respawn.delay_ms", n)
+        }),
+        [w] => onoff(w).map_or(Command::Usage(USAGE), |v| {
+            Command::Change("auto_respawn.enabled", v)
+        }),
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// `autoreconnect`: the first wait in seconds and the attempts (0 never
+/// gives up).
+fn reconnect(l: &[&str]) -> Command {
+    const USAGE: &str = "autoreconnect [delay <s>|attempts <n>|attempts off]";
+    match l {
+        [] => Command::Settings("auto_reconnect".to_owned()),
+        ["delay", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_reconnect.delay_s", n)
+        }),
+        ["attempts" | "maxattempts", "off" | "none" | "unlimited"] => {
+            Command::Change("auto_reconnect.max_attempts", "0".to_owned())
+        }
+        ["attempts" | "maxattempts", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_reconnect.max_attempts", n)
+        }),
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// The webhook event a word names, as its key in `notify.events`.
+fn notify_event(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "death" | "died" => "death",
+        "disconnect" | "disconnected" => "disconnected",
+        "autodisconnect" | "autolog" | "auto_disconnect" => "auto_disconnect",
+        "totempop" | "pop" | "totem_pop" => "totem_pop",
+        "nototems" | "no_totems" => "no_totems",
+        "nofood" | "no_food" | "food" => "no_food",
+        "enter" | "entered" | "player_entered" | "playerentered" => "player_entered",
+        "online" | "connected" | "join" => "connected",
+        _ => return None,
+    })
+}
+
+/// `notify`: which events ping a webhook's `mention`.
+fn notify(l: &[&str]) -> Command {
+    const USAGE: &str = "notify [clear|<event> on|off]: death, disconnect, autolog, pop, ...";
+    match l {
+        [] | ["list"] => Command::Get("notify.events".to_owned()),
+        ["clear" | "none"] => Command::ListEdit("notify.events", ListOp::Clear, String::new()),
+        [event, w] => match (notify_event(event), onoff(w)) {
+            (Some(kind), Some(v)) => Command::ListEdit(
+                "notify.events",
+                if v == "true" {
+                    ListOp::Add
+                } else {
+                    ListOp::Del
+                },
+                kind.to_owned(),
+            ),
+            _ => Command::Usage(USAGE),
+        },
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// The options of one command, for `/pp help <command>`.
+pub fn help_for(word: &str) -> Option<&'static [&'static str]> {
+    Some(match word {
+        "killaura" | "ka" => &[
+            "§b/pp killaura §7[on|off] [range <n>] [delay <ticks>]",
+            "§7mobs <ids> | custom add|del|clear <id> | named on|off",
+            "§7players|hostile|neutral|aggressive on|off | tps on|off",
+            "§7weaponswitch on|off | weapontype any|sword|axe",
+            "§7weaponmaterial any|diamond|netherite | raycast on|off",
+            "§7priority none|nearest",
+        ],
+        "autoeat" | "eat" => &[
+            "§b/pp autoeat §7[on|off] [<food level>] [keep <n>]",
+            "§7health <n> | warning on|off | unsafe on|off",
+            "§7mode all|whitelist|blacklist",
+            "§7list [add|del <item>|clear]",
+        ],
+        "autototem" | "totem" => &[
+            "§b/pp autototem §7[on|off]",
+            "§7health <n> (0 = always) | popalert on|off",
+            "§7nototems on|off",
+        ],
+        "afk" | "antiafk" => &[
+            "§b/pp afk §7[on|off] [<seconds> = swing delay]",
+            "§7swing|rotate|walk|jump|sneak on|off",
+            "§7rotate|walk|jump|sneak delay <ticks>",
+            "§7walk safe on|off | jump liquid on|off",
+        ],
+        "autoarmor" | "armor" => &["§b/pp autoarmor §7[on|off]"],
+        "autorespawn" | "respawn" => &["§b/pp autorespawn §7[on|off] [delay <ms>]"],
+        "autoreconnect" => &["§b/pp autoreconnect §7[delay <s>] [attempts <n>|off]"],
+        "notify" => &[
+            "§b/pp notify §7[<event> on|off] [clear]",
+            "§7death disconnect autolog pop nototems nofood",
+            "§7enter online: these ping a webhook's mention",
+        ],
+        _ => return None,
+    })
 }
 
 /// `afk` and `look`: on or off, or a number (seconds, blocks).
@@ -265,7 +498,10 @@ pub fn parse(command: &str) -> Command {
     let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let l: Vec<&str> = lower.iter().map(String::as_str).collect();
     match word.as_str() {
-        "help" | "?" => Command::Help,
+        "help" | "?" => match l.first() {
+            Some(w) if help_for(w).is_some() => Command::HelpFor((*w).to_owned()),
+            _ => Command::Help,
+        },
         "status" | "s" => Command::Status,
         "chambers" | "c" | "list" => Command::Chambers,
         "pulls" | "queue" | "q" => Command::Pulls,
@@ -290,13 +526,17 @@ pub fn parse(command: &str) -> Command {
             Command::Friend(args.iter().map(|a| (*a).to_owned()).collect())
         }
         "autoeat" | "eat" => eat(&l),
-        "autototem" | "totem" => switch(
-            "auto_totem",
-            Command::Get("auto_totem".to_owned()),
+        "autototem" | "totem" => totem(&l),
+        "autoarmor" | "armor" => switch(
+            "auto_armor",
+            Command::Get("auto_armor".to_owned()),
             &l,
-            "autototem [on|off]",
+            "autoarmor [on|off]",
         ),
-        "afk" => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", &l),
+        "autorespawn" | "respawn" => respawn(&l),
+        "autoreconnect" => reconnect(&l),
+        "notify" => notify(&l),
+        "afk" | "antiafk" => afk(&l),
         "look" => timed("auto_look", "auto_look.enabled", "auto_look.range", &l),
         "drop" => count("drop_pearls", &l, "drop <n>"),
         "limit" => count("pearl_limit", &l, "limit <n>|off"),
@@ -327,13 +567,18 @@ pub const HELP: &[&str] = &[
     "§b/pp name [name|off] §7- base name for load",
     "§b/pp home §7- set home where the bot stands",
     "§b/pp whitelist [add|rm name] §7- who may join",
-    "§b/pp killaura [on|off|range|mobs|tps]",
+    "§b/pp killaura [on|off|range|mobs|...] §7help ka",
     "§b/pp vr [on|off|enter|leave|ignore|list]",
     "§b/pp autolog [on|off|health|totem|reconnect]",
     "§b/pp friend [list|add|rm name]",
-    "§b/pp autoeat [on|off|n] §7- eat below n food",
-    "§b/pp autototem [on|off]",
-    "§b/pp afk|look [on|off|n]",
+    "§b/pp autoeat [on|off|n|...] §7eat below n food",
+    "§b/pp autototem [on|off|health n|...]",
+    "§b/pp autoarmor [on|off]",
+    "§b/pp autorespawn [on|off|delay ms]",
+    "§b/pp autoreconnect [delay s|attempts n]",
+    "§b/pp notify [event on|off] §7webhook pings",
+    "§b/pp afk [on|off|s|rotate|walk|...]",
+    "§b/pp look [on|off|n]",
     "§b/pp drop <n> §7- pearls dropped per pull",
     "§b/pp limit <n> §7- chambers per player",
     "§b/pp settings [group] §7- every setting",
@@ -341,6 +586,7 @@ pub const HELP: &[&str] = &[
     "§b/pp setup <name> §7- new station",
     "§b/pp reset §7- forget all chambers",
     "§b/pp leave §7- disconnect",
+    "§b/pp help <command> §7- its options",
     "§7also /<command> or !<command> without pp",
 ];
 
@@ -928,6 +1174,74 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
     lines
 }
 
+/// `value` as a list entry: lowercase, without the `minecraft:` namespace
+/// (item and entity ids, event keys).
+fn list_entry(value: &str) -> String {
+    let v = value.trim().to_ascii_lowercase();
+    v.strip_prefix("minecraft:").unwrap_or(&v).to_owned()
+}
+
+/// The list `op` leaves: `list` with `entry` added, taken out or nothing.
+/// `None` if it changes nothing.
+fn edited_list(list: &[String], op: ListOp, entry: &str) -> Option<Vec<String>> {
+    let entry = list_entry(entry);
+    let at = list.iter().position(|e| list_entry(e) == entry);
+    match (op, at) {
+        (ListOp::Add, Some(_)) | (ListOp::Del, None) => None,
+        (ListOp::Add, None) => {
+            let mut out = list.to_vec();
+            out.push(entry);
+            Some(out)
+        }
+        (ListOp::Del, Some(i)) => {
+            let mut out = list.to_vec();
+            out.remove(i);
+            Some(out)
+        }
+        (ListOp::Clear, _) => (!list.is_empty()).then(Vec::new),
+    }
+}
+
+/// Change a list setting by one entry and say what it holds now.
+fn list_edit_lines(
+    state: &State,
+    inner: &mut Inner,
+    path: &str,
+    op: ListOp,
+    value: &str,
+) -> Vec<String> {
+    let tree = serde_json::to_value(&*state.cfg()).unwrap_or_default();
+    let list: Vec<String> = crate::settings::lookup(&tree, path)
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(next) = edited_list(&list, op, value) else {
+        return vec![format!(
+            "§b[pp] §f{path}: {value} {}",
+            if op == ListOp::Add {
+                "is already there"
+            } else {
+                "isn't there"
+            }
+        )];
+    };
+    match crate::settings::set_value(state, inner, path, next.clone().into()) {
+        Ok(()) => vec![format!(
+            "§b[pp] §f{path}: §7{}",
+            if next.is_empty() {
+                "empty".to_owned()
+            } else {
+                next.join(", ")
+            }
+        )],
+        Err(e) => vec![format!("§b[pp] §c{e}")],
+    }
+}
+
 /// The answer to one `/pp` command, as chat lines.
 fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<String> {
     use Command as C;
@@ -935,6 +1249,11 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
     let ago = |t: u64| ago(now.saturating_sub(t));
     match parse(command) {
         C::Help => HELP.iter().map(|l| (*l).to_owned()).collect(),
+        C::HelpFor(word) => help_for(&word)
+            .unwrap_or_default()
+            .iter()
+            .map(|l| (*l).to_owned())
+            .collect(),
         C::Status => {
             let online = inner.online_since.map_or_else(|| "offline".to_owned(), ago);
             let mut lines = vec![format!("§b[pp] §f{} §7online §f{online}", bot.username())];
@@ -961,7 +1280,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 inner.pulls.1,
                 inner.queue.len()
             ));
-            let (pearls, food) = supplies::counts(bot);
+            let (pearls, food) = supplies::counts(bot, &state.cfg().supplies);
             lines.push(format!(
                 "§7chambers §f{} §7· pearls §f{pearls} §7· food §f{food} §7· health §f{}",
                 inner.registry.chambers.len(),
@@ -1102,13 +1421,27 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 .lock()
                 .tps()
                 .map_or_else(|| "?".to_owned(), |t| format!("{t:.1}"));
-            vec![format!(
-                "§b[pp] §fkill aura {} §7range §f{} §7mobs §f{mobs} §7tps-adapt §f{} §7(server {tps} TPS)",
-                if k.enabled { "§aon" } else { "§coff" },
-                k.range,
-                if k.tps_adapt { "on" } else { "off" }
-            )]
+            let on = |b: bool| if b { "on" } else { "off" };
+            vec![
+                format!(
+                    "§b[pp] §fkill aura {} §7range §f{} §7mobs §f{mobs} §7tps-adapt §f{} §7(server {tps} TPS)",
+                    if k.enabled { "§aon" } else { "§coff" },
+                    k.range,
+                    on(k.tps_adapt)
+                ),
+                format!(
+                    "§7players §f{} §7hostile §f{} §7neutral §f{} §7(aggressive §f{}§7) delay §f{}t §7raycast §f{} §7switch §f{}",
+                    on(k.target_players),
+                    on(k.target_hostile),
+                    on(k.target_neutral),
+                    on(k.only_aggressive),
+                    k.attack_delay_ticks,
+                    on(k.raycast),
+                    on(k.weapon_switch)
+                ),
+            ]
         }
+        C::ListEdit(path, op, value) => list_edit_lines(state, inner, path, op, &value),
         C::VrList => {
             if !state.cfg().visual_range.enabled {
                 return vec!["§b[pp] §fvisual range is off §7(§b/pp vr on§7)".to_owned()];
@@ -1626,5 +1959,266 @@ mod list_tests {
                 .any(|e| crate::visual::same_entry(e, &id.to_string()))
         );
         assert!(list.iter().any(|e| crate::visual::same_entry(e, "steve")));
+    }
+
+    #[test]
+    fn killaura_options() {
+        let change = |p: &'static str, v: &str| Command::Change(p, v.to_owned());
+        let edit = |op, v: &str| Command::ListEdit("auto_kill.mobs", op, v.to_owned());
+        for (said, want) in [
+            ("pp ka delay 5", change("auto_kill.attack_delay_ticks", "5")),
+            (
+                "pp ka players on",
+                change("auto_kill.target_players", "true"),
+            ),
+            (
+                "pp ka hostile off",
+                change("auto_kill.target_hostile", "false"),
+            ),
+            (
+                "pp ka neutral on",
+                change("auto_kill.target_neutral", "true"),
+            ),
+            (
+                "pp ka aggressive off",
+                change("auto_kill.only_aggressive", "false"),
+            ),
+            ("pp ka named off", change("auto_kill.skip_named", "false")),
+            (
+                "pp ka weaponswitch off",
+                change("auto_kill.weapon_switch", "false"),
+            ),
+            (
+                "pp ka weapontype axe",
+                change("auto_kill.weapon_type", "axe"),
+            ),
+            (
+                "pp ka weaponmaterial netherite",
+                change("auto_kill.weapon_material", "netherite"),
+            ),
+            ("pp ka raycast off", change("auto_kill.raycast", "false")),
+            ("pp ka priority none", change("auto_kill.priority", "none")),
+            ("pp ka custom add Zombie", edit(ListOp::Add, "zombie")),
+            ("pp ka custom del husk", edit(ListOp::Del, "husk")),
+            ("pp ka custom clear", edit(ListOp::Clear, "")),
+            ("pp ka custom", Command::Get("auto_kill.mobs".into())),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+        for bad in [
+            "pp ka weapontype bow",
+            "pp ka weaponmaterial gold",
+            "pp ka priority weakest",
+            "pp ka players maybe",
+            "pp ka custom add",
+            "pp ka delay many",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn eat_totem_afk_and_the_rest() {
+        let change = |p: &'static str, v: &str| Command::Change(p, v.to_owned());
+        let edit = |p, op, v: &str| Command::ListEdit(p, op, v.to_owned());
+        for (said, want) in [
+            ("pp eat health 10", change("supplies.eat_health", "10")),
+            ("pp eat health off", change("supplies.eat_health", "0")),
+            ("pp eat hunger 12", change("supplies.eat_below", "12")),
+            ("pp eat warning on", change("supplies.eat_warning", "true")),
+            ("pp eat unsafe on", change("supplies.unsafe_food", "true")),
+            (
+                "pp eat mode whitelist",
+                change("supplies.food_mode", "whitelist"),
+            ),
+            ("pp eat list", Command::Get("supplies.food_list".into())),
+            (
+                "pp eat list add cooked_beef",
+                edit("supplies.food_list", ListOp::Add, "cooked_beef"),
+            ),
+            (
+                "pp eat list del bread",
+                edit("supplies.food_list", ListOp::Del, "bread"),
+            ),
+            (
+                "pp eat list clear",
+                edit("supplies.food_list", ListOp::Clear, ""),
+            ),
+            ("pp totem health 8", change("totem.health", "8")),
+            ("pp totem health off", change("totem.health", "0")),
+            (
+                "pp autototem popalert on",
+                change("totem.pop_alert", "true"),
+            ),
+            (
+                "pp totem nototems on",
+                change("totem.no_totems_alert", "true"),
+            ),
+            ("pp totem on", change("auto_totem", "true")),
+            ("pp afk rotate on", change("anti_afk.rotate", "true")),
+            ("pp antiafk walk off", change("anti_afk.walk", "false")),
+            (
+                "pp afk jump delay 100",
+                change("anti_afk.jump_ticks", "100"),
+            ),
+            (
+                "pp afk sneak delay 40",
+                change("anti_afk.sneak_ticks", "40"),
+            ),
+            (
+                "pp afk walk safe off",
+                change("anti_afk.safe_walk", "false"),
+            ),
+            (
+                "pp afk jump liquid on",
+                change("anti_afk.only_in_liquid", "true"),
+            ),
+            ("pp afk swing off", change("anti_afk.swing", "false")),
+            ("pp afk swing delay 90", change("anti_afk.every_s", "90")),
+            ("pp afk 30", change("anti_afk.every_s", "30")),
+            ("pp autoarmor on", change("auto_armor", "true")),
+            ("pp armor", Command::Get("auto_armor".into())),
+            (
+                "pp autorespawn off",
+                change("auto_respawn.enabled", "false"),
+            ),
+            (
+                "pp respawn delay 1500",
+                change("auto_respawn.delay_ms", "1500"),
+            ),
+            (
+                "pp autoreconnect delay 30",
+                change("auto_reconnect.delay_s", "30"),
+            ),
+            (
+                "pp autoreconnect attempts 5",
+                change("auto_reconnect.max_attempts", "5"),
+            ),
+            (
+                "pp autoreconnect attempts off",
+                change("auto_reconnect.max_attempts", "0"),
+            ),
+            (
+                "pp autoreconnect",
+                Command::Settings("auto_reconnect".into()),
+            ),
+            ("pp notify", Command::Get("notify.events".into())),
+            (
+                "pp notify death on",
+                edit("notify.events", ListOp::Add, "death"),
+            ),
+            (
+                "pp notify pop off",
+                edit("notify.events", ListOp::Del, "totem_pop"),
+            ),
+            (
+                "pp notify autolog on",
+                edit("notify.events", ListOp::Add, "auto_disconnect"),
+            ),
+            ("pp notify clear", edit("notify.events", ListOp::Clear, "")),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+        for bad in [
+            "pp eat mode some",
+            "pp eat list add",
+            "pp eat health x",
+            "pp totem health",
+            "pp afk rotate",
+            "pp afk rotate delay",
+            "pp afk dance on",
+            "pp autoarmor 3",
+            "pp autorespawn maybe",
+            "pp autoreconnect soon",
+            "pp notify tuesday on",
+            "pp notify death maybe",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+        for name in [
+            "autoarmor",
+            "autorespawn",
+            "autoreconnect",
+            "notify",
+            "antiafk",
+            "killaura",
+            "ka",
+            "autoeat",
+            "eat",
+            "autototem",
+            "totem",
+            "afk",
+        ] {
+            assert!(is_command(name), "{name}");
+        }
+        for name in NAMES {
+            assert!(is_command(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_notify_word_is_a_webhook_event() {
+        for word in [
+            "death",
+            "disconnect",
+            "autolog",
+            "pop",
+            "nototems",
+            "nofood",
+            "enter",
+            "online",
+        ] {
+            let Command::ListEdit(_, ListOp::Add, key) = parse(&format!("notify {word} on")) else {
+                panic!("{word}");
+            };
+            let kind: Result<crate::webhook::Kind, _> = serde_json::from_value(key.clone().into());
+            assert!(kind.is_ok(), "{word} -> {key}");
+        }
+    }
+
+    #[test]
+    fn help_has_short_lines_and_options_per_command() {
+        assert_eq!(parse("pp help"), Command::Help);
+        assert_eq!(
+            parse("pp help killaura"),
+            Command::HelpFor("killaura".into())
+        );
+        assert_eq!(parse("help ka"), Command::HelpFor("ka".into()));
+        assert_eq!(parse("pp help nonsense"), Command::Help);
+        assert!(HELP.iter().all(|l| l.len() < 60), "{HELP:?}");
+        for name in [
+            "killaura",
+            "autoeat",
+            "autototem",
+            "afk",
+            "autoarmor",
+            "autorespawn",
+            "autoreconnect",
+            "notify",
+        ] {
+            let lines = help_for(name).unwrap_or_else(|| panic!("{name}"));
+            assert!(lines.iter().all(|l| l.len() < 80), "{lines:?}");
+        }
+        assert!(help_for("status").is_none());
+    }
+
+    #[test]
+    fn lists_are_edited_one_entry_at_a_time() {
+        let list = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let ed = |l: &[&str], op, v| edited_list(&list(l), op, v);
+        assert_eq!(ed(&["a"], ListOp::Add, "B"), Some(list(&["a", "b"])));
+        assert_eq!(
+            ed(&["a"], ListOp::Add, "minecraft:A"),
+            None,
+            "already there"
+        );
+        assert_eq!(
+            ed(&["Minecraft:Zombie", "husk"], ListOp::Del, "zombie"),
+            Some(list(&["husk"]))
+        );
+        assert_eq!(ed(&["a"], ListOp::Del, "z"), None);
+        assert_eq!(ed(&["a", "b"], ListOp::Clear, ""), Some(vec![]));
+        assert_eq!(ed(&[], ListOp::Clear, ""), None);
+        assert_eq!(list_entry(" Minecraft:Cooked_Beef "), "cooked_beef");
     }
 }

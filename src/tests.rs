@@ -50,18 +50,53 @@ fn reconnect_waits_double_until_a_session_holds() {
     let t0 = std::time::Instant::now();
     let mut b = Backoff::default();
     let secs = |s: u64| Duration::from_secs(s);
+    let down = |b: &mut Backoff, t| b.down(t, RECONNECT_BASE, 0).unwrap();
     // connection failures and short sessions: 5, 10, 20 ... capped
-    assert_eq!(b.down(t0), secs(5));
-    assert_eq!(b.down(t0), secs(10));
+    assert_eq!(down(&mut b, t0), secs(5));
+    assert_eq!(down(&mut b, t0), secs(10));
     b.logged_in(t0);
-    assert_eq!(b.down(t0 + secs(30)), secs(20), "a quick session counts");
-    let waits: Vec<_> = (0..10).map(|_| b.down(t0)).collect();
+    assert_eq!(
+        down(&mut b, t0 + secs(30)),
+        secs(20),
+        "a quick session counts"
+    );
+    let waits: Vec<_> = (0..10).map(|_| down(&mut b, t0)).collect();
     assert_eq!(waits.last(), Some(&RECONNECT_MAX));
     assert!(waits.windows(2).all(|w| w[0] <= w[1]));
     // a stable session starts over
     b.logged_in(t0);
-    assert_eq!(b.down(t0 + STABLE_SESSION), secs(5));
-    assert_eq!(b.down(t0 + STABLE_SESSION), secs(10));
+    assert_eq!(down(&mut b, t0 + STABLE_SESSION), secs(5));
+    assert_eq!(down(&mut b, t0 + STABLE_SESSION), secs(10));
+}
+
+#[test]
+fn reconnect_delay_and_attempts_are_the_admins() {
+    let t0 = std::time::Instant::now();
+    let secs = |s: u64| Duration::from_secs(s);
+    // the first wait is the set delay, doubled from there
+    let mut b = Backoff::default();
+    assert_eq!(b.down(t0, secs(30), 0), Some(secs(30)));
+    assert_eq!(b.down(t0, secs(30), 0), Some(secs(60)));
+    // a delay over the usual cap is kept as it is
+    let mut b = Backoff::default();
+    assert_eq!(b.down(t0, secs(900), 0), Some(secs(900)));
+    assert_eq!(b.down(t0, secs(900), 0), Some(secs(900)));
+    // three attempts, then none; 0 is no limit
+    let mut b = Backoff::default();
+    let tries: Vec<_> = (0..5).map(|_| b.down(t0, secs(5), 3)).collect();
+    assert_eq!(
+        tries,
+        [Some(secs(5)), Some(secs(10)), Some(secs(20)), None, None]
+    );
+    let mut b = Backoff::default();
+    assert!((0..100).all(|_| b.down(t0, secs(5), 0).is_some()));
+    // a stable session gives the attempts back
+    let mut b = Backoff::default();
+    for _ in 0..3 {
+        b.down(t0, secs(5), 3);
+    }
+    b.logged_in(t0);
+    assert_eq!(b.down(t0 + STABLE_SESSION, secs(5), 3), Some(secs(5)));
 }
 
 #[test]

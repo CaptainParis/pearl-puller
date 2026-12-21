@@ -98,7 +98,7 @@ impl PlayerFilter {
     }
 }
 
-/// Whether the autolog wants totem pops (thunder changes are rare: always
+/// Whether the autolog or the totem alerts want totem pops (thunder changes are rare: always
 /// read, so the state is known when the autolog is switched on).
 #[derive(Clone, Default)]
 pub struct EventFilter {
@@ -108,6 +108,11 @@ pub struct EventFilter {
 impl EventFilter {
     pub fn set(&self, pops: bool) {
         self.pops.store(pops, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn get(&self) -> bool {
+        self.pops.load(Ordering::SeqCst)
     }
 }
 

@@ -123,13 +123,17 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp name [name\|off]` | show or set the base name: `load <name>` pulls your nearest chamber (`/pp base` too) |
 | `/pp home` | home is where the bot stands now |
 | `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
-| `/pp killaura [on\|off\|range <n>\|mobs <ids>\|tps on\|off]` | the kill aura (`auto_kill`); no argument shows it |
+| `/pp killaura [on\|off\|range <n>\|mobs <ids>\|tps on\|off\|...]` | the kill aura (`auto_kill`); no argument shows it. `ka`; also `delay <ticks>`, `players\|hostile\|neutral\|aggressive\|named\|raycast on\|off`, `custom add\|del\|clear <id>`, `weaponswitch on\|off`, `weapontype any\|sword\|axe`, `weaponmaterial any\|diamond\|netherite`, `priority none\|nearest` |
 | `/pp vr [on\|off\|enter on\|off\|leave on\|off\|ignore add\|rm <name>\|list]` | `visual_range`: alerts when a player enters or leaves the bot's view; `list` shows who is in range |
 | `/pp autolog [on\|off\|health on\|off\|<hp>\|totem on\|off\|<n>\|unknown on\|off\|thunder on\|off\|attached on\|off\|reconnect <s>\|never]` | `auto_disconnect` (`ad` works too): leave the server on low health, a totem pop, a stranger in view or thunder; no argument shows it |
 | `/pp friend [list\|add <name>\|rm <name>]` | `friends`: never alerted about and never a reason to autolog. A name must be online, or give a UUID (`f` works too) |
-| `/pp autoeat [on\|off\|<food>\|keep <n>]` | eat below this food level (`supplies.eat_below`), 0 never; `keep` is `supplies.keep_food` |
-| `/pp autototem [on\|off]` | `auto_totem` |
-| `/pp afk [on\|off\|<seconds>]`, `/pp look [on\|off\|<blocks>]` | `anti_afk`, `auto_look` |
+| `/pp autoeat [on\|off\|<food>\|keep <n>\|...]` | eat below this food level (`supplies.eat_below`), 0 never; `keep` is `supplies.keep_food`. `eat`; also `health <n>`, `hunger <n>`, `warning\|unsafe on\|off`, `mode all\|whitelist\|blacklist`, `list [add\|del <item>\|clear]` |
+| `/pp autototem [on\|off\|health <n>\|popalert on\|off\|nototems on\|off]` | `auto_totem` and `totem` (`totem` is a name for the command too) |
+| `/pp autoarmor [on\|off]` | `auto_armor`: put on the best armour carried |
+| `/pp autorespawn [on\|off\|delay <ms>]` | `auto_respawn` |
+| `/pp autoreconnect [delay <s>\|attempts <n>\|attempts off]` | `auto_reconnect`: the first rejoin wait and how many tries (off: no limit) |
+| `/pp notify [<event> on\|off\|clear]` | `notify.events`: which webhook events ping the webhook's `mention` (`death`, `disconnect`, `autolog`, `pop`, `nototems`, `nofood`, `enter`, `online`) |
+| `/pp afk [on\|off\|<seconds>]`, `/pp look [on\|off\|<blocks>]` | `anti_afk`, `auto_look`. `afk` also takes `swing\|rotate\|walk\|jump\|sneak on\|off`, `rotate\|walk\|jump\|sneak delay <ticks>`, `walk safe on\|off`, `jump liquid on\|off` (`antiafk`) |
 | `/pp drop <n>`, `/pp limit <n>` | `drop_pearls`, `pearl_limit` (`off` is 0) |
 | `/pp settings [group]` | the groups, or a group's settings and values (`*` marks one changed from config.json) |
 | `/pp get <path>` | one setting, by JSON path (`auto_kill.range`; an unambiguous end like `eat_below` works) |
@@ -138,7 +142,7 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
 | `/pp reset` | forget every chamber (say it twice); they are kept in `chambers.json.bak-<time>` first, and pearls must be thrown again |
 | `/pp leave` | disconnect and give the bot back |
-| `/pp help` | this list |
+| `/pp help [command]` | this list, or a command's options (`/pp help killaura`) |
 
 Settings apply at once, except `view_distance` (the next login). `server`, `auth`, `auth_cache`,
 `api.*`, `attach.*` (but `attach.commands` and `attach.chat_prefix`) and `chambers_file` are
