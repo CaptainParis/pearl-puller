@@ -171,6 +171,10 @@ fn resume_reconnect(bot: &Client) -> bool {
         return false;
     };
     if let Some(mut waiting) = entity.get_mut::<InternalReconnectAfter>() {
+        // one that is due already was asked for: azalea joins at its next update
+        if waiting.instant <= after.instant {
+            return false;
+        }
         *waiting = after;
         true
     } else if parked {
@@ -394,6 +398,9 @@ struct Inner {
     reseed: bool,
     /// Auto disconnect between two ticks (see [`autolog`]).
     autolog: autolog::AutoState,
+    /// Counts logins and disconnects: a leave that began in an earlier
+    /// session is stale (see [`autolog::leave`]).
+    session_id: u64,
 }
 
 /// Say `text` in public chat as it is (no `public_format`), with the
@@ -463,11 +470,8 @@ const MAX_PENDING_PLAYERS: usize = 64;
 
 impl Inner {
     /// Whether the bot is in the game: online and not in the server's queue.
-    fn in_game(&mut self) -> bool {
-        matches!(
-            self.session.phase(std::time::Instant::now()),
-            server_list::Phase::Game { .. }
-        )
+    fn in_game(&self) -> bool {
+        self.session.in_game(std::time::Instant::now())
     }
 
     /// Whether `uuid` is a puller: owns a chamber, is being pulled or was
@@ -566,7 +570,7 @@ impl Inner {
     /// The next job to start: none while one runs or while a person is
     /// attached (the queue keeps its jobs until they detach).
     fn next_job(&mut self, attach_active: bool) -> Option<Job> {
-        if self.busy || attach_active {
+        if self.busy || attach_active || self.autolog.pending.is_some() {
             return None;
         }
         self.queue.pop()
@@ -867,6 +871,66 @@ async fn main() -> AppExit {
     builder.start(account, server.as_str()).await
 }
 
+/// The whispers that tell the owners of the pulls running or queued that
+/// the bot is stopping: one to each, if they are online (`online`).
+fn restart_notices(inner: &Inner, text: &str, online: impl Fn(Uuid) -> bool) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    inner
+        .running_job
+        .iter()
+        .chain(inner.queue.jobs())
+        .filter(|j| online(j.uuid) && seen.insert(j.uuid))
+        .map(|j| inner.chat.line(&j.player, text, false))
+        .collect()
+}
+
+/// How long a stop waits for its whispers to go out.
+const SHUTDOWN_TELL: Duration = Duration::from_secs(5);
+
+/// On SIGTERM or ctrl-c: tell the owners of the pulls that are lost, then
+/// exit.
+fn start_shutdown(bot: &Client, state: &State) {
+    let (bot, state) = (bot.clone(), state.clone());
+    tokio::spawn(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .inspect_err(|e| eprintln!("can't watch for SIGTERM: {e}"))
+            .ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match term.as_mut() {
+                    Some(t) => { t.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+        println!("stopping");
+        let lines = if bot.logged_in() {
+            let text = state.cfg().chat.messages.restarting.clone();
+            let inner = state.inner.lock();
+            restart_notices(&inner, &text, |u| pull::name_of(&bot, u).is_some())
+        } else {
+            Vec::new()
+        };
+        let tell = async {
+            for (i, line) in lines.into_iter().enumerate() {
+                if i > 0 {
+                    // one line a second
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+                bot.chat(line);
+            }
+            // the last one goes out
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let _ = tokio::time::timeout(SHUTDOWN_TELL, tell).await;
+        std::process::exit(0);
+    });
+}
+
 /// Fewer chunks to receive, keep and tick than the default 8: the bot only
 /// needs its chambers around it. Applied at init and re-applied on every login.
 fn apply_view_distance(bot: &Client, view_distance: u8) {
@@ -884,6 +948,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Init => {
             start_packets(&bot, &state);
             start_api(&bot, &state);
+            start_shutdown(&bot, &state);
             apply_view_distance(&bot, state.cfg().view_distance);
         }
         Event::Login => {
@@ -893,7 +958,10 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let mut inner = state.inner.lock();
             inner.username = Some(name.clone());
             inner.online_since = Some(unix_now());
-            inner.session.connected(now);
+            inner.session.logged_in(now);
+            // players the packets showed before this event are listed
+            inner.reseed = true;
+            inner.session_id += 1;
             inner.backoff.logged_in(now);
             inner.autolog.logged_in(now);
             drop(inner);
@@ -902,8 +970,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Spawn => try_icon(&bot, &state, &mut state.inner.lock()),
         Event::Disconnect(reason) => {
             state.server.lock().reset();
-            let wait = {
+            {
                 let mut inner = state.inner.lock();
+                inner.session_id += 1;
                 let plan = inner.autolog.pending.take();
                 let name = inner.username.clone().unwrap_or_else(|| bot.username());
                 state.hooks.send(Hook::Disconnected {
@@ -920,29 +989,36 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 state.players.set_live(false);
                 inner.online_since = None;
                 inner.session.disconnected();
+                // the weather and a pop are the old session's
+                inner.autolog.new_world();
                 drop_stale_on_disconnect(&state.hooks, &mut inner);
                 update_server_list(&bot, &state, &mut inner);
-                match plan {
+                let wait = match plan {
                     Some(p) => {
                         inner.backoff.reset();
                         p.wait
                     }
                     None => Some(inner.backoff.down(std::time::Instant::now())),
-                }
-            };
-            match wait {
-                Some(wait) => {
-                    println!("disconnected: rejoining in {}s", wait.as_secs());
-                    set_reconnect_delay(&bot, wait);
-                }
-                None => {
-                    println!("disconnected: staying offline (auto_disconnect.reconnect is never)");
-                    park_reconnect(&bot);
+                };
+                // under the lock, so a connect asked for through the API
+                // can't come between the disconnect and the wait set here
+                match wait {
+                    Some(wait) => {
+                        println!("disconnected: rejoining in {}s", wait.as_secs());
+                        set_reconnect_delay(&bot, wait);
+                    }
+                    None => {
+                        println!(
+                            "disconnected: staying offline (auto_disconnect.reconnect is never)"
+                        );
+                        park_reconnect(&bot);
+                    }
                 }
             }
         }
         Event::ConnectionFailed(e) => {
-            let wait = state.inner.lock().backoff.down(std::time::Instant::now());
+            let mut inner = state.inner.lock();
+            let wait = inner.backoff.down(std::time::Instant::now());
             println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
             set_reconnect_delay(&bot, wait);
         }
@@ -1099,7 +1175,7 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     };
     let is_tab = matches!(packet, ClientboundGamePacket::TabList(_));
     let text_event = match packet {
-        ClientboundGamePacket::TabList(p) => Some(p.header.to_string()),
+        ClientboundGamePacket::TabList(p) => Some(format!("{}\n{}", p.header, p.footer)),
         ClientboundGamePacket::SetActionBarText(p) => Some(p.text.to_string()),
         _ => None,
     }
@@ -1107,21 +1183,17 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         let pos = server_list::queue_position(&s);
         (pos.is_some() || s.contains("Connected to the server")).then_some((s, pos))
     });
-    // a tab list header that says nothing of a queue: the server's own
+    // a tab list that says nothing of a queue: the server's own
     let plain_tab = is_tab && text_event.is_none();
     let pearls = matches!(packet, ClientboundGamePacket::RemoveEntities(_))
         || matches!(packet, ClientboundGamePacket::AddEntity(p)
             if p.entity_type == EntityKind::EnderPearl);
     let player_add = matches!(packet, ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::Player);
     let thunder = match packet {
-        ClientboundGamePacket::GameEvent(p)
-            if p.event
-                == azalea::protocol::packets::game::c_game_event::EventType::ThunderLevelChange =>
-        {
-            Some(p.param > autolog::THUNDER_LEVEL)
-        }
+        ClientboundGamePacket::GameEvent(p) => autolog::thunder_event(p.event, p.param),
         _ => None,
     };
+    let health = matches!(packet, ClientboundGamePacket::SetHealth(_));
     let own_pop = matches!(packet, ClientboundGamePacket::EntityEvent(p)
         if p.event_id == autolog::TOTEM_EVENT
             && bot.minecraft_id().is_ok_and(|id| id == p.entity_id));
@@ -1132,18 +1204,22 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         && !plain_tab
         && text_event.is_none()
         && thunder.is_none()
+        && !health
         && !own_pop
     {
         return;
     }
     let mut inner = state.inner.lock();
     if let Some((text, pos)) = text_event {
-        inner
-            .session
-            .on_text_with(&text, std::time::Instant::now(), pos);
+        let now = std::time::Instant::now();
+        if is_tab {
+            inner.session.on_tab_text(&text, now, pos);
+        } else {
+            inner.session.on_text_with(&text, now, pos);
+        }
     }
     if plain_tab {
-        inner.session.leave_queue();
+        inner.session.plain_tab();
     }
     let tick = inner.tick;
     if new_world {
@@ -1161,11 +1237,11 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     if let Some(on) = thunder {
         inner.autolog.thundering = on;
     }
+    if health {
+        inner.autolog.health_known = true;
+    }
     if own_pop {
-        inner
-            .autolog
-            .pop_at
-            .get_or_insert(tick + autolog::POP_SETTLE_TICKS);
+        inner.autolog.popped(tick);
     }
     match packet {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
@@ -1532,7 +1608,9 @@ fn on_tick(bot: &Client, state: &State) {
         pilot::remember_trapdoors(&mut inner);
     }
     pilot::tick(bot, state, &mut inner, redraw);
-    if std::mem::take(&mut inner.reseed) {
+    // after the queue: the players are the base's then
+    if inner.reseed && inner.in_game() {
+        inner.reseed = false;
         seed_players(bot, state, &mut inner);
     }
     retry_players(bot, state, &mut inner);
@@ -1542,8 +1620,10 @@ fn on_tick(bot: &Client, state: &State) {
     }
     // before the idle tick: auto-kill leaves the held slot alone while a
     // totem swap is under way
+    let leaving = inner.autolog.pending.is_some();
     if state.cfg().auto_totem
         && !active
+        && !leaving
         && (inner.totem.swapping() || tick.is_multiple_of(TOTEM_CHECK_TICKS))
         && !state.hands.taken()
     {
@@ -1555,7 +1635,7 @@ fn on_tick(bot: &Client, state: &State) {
         inner.busy = true;
         inner.running_job = Some(job.clone());
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
-    } else if !inner.busy && !active && inner.queue.is_empty() {
+    } else if !inner.busy && !active && !leaving && inner.queue.is_empty() {
         idle_tick(bot, state, &mut inner, tick);
     }
 

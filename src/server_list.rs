@@ -44,6 +44,10 @@ impl Default for ServerListConfig {
 /// How long a queue position stays believable without an update: after
 /// that the bot counts as in game (the server stopped saying it queues).
 const QUEUE_STALE: Duration = Duration::from_secs(90);
+/// After a login that follows an earlier queue, the bot isn't in game until
+/// the queue is told, or this long: the queue's text comes a moment after
+/// the login.
+const QUEUE_GRACE: Duration = Duration::from_secs(30);
 /// Positions older than this don't count for the ETA.
 const ETA_WINDOW: Duration = Duration::from_secs(20 * 60);
 /// The most positions kept for the ETA, whatever a server sends: only the
@@ -57,6 +61,12 @@ pub struct Session {
     /// The server made this bot wait in a queue since the program started:
     /// a restart costs the wait again (2b2t without priority).
     had_queue: bool,
+    /// Until when a login that follows a queue waits for the queue's text.
+    grace_until: Option<Instant>,
+    /// The queue's position came in the tab list header: a header with no
+    /// position then ends it (one that came in chat or the action bar is
+    /// not the tab list's to end).
+    tab_queue: bool,
 }
 
 #[derive(Debug)]
@@ -128,11 +138,26 @@ impl Session {
         self.connected_at.get_or_insert(now);
     }
 
+    /// The login: if the server queued this bot before, it probably does
+    /// again, so for a moment the bot isn't counted as in game.
+    pub fn logged_in(&mut self, now: Instant) {
+        self.connected(now);
+        self.grace_until = self.had_queue.then(|| now + QUEUE_GRACE);
+    }
+
     pub fn disconnected(&mut self) {
         *self = Self {
             had_queue: self.had_queue,
             ..Self::default()
         };
+    }
+
+    /// Whether the bot is in the game itself: online, in no queue (however
+    /// long it was silent) and past the wait for a queue's first text.
+    pub fn in_game(&self, now: Instant) -> bool {
+        self.connected_at.is_some()
+            && self.queue.is_none()
+            && self.grace_until.is_none_or(|t| now >= t)
     }
 
     /// Whether the server has queued this bot since the program started.
@@ -159,6 +184,7 @@ impl Session {
             });
             q.position = position;
             q.last_update = now;
+            self.tab_queue = false;
             if q.samples.back().is_none_or(|&(_, p)| p != position) {
                 q.samples.push_back((now, position));
             }
@@ -171,6 +197,22 @@ impl Session {
             }
         } else if text.contains("Connected to the server") {
             self.queue = None;
+            self.grace_until = None;
+        }
+    }
+
+    /// [`Self::on_text_with`] for a tab list header and footer.
+    pub fn on_tab_text(&mut self, text: &str, now: Instant, position: Option<u32>) {
+        self.on_text_with(text, now, position);
+        if position.is_some() {
+            self.tab_queue = true;
+        }
+    }
+
+    /// A tab list with no position in it: the queue it showed is over.
+    pub fn plain_tab(&mut self) {
+        if self.tab_queue {
+            self.leave_queue();
         }
     }
 
@@ -178,6 +220,7 @@ impl Session {
     /// list header with no position).
     pub fn leave_queue(&mut self) {
         self.queue = None;
+        self.tab_queue = false;
     }
 
     pub fn phase(&mut self, now: Instant) -> Phase {
@@ -528,6 +571,42 @@ mod tests {
         s.leave_queue();
         assert!(matches!(s.phase(t), Phase::Game { .. }));
         assert!(s.had_queue(), "the wait is still remembered");
+    }
+
+    #[test]
+    fn a_login_after_a_queue_is_not_in_game_for_a_moment() {
+        let (mut s, t) = (Session::default(), Instant::now());
+        s.logged_in(t);
+        assert!(s.in_game(t), "no queue seen yet");
+        s.on_text("Position in queue: 5", t);
+        s.disconnected();
+        s.logged_in(t);
+        assert!(!s.in_game(t));
+        assert!(!s.in_game(t + QUEUE_GRACE - Duration::from_secs(1)));
+        assert!(s.in_game(t + QUEUE_GRACE), "no queue came");
+    }
+
+    #[test]
+    fn a_silent_queue_still_is_no_game() {
+        let (mut s, t) = (Session::default(), Instant::now());
+        s.logged_in(t);
+        s.on_text("Position in queue: 1", t);
+        let later = t + QUEUE_STALE * 10;
+        assert!(!s.in_game(later), "waiting at the front for minutes");
+        s.on_text("Connected to the server.", later);
+        assert!(s.in_game(later));
+    }
+
+    #[test]
+    fn a_plain_tab_ends_only_a_tab_queue() {
+        let (mut s, t) = (Session::default(), Instant::now());
+        s.logged_in(t);
+        s.on_text("Position in queue: 5", t);
+        s.plain_tab();
+        assert!(!s.in_game(t), "the chat's queue stays");
+        s.on_tab_text("Position in queue: 4", t, Some(4));
+        s.plain_tab();
+        assert!(s.in_game(t));
     }
 
     #[test]

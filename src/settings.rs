@@ -688,6 +688,9 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     state.players.set_enabled(live.tracks_players());
     state.texts.set(live.reads_queue());
     state.events.set(live.auto_disconnect.watches_pops());
+    if !live.auto_disconnect.watches_pops() {
+        inner.autolog.pop_at = None;
+    }
     if !live.tracks_players() {
         inner.forget_players();
         state.players.set_live(false);

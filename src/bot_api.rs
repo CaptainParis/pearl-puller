@@ -414,20 +414,29 @@ impl api::Backend for BotApi {
         if inner.online_since.is_none() {
             return false;
         }
-        if inner.autolog.pending.is_none() {
-            // like an autolog that never rejoins: only /connect (or a
-            // restart) brings the bot back
-            inner.autolog.pending = Some(crate::autolog::Plan {
-                message: "asked through the API".to_owned(),
-                wait: None,
-            });
-            println!("disconnecting (asked through the API): staying offline");
-            let attached = attach_active(&self.bot, &self.state);
-            tokio::spawn(crate::autolog::leave(
-                self.bot.clone(),
-                self.state.clone(),
-                attached,
-            ));
+        match &mut inner.autolog.pending {
+            None => {
+                // like an autolog that never rejoins: only /connect (or a
+                // restart) brings the bot back
+                inner.autolog.pending = Some(crate::autolog::Plan {
+                    message: "asked through the API".to_owned(),
+                    wait: None,
+                });
+                println!("disconnecting (asked through the API): staying offline");
+                let attached = attach_active(&self.bot, &self.state);
+                tokio::spawn(crate::autolog::leave(
+                    self.bot.clone(),
+                    self.state.clone(),
+                    attached,
+                    inner.session_id,
+                ));
+            }
+            // an autolog with a wait is under way: the stop is for good now
+            Some(plan) if plan.wait.is_some() => {
+                plan.wait = None;
+                println!("auto disconnect under way: staying offline (asked through the API)");
+            }
+            Some(_) => {}
         }
         true
     }

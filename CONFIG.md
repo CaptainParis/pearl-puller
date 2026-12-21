@@ -362,6 +362,7 @@ with a warning at startup.
   | `pulled_public` | (empty: off) said in public chat after a pull worked, e.g. `Member of divinity has been pulled!` | `{player}` |
   | `public_after_pull_delay_s` | 0 (seconds, 0 to 3600) wait before saying `pulled_public`; dropped if the bot disconnects meanwhile | |
   | `failed` | failed: {reason} | `{reason}` |
+  | `restarting` | pull cancelled: the bot is restarting, ask again (whispered to the owners of a pull running or queued when the bot gets SIGTERM or ctrl-c, if they are online; `""` turns it off) | |
 
   `{left}` is one of the three `pearls_*` lines. `{reason}` comes from `messages.reasons`:
   `owner_offline`, `unreachable`, `pearl_missing`, `disconnected`, `flipped`, `no_change`,

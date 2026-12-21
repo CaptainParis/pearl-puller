@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use azalea::prelude::*;
+use azalea::{prelude::*, protocol::packets::game::c_game_event::EventType};
 use azalea_inventory::ItemStack;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
@@ -177,8 +177,10 @@ pub fn allowed(ad: &AutoDisconnect, in_game: bool, attached: bool) -> bool {
     ad.enabled && in_game && (!attached || ad.while_attached)
 }
 
-pub fn low_health(ad: &AutoDisconnect, hp: f32) -> Option<Reason> {
-    (ad.health && hp > 0.0 && hp <= ad.health_below as f32).then_some(Reason::Health {
+/// Health counts once the server has told it since the login or respawn:
+/// before that the client holds a placeholder (1).
+pub fn low_health(ad: &AutoDisconnect, hp: f32, known: bool) -> Option<Reason> {
+    (ad.health && known && hp > 0.0 && hp <= ad.health_below as f32).then_some(Reason::Health {
         hp,
         below: ad.health_below,
     })
@@ -191,8 +193,27 @@ pub fn few_totems(ad: &AutoDisconnect, left: u32) -> Option<Reason> {
     })
 }
 
-pub fn thundering(ad: &AutoDisconnect, thunder: bool) -> Option<Reason> {
-    (ad.thunder && thunder).then_some(Reason::Thunder)
+pub fn thundering(ad: &AutoDisconnect, thunder: bool, dimension: Option<&str>) -> Option<Reason> {
+    (ad.thunder && thunder && has_sky(dimension)).then_some(Reason::Thunder)
+}
+
+/// Whether the weather shows in the dimension: the nether and the end have
+/// no sky, though the server tells their players the overworld's weather.
+fn has_sky(dimension: Option<&str>) -> bool {
+    !matches!(
+        dimension,
+        Some("minecraft:the_nether" | "minecraft:the_end")
+    )
+}
+
+/// What a game event says of thunder: `Some(true)` for thunder, `Some(false)`
+/// for its end (a level change or the rain stopping), `None` otherwise.
+pub fn thunder_event(event: EventType, param: f32) -> Option<bool> {
+    match event {
+        EventType::ThunderLevelChange => Some(param > THUNDER_LEVEL),
+        EventType::StopRaining => Some(false),
+        _ => None,
+    }
 }
 
 /// Who the bot knows: a player in none of these is a stranger.
@@ -229,11 +250,22 @@ pub fn totem_count(slots: &(impl supplies::Slots + ?Sized)) -> u32 {
 pub struct Governor {
     level: u32,
     online_since: Option<Instant>,
+    /// In the game since the login (the queue's time doesn't count).
+    entered: bool,
 }
 
 impl Governor {
-    pub fn logged_in(&mut self, now: Instant) {
-        self.online_since = Some(now);
+    pub fn logged_in(&mut self, _now: Instant) {
+        self.online_since = None;
+        self.entered = false;
+    }
+
+    /// The bot is in the game (not in a queue): online time counts from here.
+    pub fn entered_game(&mut self, now: Instant) {
+        if !self.entered {
+            self.entered = true;
+            self.online_since = Some(now);
+        }
     }
 
     /// The wait after an autolog at `now`, given the set one.
@@ -268,6 +300,10 @@ pub struct AutoState {
     pub thundering: bool,
     /// The tick a totem pop is counted at.
     pub pop_at: Option<u64>,
+    /// The tick of the latest pop.
+    last_pop: Option<u64>,
+    /// The server told the health since the login or respawn.
+    pub health_known: bool,
 }
 
 impl AutoState {
@@ -276,10 +312,30 @@ impl AutoState {
         self.pending = None;
     }
 
-    /// A new world: the weather and any pop are the old one's.
+    /// Called while the bot is in the game.
+    pub fn entered_game(&mut self, now: Instant) {
+        self.governor.entered_game(now);
+    }
+
+    /// A new world: the weather, any pop and the health are the old one's.
     pub fn new_world(&mut self) {
         self.thundering = false;
         self.pop_at = None;
+        self.last_pop = None;
+        self.health_known = false;
+    }
+
+    /// The bot's own totem popped at `tick`: the count follows.
+    pub fn popped(&mut self, tick: u64) {
+        self.pop_at.get_or_insert(tick + POP_SETTLE_TICKS);
+        self.last_pop = Some(tick);
+    }
+
+    /// The tick to count the totems at once more: a pop came after the
+    /// count was set, and its inventory update may not have.
+    pub fn recount_at(&self, tick: u64) -> Option<u64> {
+        let at = self.last_pop? + POP_SETTLE_TICKS;
+        (at > tick).then_some(at)
     }
 
     /// The plan for leaving because of `reason`; `None` if one is already
@@ -331,44 +387,63 @@ pub fn raise(bot: &Client, state: &State, inner: &mut Inner, reason: Reason) {
         message: plan.message,
         reconnect_s: plan.wait.map(|w| w.as_secs()),
     });
-    tokio::spawn(leave(bot.clone(), state.clone(), attached));
+    tokio::spawn(leave(
+        bot.clone(),
+        state.clone(),
+        attached,
+        inner.session_id,
+    ));
 }
 
-/// Save the chambers, hand the bot back from a pilot, disconnect.
-pub async fn leave(bot: Client, state: State, attached: bool) {
+/// Save the chambers, hand the bot back from a pilot, disconnect. `session`
+/// is [`Inner::session_id`] when the leave began: if the bot went offline or
+/// logged in again meanwhile, nothing is done.
+pub async fn leave(bot: Client, state: State, attached: bool, session: u64) {
     if attached {
         // the notice goes out first
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    // one write at a time: wait for one that is running
-    for _ in 0..20 {
-        if !state.inner.lock().saving {
+    // a few rounds: changes made during a write are written too
+    for _ in 0..3 {
+        let Some(save) = claim_save(&state).await else {
             break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let save = {
-        let mut inner = state.inner.lock();
-        let save = inner.registry.take_save().unwrap_or_else(|e| {
-            eprintln!("couldn't save chambers: {e}");
-            None
-        });
-        inner.saving = save.is_some();
-        save
-    };
-    if let Some(save) = save {
+        };
         let result = tokio::task::spawn_blocking(move || save.write()).await;
         let mut inner = state.inner.lock();
         inner.saving = false;
         if !matches!(result, Ok(Ok(()))) {
             eprintln!("couldn't save chambers before the auto disconnect");
             inner.registry.mark_dirty();
+            break;
         }
+    }
+    if state.inner.lock().session_id != session {
+        return;
     }
     if let Some(handle) = &state.attach {
         handle.detach();
     }
     bot.disconnect();
+}
+
+/// The chambers to write now, if any: waits for a write that is running,
+/// and takes the next one and marks it running in one go.
+async fn claim_save(state: &State) -> Option<crate::registry::Save> {
+    for _ in 0..50 {
+        {
+            let mut inner = state.inner.lock();
+            if !inner.saving {
+                let save = inner.registry.take_save().unwrap_or_else(|e| {
+                    eprintln!("couldn't save chambers: {e}");
+                    None
+                });
+                inner.saving = save.is_some();
+                return save;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
 }
 
 /// The strangers among the players in view, raised.
@@ -382,12 +457,22 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
     {
         return;
     }
+    // who is pulled while in view stays no stranger until they leave it
+    let pullers: Vec<Uuid> = inner
+        .visual
+        .players()
+        .map(|(uuid, _)| uuid)
+        .filter(|u| inner.pulls(*u))
+        .collect();
+    for uuid in pullers {
+        inner.visual.mark_puller(uuid);
+    }
     let reason = inner.visual.players().find_map(|(uuid, name)| {
         let known = Known {
             ignore: &cfg.visual_range.ignore,
             friends: &cfg.friends,
             allow: &inner.attach_allow,
-            chamber_owner: inner.pulls(uuid),
+            chamber_owner: inner.pulls(uuid) || inner.visual.is_puller(uuid),
         };
         stranger(ad, (uuid, name), &known)
     });
@@ -398,18 +483,29 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
 
 /// Once per tick: health, thunder, a counted pop, strangers.
 pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
+    if inner.in_game() {
+        inner.autolog.entered_game(Instant::now());
+    }
     let cfg = state.cfg();
     let ad = &cfg.auto_disconnect;
     if !ad.enabled || inner.autolog.pending.is_some() {
         return;
     }
-    let mut reason = bot.health().ok().and_then(|hp| low_health(ad, hp));
-    reason = reason.or_else(|| thundering(ad, inner.autolog.thundering));
+    let known = inner.autolog.health_known;
+    let mut reason = bot.health().ok().and_then(|hp| low_health(ad, hp, known));
+    reason = reason.or_else(|| {
+        let dimension = bot.world_name().ok().map(|w| w.to_string());
+        thundering(ad, inner.autolog.thundering, dimension.as_deref())
+    });
     if reason.is_none() && inner.autolog.pop_at.is_some_and(|at| tick >= at) {
         inner.autolog.pop_at = None;
         let left = supplies::with_inventory(bot, totem_count);
         println!("totem popped: {left} left");
         reason = few_totems(ad, left);
+        if reason.is_none() {
+            // a second pop's update may still be on its way
+            inner.autolog.pop_at = inner.autolog.recount_at(tick);
+        }
     }
     if let Some(reason) = reason {
         raise(bot, state, inner, reason);
@@ -436,18 +532,32 @@ mod tests {
     #[test]
     fn health_triggers_at_or_below_the_threshold() {
         let ad = on();
-        assert!(low_health(&ad, 7.0).is_none());
+        assert!(low_health(&ad, 7.0, true).is_none());
         assert!(matches!(
-            low_health(&ad, 6.0),
+            low_health(&ad, 6.0, true),
             Some(Reason::Health { below: 6, .. })
         ));
-        assert!(low_health(&ad, 1.5).is_some());
-        assert!(low_health(&ad, 0.0).is_none(), "dead: nothing to leave");
+        assert!(low_health(&ad, 1.5, true).is_some());
+        assert!(
+            low_health(&ad, 0.0, true).is_none(),
+            "dead: nothing to leave"
+        );
         let off = AutoDisconnect {
             health: false,
             ..on()
         };
-        assert!(low_health(&off, 2.0).is_none());
+        assert!(low_health(&off, 2.0, true).is_none());
+    }
+
+    #[test]
+    fn the_placeholder_health_before_the_server_tells_is_ignored() {
+        let ad = on();
+        assert!(low_health(&ad, 1.0, false).is_none());
+        let mut st = AutoState::default();
+        assert!(!st.health_known, "a login starts unknown");
+        st.health_known = true;
+        st.new_world();
+        assert!(!st.health_known, "a respawn or a new login too");
     }
 
     #[test]
@@ -520,13 +630,90 @@ mod tests {
 
     #[test]
     fn thunder_triggers_only_when_on() {
-        assert!(thundering(&on(), true).is_some());
-        assert!(thundering(&on(), false).is_none());
+        assert!(thundering(&on(), true, None).is_some());
+        assert!(thundering(&on(), true, Some("minecraft:overworld")).is_some());
+        assert!(thundering(&on(), false, None).is_none());
         let off = AutoDisconnect {
             thunder: false,
             ..on()
         };
-        assert!(thundering(&off, true).is_none());
+        assert!(thundering(&off, true, None).is_none());
+    }
+
+    #[test]
+    fn the_nether_and_the_end_have_no_thunder() {
+        for d in ["minecraft:the_nether", "minecraft:the_end"] {
+            assert!(thundering(&on(), true, Some(d)).is_none(), "{d}");
+        }
+    }
+
+    #[test]
+    fn the_rain_stopping_ends_thunder() {
+        assert_eq!(
+            thunder_event(EventType::ThunderLevelChange, 1.0),
+            Some(true)
+        );
+        assert_eq!(
+            thunder_event(EventType::ThunderLevelChange, 0.5),
+            Some(false)
+        );
+        assert_eq!(thunder_event(EventType::StopRaining, 0.0), Some(false));
+        assert_eq!(thunder_event(EventType::StartRaining, 0.0), None);
+    }
+
+    #[test]
+    fn a_new_world_or_disconnect_clears_thunder_and_pops() {
+        let mut st = AutoState {
+            thundering: true,
+            ..Default::default()
+        };
+        st.popped(10);
+        assert_eq!(st.pop_at, Some(15));
+        st.new_world();
+        assert!(!st.thundering);
+        assert_eq!(st.pop_at, None);
+        assert_eq!(st.recount_at(11), None);
+    }
+
+    #[test]
+    fn a_second_pop_before_the_count_is_counted_again() {
+        let mut st = AutoState::default();
+        st.popped(0);
+        st.popped(4);
+        assert_eq!(st.pop_at, Some(5), "the first count isn't starved");
+        // at tick 5 the second pop's update may not be in yet
+        assert_eq!(st.recount_at(5), Some(9));
+        assert_eq!(st.recount_at(9), None);
+        let mut one = AutoState::default();
+        one.popped(0);
+        assert_eq!(one.recount_at(5), None);
+    }
+
+    #[test]
+    fn queue_time_is_not_clean_online_time() {
+        let base = Duration::from_secs(300);
+        let mut st = AutoState::default();
+        let t = Instant::now();
+        let r = Reason::Thunder;
+        let ad = on();
+        st.logged_in(t);
+        st.entered_game(t);
+        assert_eq!(
+            st.plan(&ad, &r, t + Duration::from_secs(5)).unwrap().wait,
+            Some(base)
+        );
+        st.pending = None;
+        // two hours in the queue, then an autolog at once
+        let queued = t + Duration::from_secs(100);
+        st.logged_in(queued);
+        let in_game = queued + Duration::from_secs(7200);
+        st.entered_game(in_game);
+        st.entered_game(in_game + Duration::from_secs(1));
+        let wait = st
+            .plan(&ad, &r, in_game + Duration::from_secs(1))
+            .unwrap()
+            .wait;
+        assert_eq!(wait, Some(base * 2), "the wait still doubles");
     }
 
     #[test]
@@ -550,20 +737,25 @@ mod tests {
         let mut g = Governor::default();
         let t = Instant::now();
         g.logged_in(t);
+        g.entered_game(t);
         assert_eq!(g.wait(base, t + Duration::from_secs(10)), base);
         g.logged_in(t + Duration::from_secs(400));
+        g.entered_game(t + Duration::from_secs(400));
         assert_eq!(g.wait(base, t + Duration::from_secs(410)), base * 2);
         g.logged_in(t + Duration::from_secs(900));
+        g.entered_game(t + Duration::from_secs(900));
         assert_eq!(g.wait(base, t + Duration::from_secs(905)), base * 4);
         // capped
         for i in 0..20 {
             g.logged_in(t + Duration::from_secs(1000 + i));
+            g.entered_game(t + Duration::from_secs(1000 + i));
             let w = g.wait(base, t + Duration::from_secs(1001 + i));
             assert!(w <= WAIT_CAP);
         }
         // an hour online, clean
         let later = t + Duration::from_secs(10_000);
         g.logged_in(later);
+        g.entered_game(later);
         assert_eq!(g.wait(base, later + CLEAN_ONLINE), base);
         // a long set wait is never cut
         let long = Duration::from_secs(86_400);
@@ -581,6 +773,7 @@ mod tests {
         assert_eq!(p.message, "thunder");
         assert!(st.plan(&ad, &r, now).is_none(), "already leaving");
         st.logged_in(now);
+        st.entered_game(now);
         let again = st.plan(&ad, &r, now + Duration::from_secs(1)).unwrap();
         assert_eq!(again.wait, Some(Duration::from_secs(600)), "no loop");
         let never = AutoDisconnect {

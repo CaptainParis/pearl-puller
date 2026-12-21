@@ -103,6 +103,8 @@ struct Present {
     /// The enter passed the ignore list and the cooldown, so the leave is
     /// told too.
     announced: bool,
+    /// Seen being pulled (or owning a chamber) while in range.
+    puller: bool,
 }
 
 #[derive(Default)]
@@ -122,12 +124,46 @@ impl Range {
     /// Those announced count as seen now, so being back in range soon
     /// (the same player after a reconnect) is no new enter.
     pub fn clear(&mut self, now: Instant) {
-        for (uuid, p) in self.present.drain() {
-            if p.announced {
-                self.stamps.insert(uuid, now);
-            }
+        let announced: Vec<Uuid> = self
+            .present
+            .drain()
+            .filter(|(_, p)| p.announced)
+            .map(|(uuid, _)| uuid)
+            .collect();
+        for uuid in announced {
+            self.stamp(uuid, now, None);
         }
         self.by_id.clear();
+    }
+
+    /// `uuid` was announced at `now`. At the cap, old stamps go first (those
+    /// past `cooldown` if it is known, else the oldest).
+    fn stamp(&mut self, uuid: Uuid, now: Instant, cooldown: Option<Duration>) {
+        if !self.stamps.contains_key(&uuid) && self.stamps.len() >= MAX_STAMPS {
+            if let Some(cooldown) = cooldown {
+                self.stamps
+                    .retain(|_, t| now.saturating_duration_since(*t) < cooldown);
+            }
+            while self.stamps.len() >= MAX_STAMPS {
+                let Some(oldest) = self.stamps.iter().min_by_key(|(_, t)| **t).map(|(u, _)| *u)
+                else {
+                    break;
+                };
+                self.stamps.remove(&oldest);
+            }
+        }
+        self.stamps.insert(uuid, now);
+    }
+
+    /// `uuid` is a puller: no stranger for as long as they stay in range.
+    pub fn mark_puller(&mut self, uuid: Uuid) {
+        if let Some(p) = self.present.get_mut(&uuid) {
+            p.puller = true;
+        }
+    }
+
+    pub fn is_puller(&self, uuid: Uuid) -> bool {
+        self.present.get(&uuid).is_some_and(|p| p.puller)
     }
 
     /// A player already in range when tracking began: listed, and told
@@ -144,6 +180,7 @@ impl Range {
                     id,
                     name: name.to_owned(),
                     announced: !ignored,
+                    puller: false,
                 },
             );
         } else {
@@ -151,7 +188,7 @@ impl Range {
         }
         self.take_id(id, uuid);
         if !ignored {
-            self.stamps.insert(uuid, now);
+            self.stamp(uuid, now, None);
         }
     }
 
@@ -193,18 +230,7 @@ impl Range {
             .is_some_and(|t| now.saturating_duration_since(*t) < cooldown);
         let announced = !ignored && !quiet;
         if announced {
-            if self.stamps.len() >= MAX_STAMPS {
-                self.stamps
-                    .retain(|_, t| now.saturating_duration_since(*t) < cooldown);
-                // still full: the oldest goes
-                if self.stamps.len() >= MAX_STAMPS
-                    && let Some(oldest) =
-                        self.stamps.iter().min_by_key(|(_, t)| **t).map(|(u, _)| *u)
-                {
-                    self.stamps.remove(&oldest);
-                }
-            }
-            self.stamps.insert(uuid, now);
+            self.stamp(uuid, now, Some(cooldown));
         }
         self.present.insert(
             uuid,
@@ -212,6 +238,7 @@ impl Range {
                 id,
                 name: name.to_owned(),
                 announced,
+                puller: false,
             },
         );
         self.take_id(id, uuid);
@@ -249,6 +276,32 @@ mod tests {
 
     fn u(n: u128) -> Uuid {
         Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn a_puller_stays_known_while_in_range() {
+        let (mut r, c, t) = (Range::default(), cfg(), Instant::now());
+        r.add((1, u(1), "Ann"), false, &c, t);
+        assert!(!r.is_puller(u(1)));
+        r.mark_puller(u(1));
+        r.mark_puller(u(9));
+        assert!(r.is_puller(u(1)));
+        assert!(!r.is_puller(u(9)), "not in range");
+        r.remove(1, &c);
+        r.add((2, u(1), "Ann"), false, &c, t);
+        assert!(!r.is_puller(u(1)), "gone and back: new");
+    }
+
+    #[test]
+    fn seed_and_clear_keep_the_stamps_capped() {
+        let (mut r, t) = (Range::default(), Instant::now());
+        for i in 0..(MAX_STAMPS as u128 + 50) {
+            let at = t + Duration::from_millis(i as u64);
+            r.seed((i as i32, u(i), "X"), false, at);
+            r.clear(at);
+        }
+        assert_eq!(r.stamps.len(), MAX_STAMPS);
+        assert!(!r.stamps.contains_key(&u(0)), "the oldest went");
     }
 
     #[test]

@@ -707,6 +707,60 @@ fn no_job_starts_while_attached_and_the_queue_keeps_them() {
 }
 
 #[test]
+fn no_job_starts_while_an_autolog_leave_is_pending() {
+    let mut inner = Inner {
+        queue: Queue::new(8),
+        ..Default::default()
+    };
+    inner.queue.push(job(1)).unwrap();
+    inner.autolog.pending = Some(crate::autolog::Plan {
+        message: "thunder".to_owned(),
+        wait: None,
+    });
+    assert!(inner.next_job(false).is_none());
+    assert_eq!(inner.queue.len(), 1, "kept, not failed");
+    inner.autolog.pending = None;
+    assert!(inner.next_job(false).is_some());
+}
+
+#[test]
+fn a_stop_tells_each_online_owner_once() {
+    let mut inner = Inner {
+        queue: Queue::new(8),
+        ..Default::default()
+    };
+    inner.running_job = Some(job(1));
+    inner.queue.push(job(2)).unwrap();
+    inner.queue.push(job(3)).unwrap();
+    let text = "pull cancelled: the bot is restarting, ask again";
+    let online = |u: Uuid| u != Uuid::from_u128(3);
+    let lines = restart_notices(&inner, text, online);
+    assert_eq!(lines.len(), 2, "p3 is offline");
+    assert!(lines[0].contains("p1") && lines[0].contains(text));
+    assert!(lines[1].contains("p2"));
+    // a player running and queued again is told once
+    inner.queue.remove(Uuid::from_u128(2));
+    inner.queue.push(job(1)).unwrap();
+    assert_eq!(restart_notices(&inner, text, online).len(), 1);
+    assert!(restart_notices(&inner, "", online).is_empty(), "off");
+    assert!(restart_notices(&Inner::default(), text, online).is_empty());
+}
+
+#[test]
+fn a_login_after_a_queue_waits_for_the_queue_text() {
+    let mut inner = Inner::default();
+    let now = std::time::Instant::now();
+    inner.session.logged_in(now);
+    assert!(inner.in_game(), "the first login may be no queue");
+    inner.session.on_text("Position in queue: 5", now);
+    inner.session.disconnected();
+    inner.session.logged_in(now);
+    assert!(!inner.in_game(), "queued before: the text is still to come");
+    inner.session.on_text("Connected to the server.", now);
+    assert!(inner.in_game());
+}
+
+#[test]
 fn requests_during_an_attach_are_busy() {
     assert_eq!(Refusal::Busy.key(), "busy");
     assert_eq!(Refusal::Busy.to_string(), "busy");

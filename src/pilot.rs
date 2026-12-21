@@ -830,9 +830,7 @@ fn friends(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> V
                     };
                     list.push(uuid.to_string());
                 }
-                (false, Some(i)) => {
-                    list.remove(i);
-                }
+                (false, Some(_)) => list.retain(|e| !same(e)),
             }
             match crate::settings::set_value(state, inner, "friends", list.into()) {
                 Ok(()) => vec![format!(

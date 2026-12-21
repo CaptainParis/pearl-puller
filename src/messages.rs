@@ -65,6 +65,9 @@ pub struct Messages {
     pub public_after_pull_delay_s: f64,
     /// Any failed pull. `{reason}` is one of `reasons`.
     pub failed: String,
+    /// Whispered to the owners of a pull running or queued when the bot is
+    /// stopped (SIGTERM, ctrl-c).
+    pub restarting: String,
     pub reasons: Reasons,
 }
 
@@ -118,6 +121,7 @@ impl Default for Messages {
             pulled_public: String::new(),
             public_after_pull_delay_s: 0.0,
             failed: s("failed: {reason}"),
+            restarting: s("pull cancelled: the bot is restarting, ask again"),
             reasons: Reasons::default(),
         }
     }
@@ -173,7 +177,7 @@ impl Messages {
     /// Every template the bot may say, with its config key (the two unused
     /// ones too: they are checked like the rest).
     pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let own: [(&'static str, &str); 23] = [
+        let own: [(&'static str, &str); 24] = [
             ("saved", &self.saved),
             ("limit_reached", &self.limit_reached),
             ("on_my_way", &self.on_my_way),
@@ -197,6 +201,7 @@ impl Messages {
             ("pulled", &self.pulled),
             ("pulled_unseen", &self.pulled_unseen),
             ("failed", &self.failed),
+            ("restarting", &self.restarting),
         ];
         own.into_iter()
             .chain([("pulled_public", self.pulled_public.as_str())])
@@ -381,7 +386,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len());
-        assert_eq!(keys.len(), 23 + 1 + 12);
+        assert_eq!(keys.len(), 24 + 1 + 12);
         assert!(
             m.all()
                 .any(|(k, t)| k == "reasons.stuck" && t == m.reasons.stuck)
