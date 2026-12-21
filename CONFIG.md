@@ -294,3 +294,20 @@ with a warning at startup.
   `cancelled` (a cancel isn't whispered, since you asked for it). The HTTP API and webhooks
   ignore `messages` and use the default English text in `message`. Scripts should go by the
   `reason` keys, not this text.
+
+## Signing in through your own computer
+
+If the host keeps getting "too many sign-ins", send just the sign-in through your
+computer's connection. Connect with a SOCKS tunnel back to your computer:
+
+```sh
+ssh -R 1080 user@host
+```
+
+Then, in that session, in the bot's folder:
+
+```sh
+sudo -u <bot user> env HTTPS_PROXY=socks5h://127.0.0.1:1080 ./pearl_puller config.json --login
+```
+
+Restart the bot once afterwards; it uses the cached sign-in.
