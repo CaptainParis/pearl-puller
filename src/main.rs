@@ -5,6 +5,7 @@
 
 mod act;
 mod api;
+mod base_name;
 mod bot_api;
 mod chat;
 mod config;
@@ -276,6 +277,9 @@ struct Inner {
     /// Every chamber trapdoor seen this run (with its dimension), so the
     /// overlay can show the ones emptied before the attach.
     known_trapdoors: HashSet<(String, BlockPos)>,
+    /// `load <base name>` pulls the sender's nearest chamber (see
+    /// [`base_name`]).
+    base_name: Option<String>,
     /// When each player's last pull ended, for [`PULL_LOCKOUT`].
     last_done: HashMap<Uuid, std::time::Instant>,
     /// The last job's player, outcome and Unix time (the admin's status).
@@ -592,6 +596,7 @@ async fn main() -> AppExit {
         std::process::exit(0);
     }
     let inner = Inner {
+        base_name: base_name::load(&cfg.chambers_file, &cfg.base_name),
         registry: Registry::load(cfg.chambers_file.clone()).unwrap_or_else(|e| {
             eprintln!("can't read {}: {e}", cfg.chambers_file.display());
             std::process::exit(1);
@@ -1543,6 +1548,22 @@ const PULL_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a public pull names one of `owner`'s chambers here. In public
 /// chat a pull needs a name: every bot on the server reads the same line.
+/// The admin sets the base name (`off` or nothing clears it); kept across
+/// restarts.
+fn set_base_name(
+    state: &State,
+    inner: &mut Inner,
+    text: &str,
+) -> Result<Option<String>, &'static str> {
+    let name =
+        base_name::parse(text).map_err(|()| "a base name is 1 to 32 letters, digits, _ or -")?;
+    base_name::save(&state.cfg.chambers_file, name.as_deref())
+        .map_err(|_| "couldn't save the base name")?;
+    println!("base name: {}", name.as_deref().unwrap_or("off"));
+    inner.base_name.clone_from(&name);
+    Ok(name)
+}
+
 fn public_pull_named(
     registry: &Registry,
     owner: Uuid,
@@ -1642,7 +1663,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     } else {
         content
     };
-    let Some(cmd) = request::parse(&content, words, strict) else {
+    let Some(mut cmd) = request::parse(&content, words, strict) else {
         return;
     };
     // public chat is for pulling: naming and forgetting chambers are
@@ -1702,6 +1723,17 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     let dimension = bot.world_name().ok().map(|w| w.to_string());
     let dim = dimension.as_deref();
     let mut inner = state.inner.lock();
+    // the base name means their nearest chamber here, unless one of theirs
+    // is named that itself
+    let mut base_pull = false;
+    if let Command::Pull(Some(l)) = &cmd
+        && base_name::is(inner.base_name.as_deref(), l)
+    {
+        base_pull = true;
+        if inner.registry.choose(uuid, Some(l), from, dim).is_none() {
+            cmd = Command::Pull(None);
+        }
+    }
     // in public chat, someone with no pearls here gets no answer: anyone
     // can say a command word there, and the replies would be spam
     if public && inner.registry.count_in(uuid, dim) == 0 {
@@ -1711,12 +1743,13 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     }
     if let Command::Pull(label) = &cmd
         && public
+        && !base_pull
         && !public_pull_named(&inner.registry, uuid, label.as_deref(), (from, dim))
     {
         drop(inner);
         log_ignored(
             &name,
-            "a public pull needs the name of one of their chambers",
+            "a public pull needs the base name or one of their chambers' names",
         );
         return;
     }

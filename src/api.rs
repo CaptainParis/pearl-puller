@@ -88,6 +88,8 @@ pub trait Backend: Send + Sync {
     fn chat_log(&self, after: u64) -> Value;
     /// Say something in chat as the bot (a `/command` too). Err: why not.
     fn send_chat(&self, text: &str) -> Result<(), &'static str>;
+    /// Set the base name (`off` or empty clears it): the name now in use.
+    fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str>;
 }
 
 /// The admin console's text: 1 to 256 characters, no control characters.
@@ -541,11 +543,18 @@ fn route_admin(
                 Err(why) => (409, failed("bot_offline", why)),
             }
         }
+        ("POST", "/base_name") => {
+            let text = std::str::from_utf8(body).unwrap_or("\u{0}");
+            match backend.set_base_name(text) {
+                Ok(name) => (200, json!({"result": "set", "base_name": name}).to_string()),
+                Err(why) => (400, failed("bad_base_name", why)),
+            }
+        }
         ("POST", "/detach") => detach(backend),
         ("POST", path) if ACTS.contains(&path) => {
             (403, failed("admin_cannot_pull", "the admin can't pull"))
         }
-        (_, "/status" | "/chambers" | "/chat" | "/detach") => (405, String::new()),
+        (_, "/status" | "/chambers" | "/chat" | "/detach" | "/base_name") => (405, String::new()),
         (_, path) if ACTS.contains(&path) => (405, String::new()),
         _ => (404, String::new()),
     }
@@ -860,6 +869,9 @@ mod tests {
         fn send_chat(&self, text: &str) -> Result<(), &'static str> {
             self.said.lock().push(text.to_owned());
             Ok(())
+        }
+        fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str> {
+            crate::base_name::parse(text).map_err(|()| "bad")
         }
     }
 

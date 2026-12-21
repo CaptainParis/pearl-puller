@@ -46,6 +46,8 @@ pub enum Command {
     Chambers,
     Pulls,
     Esp(Option<bool>),
+    /// Show (empty) or set the base name; `off` clears it.
+    Base(String),
     /// Disconnect.
     Leave,
     Unknown(String),
@@ -66,6 +68,7 @@ pub fn parse(command: &str) -> Command {
             _ => None,
         }),
         "leave" | "disconnect" => Command::Leave,
+        "base" => Command::Base(words.collect::<Vec<_>>().join(" ")),
         _ => Command::Unknown(word),
     }
 }
@@ -75,6 +78,7 @@ pub const HELP: &[&str] = &[
     "§b/pp chambers §7- list chambers",
     "§b/pp pulls §7- pull queue",
     "§b/pp esp [on|off] §7- outlines",
+    "§b/pp base [name|off] §7- base name for load",
     "§b/pp leave §7- disconnect",
 ];
 
@@ -386,7 +390,10 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
         .map(|c| Mark {
             pos: c.trapdoor,
             block: block_at(c.trapdoor),
-            label: chamber_text(&owner_name(bot, c), c.label.as_deref()),
+            label: chamber_text(
+                &owner_name(bot, c),
+                c.label.as_deref().or(inner.base_name.as_deref()),
+            ),
             color: owner_color(c.owner),
             pad: false,
         })
@@ -510,7 +517,10 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             for (name, c) in chambers.iter().take(20) {
                 lines.push(format!(
                     "§b{name} §f{} §7at §f{} §7· {} ago",
-                    c.label.as_deref().unwrap_or("-"),
+                    c.label
+                        .as_deref()
+                        .or(inner.base_name.as_deref())
+                        .unwrap_or("-"),
                     c.trapdoor,
                     ago(c.seen_at)
                 ));
@@ -549,6 +559,15 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 }
             )]
         }
+        C::Base(text) if text.is_empty() => vec![match &inner.base_name {
+            Some(b) => format!("§b[pp] §fbase name §b{b}§f: §bload {b} §fpulls"),
+            None => "§b[pp] §fno base name: §b/pp base <name>".to_owned(),
+        }],
+        C::Base(text) => match crate::set_base_name(state, inner, &text) {
+            Ok(Some(b)) => vec![format!("§b[pp] §fbase name set: §bload {b} §fpulls")],
+            Ok(None) => vec!["§b[pp] §fbase name off".to_owned()],
+            Err(e) => vec![format!("§b[pp] §c{e}")],
+        },
         C::Leave => {
             if let Some(handle) = &state.attach {
                 handle.detach();

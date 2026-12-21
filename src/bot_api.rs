@@ -239,6 +239,7 @@ pub(super) fn admin_status(
         }),
         _ => Value::Null,
     };
+    let base_name = inner.base_name.clone();
     let running = inner
         .running()
         .map(|uuid| name_of(uuid).unwrap_or_else(|| uuid.to_string()));
@@ -267,6 +268,7 @@ pub(super) fn admin_status(
         "running": running,
         "queue_len": inner.queue.len(),
         "server_queue": server_queue,
+        "base_name": base_name,
         "queue_server": inner.session.had_queue(),
         "chambers": inner.registry.chambers.len(),
         "pearls": bot.pearls,
@@ -409,6 +411,11 @@ impl api::Backend for BotApi {
     /// The console's line goes out through the outbox like every other
     /// line of the bot's: at once if nothing was said in the last second,
     /// else in its turn (or after the detach, while a person is attached).
+    fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str> {
+        let mut inner = self.state.inner.lock();
+        crate::set_base_name(&self.state, &mut inner, text)
+    }
+
     fn send_chat(&self, text: &str) -> Result<(), &'static str> {
         if !self.bot.logged_in() {
             return Err("the bot isn't online");

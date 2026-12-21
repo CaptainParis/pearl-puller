@@ -58,6 +58,9 @@ pub struct Config {
     pub supplies: SuppliesConfig,
     /// Chambers one player may have. 0 is no limit.
     pub pearl_limit: usize,
+    /// `load <base_name>` pulls the sender's nearest chamber here. Empty:
+    /// none. The admin's `/pp base` or `POST /base_name` overrides it.
+    pub base_name: String,
     /// Swing the arm now and then while idle, so the server doesn't kick
     /// the bot for being AFK.
     pub anti_afk: AntiAfk,
@@ -196,6 +199,7 @@ impl Default for Config {
             drop_pearls: 1,
             supplies: SuppliesConfig::default(),
             pearl_limit: 10,
+            base_name: String::new(),
             anti_afk: AntiAfk::default(),
             auto_look: AutoLook::default(),
             auto_totem: true,

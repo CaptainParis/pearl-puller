@@ -146,6 +146,11 @@ A JSON file, every field optional:
   give the bot food, or it can starve over a long uptime.
 - `pearl_limit`: chambers one player may have (0 is no limit). A pearl past the limit isn't
   saved and its owner is told.
+- `base_name` (default none): `load <base_name>` pulls the sender's nearest chamber here, in
+  public chat too, so no chamber needs a label. It covers chambers saved before it was set.
+  The admin can change it while the bot runs with `/pp base <name>` (attached) or
+  `POST /base_name`; that is kept in `base_name.txt` next to the chambers file and wins over
+  this setting. `/pp base off` turns it off.
 - `anti_afk`, `auto_look`, `auto_kill`: what the bot does while nothing is queued or running
   and nobody is attached. Once a minute it also walks back home if it is more than `reach`
   (and at most 100 blocks) away.
