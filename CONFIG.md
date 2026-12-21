@@ -304,10 +304,10 @@ computer's connection. Connect with a SOCKS tunnel back to your computer:
 ssh -R 1080 user@host
 ```
 
-Then, in that session, in the bot's folder:
+Then, in that session:
 
 ```sh
-sudo -u <bot user> env HTTPS_PROXY=socks5h://127.0.0.1:1080 ./pearl_puller config.json --login
+sudo -u <bot user> env HTTPS_PROXY=socks5h://127.0.0.1:1080 sh -c 'cd <bot folder> && <path to pearl_puller> config.json --login'
 ```
 
 Restart the bot once afterwards; it uses the cached sign-in.
