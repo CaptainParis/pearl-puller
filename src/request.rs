@@ -1,7 +1,7 @@
 //! Parsing and authorising pull requests, and the job queue.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt,
     sync::Arc,
     time::{Duration, Instant},
@@ -45,9 +45,6 @@ pub fn parse(content: &str, words_for: &Commands, strict: bool) -> Option<Comman
 
 /// An empty whitelist lets everyone pull their own chambers; otherwise only
 /// the listed players may use the bot at all.
-pub fn whitelisted(whitelist: &HashSet<Uuid>, sender: Uuid) -> bool {
-    whitelist.is_empty() || whitelist.contains(&sender)
-}
 
 #[derive(Debug, PartialEq)]
 pub enum Deny {
@@ -849,15 +846,6 @@ mod tests {
         );
         assert_eq!(parse("hello", &Commands::default(), true), None);
         assert_eq!(parse("", &Commands::default(), true), None);
-    }
-
-    #[test]
-    fn whitelist() {
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        assert!(whitelisted(&HashSet::new(), a));
-        let wl = HashSet::from([a]);
-        assert!(whitelisted(&wl, a));
-        assert!(!whitelisted(&wl, b));
     }
 
     #[test]

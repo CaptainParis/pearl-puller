@@ -6,7 +6,7 @@
 //! Players and peers never get coordinates: chambers are labels only.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -109,7 +109,7 @@ pub struct Auth {
     /// Password of the `peer` login (a hub acting for players); empty
     /// turns it off.
     pub peer_password: String,
-    pub whitelist: HashSet<Uuid>,
+    pub whitelist: std::sync::Arc<parking_lot::RwLock<crate::station::Whitelist>>,
     pub lockout: Mutex<Lockout>,
     /// Pulls, arms, standbys and cancels per player.
     pub acts: Mutex<Acts>,
@@ -323,7 +323,7 @@ pub fn authenticate(
     let (Some(player), Some(_), true) = (player, expected, matches) else {
         return Err(401);
     };
-    if !crate::request::whitelisted(&auth.whitelist, player) {
+    if !auth.whitelist.read().allows(player) {
         return Err(403);
     }
     Ok(Login::Player(player))
@@ -457,7 +457,7 @@ pub async fn route(
             let Some(player) = param(query, "player").and_then(|p| p.parse::<Uuid>().ok()) else {
                 return (400, failed("bad_request", "player=UUID"));
             };
-            if !crate::request::whitelisted(&auth.whitelist, player) {
+            if !auth.whitelist.read().allows(player) {
                 return (403, failed("not_whitelisted", "not on the whitelist"));
             }
             player
@@ -782,7 +782,7 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{collections::HashSet, net::Ipv4Addr};
 
     use super::*;
     use crate::{pull::Reason, request::Deny};
@@ -871,7 +871,7 @@ mod tests {
             Ok(())
         }
         fn set_base_name(&self, text: &str) -> Result<Option<String>, &'static str> {
-            crate::base_name::parse(text).map_err(|()| "bad")
+            crate::station::parse_name(text).map_err(|()| "bad")
         }
     }
 
@@ -880,7 +880,10 @@ mod tests {
             users: HashMap::from([(ALICE, "pw".to_owned()), (BOB, "bobpw".to_owned())]),
             admin_password: "adminpw".to_owned(),
             peer_password: "peerpw-0123456789".to_owned(),
-            whitelist: HashSet::from([ALICE]),
+            whitelist: std::sync::Arc::new(parking_lot::RwLock::new(crate::station::Whitelist {
+                on: true,
+                players: HashSet::from([ALICE]),
+            })),
             lockout: Mutex::default(),
             acts: Mutex::default(),
         }

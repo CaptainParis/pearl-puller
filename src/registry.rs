@@ -448,6 +448,19 @@ impl Registry {
 
     /// Label the owner's newest chamber in `dimension`. Fails if the label
     /// isn't one the API takes ([`valid_label`]) or the owner has none there.
+    /// Forget every chamber (a new station). The file as it was is copied
+    /// to `chambers.json.bak` first, so a reset can be undone by hand.
+    pub fn reset(&mut self) -> io::Result<()> {
+        if self.path.exists() {
+            fs::copy(&self.path, self.path.with_extension("json.bak"))?;
+        }
+        self.chambers.clear();
+        self.used_labels.clear();
+        self.gone.clear();
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn set_label(
         &mut self,
         owner: Uuid,

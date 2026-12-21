@@ -48,6 +48,16 @@ pub enum Command {
     Esp(Option<bool>),
     /// Show (empty) or set the base name; `off` clears it.
     Base(String),
+    /// Make where the bot stands its home.
+    Home,
+    /// Forget every chamber (said twice).
+    Reset,
+    /// A new station: base name, home here, chambers forgotten (said twice).
+    Setup(String),
+    /// `on`, `off`, `add <name>`, `remove <name>`; nothing shows it.
+    Whitelist(Vec<String>),
+    /// `on`, `off`, `range <n>`, `mobs <ids>`; nothing shows it.
+    Killaura(Vec<String>),
     /// Disconnect.
     Leave,
     Unknown(String),
@@ -68,7 +78,12 @@ pub fn parse(command: &str) -> Command {
             _ => None,
         }),
         "leave" | "disconnect" => Command::Leave,
-        "base" => Command::Base(words.collect::<Vec<_>>().join(" ")),
+        "base" | "name" => Command::Base(words.collect::<Vec<_>>().join(" ")),
+        "home" => Command::Home,
+        "reset" => Command::Reset,
+        "setup" => Command::Setup(words.collect::<Vec<_>>().join(" ")),
+        "whitelist" | "wl" => Command::Whitelist(words.map(str::to_owned).collect()),
+        "killaura" | "ka" => Command::Killaura(words.map(str::to_lowercase).collect()),
         _ => Command::Unknown(word),
     }
 }
@@ -78,7 +93,12 @@ pub const HELP: &[&str] = &[
     "§b/pp chambers §7- list chambers",
     "§b/pp pulls §7- pull queue",
     "§b/pp esp [on|off] §7- outlines",
-    "§b/pp base [name|off] §7- base name for load",
+    "§b/pp name [name|off] §7- base name for load",
+    "§b/pp home §7- set home where the bot stands",
+    "§b/pp whitelist [on|off|add|rm name]",
+    "§b/pp killaura [on|off|range n|mobs ids]",
+    "§b/pp setup <name> §7- new station",
+    "§b/pp reset §7- forget all chambers",
     "§b/pp leave §7- disconnect",
 ];
 
@@ -460,6 +480,86 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
     marks
 }
 
+/// A destructive command goes through only when said twice within
+/// [`CONFIRM_WINDOW`].
+const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn confirmed(inner: &mut Inner, what: &str) -> bool {
+    let now = std::time::Instant::now();
+    let again = inner.confirm.take().is_some_and(|(w, at)| {
+        w.eq_ignore_ascii_case(what) && now.duration_since(at) < CONFIRM_WINDOW
+    });
+    if !again {
+        inner.confirm = Some((what.to_owned(), now));
+    }
+    again
+}
+
+fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let err = |e: &str| vec![format!("§b[pp] §c{e}")];
+    match lower
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => {
+            let w = state.whitelist.read().clone();
+            let mut names: Vec<String> = w.players.iter().map(|u| tab_or_short(bot, *u)).collect();
+            names.sort();
+            vec![
+                format!(
+                    "§b[pp] §fwhitelist {} §7({} players)",
+                    if w.on {
+                        "§aon"
+                    } else {
+                        "§coff: anyone may pull their own"
+                    },
+                    names.len()
+                ),
+                format!(
+                    "§f{}",
+                    if names.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            ]
+        }
+        [on @ ("on" | "off")] => match crate::admin::whitelist_on(state, inner, *on == "on") {
+            Ok(()) if *on == "on" && state.whitelist.read().players.is_empty() => vec![
+                "§b[pp] §fwhitelist §aon§f, but §eempty§f: nobody may pull. \
+                 §b/pp whitelist add <name>"
+                    .to_owned(),
+            ],
+            Ok(()) => whitelist(bot, state, inner, &[]),
+            Err(e) => err(e),
+        },
+        [verb @ ("add" | "remove" | "rm" | "del"), _] => {
+            let add = *verb == "add";
+            let Some(player) = crate::admin::player(bot, inner, &args[1]) else {
+                return err(&format!("{} isn't online here: use their UUID", args[1]));
+            };
+            match crate::admin::whitelist_change(state, inner, player, add) {
+                Ok(true) => vec![format!(
+                    "§b[pp] §f{} {}",
+                    args[1],
+                    if add { "added" } else { "removed" }
+                )],
+                Ok(false) => vec![format!(
+                    "§b[pp] §f{} was {}",
+                    args[1],
+                    if add { "already on it" } else { "not on it" }
+                )],
+                Err(e) => err(e),
+            }
+        }
+        _ => err("use /pp whitelist [on|off|add <name>|remove <name>]"),
+    }
+}
+
 /// The answer to one `/pp` command, as chat lines.
 fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<String> {
     use Command as C;
@@ -561,11 +661,71 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         }
         C::Base(text) if text.is_empty() => vec![match &inner.base_name {
             Some(b) => format!("§b[pp] §fbase name §b{b}§f: §bload {b} §fpulls"),
-            None => "§b[pp] §fno base name: §b/pp base <name>".to_owned(),
+            None => "§b[pp] §fno base name: §b/pp name <name>".to_owned(),
         }],
         C::Base(text) => match crate::set_base_name(state, inner, &text) {
             Ok(Some(b)) => vec![format!("§b[pp] §fbase name set: §bload {b} §fpulls")],
             Ok(None) => vec!["§b[pp] §fbase name off".to_owned()],
+            Err(e) => vec![format!("§b[pp] §c{e}")],
+        },
+        C::Home => match crate::admin::set_home_here(bot, state, inner) {
+            Ok(pos) => vec![format!("§b[pp] §fhome set to §b{pos}")],
+            Err(e) => vec![format!("§b[pp] §c{e}")],
+        },
+        C::Reset => {
+            if !confirmed(inner, "reset") {
+                return vec![format!(
+                    "§b[pp] §eforgets all {} chambers§f: say §b/pp reset §fagain to do it",
+                    inner.registry.chambers.len()
+                )];
+            }
+            match crate::admin::reset_chambers(inner) {
+                Ok(n) => vec![format!(
+                    "§b[pp] §f{n} chambers forgotten (backup: chambers.json.bak); pearls \
+                     still in place are found again when seen"
+                )],
+                Err(e) => vec![format!("§b[pp] §c{e}")],
+            }
+        }
+        C::Setup(name) => {
+            if crate::station::parse_name(&name).ok().flatten().is_none() {
+                return vec![
+                    "§b[pp] §cuse §b/pp setup <name>§c: 1 to 32 letters, digits, _ or -".to_owned(),
+                ];
+            }
+            if !confirmed(inner, &format!("setup {name}")) {
+                return vec![format!(
+                    "§b[pp] §enew station §b{name}§e: home here, all {} chambers forgotten§f. Say \
+                     §b/pp setup {name} §fagain to do it",
+                    inner.registry.chambers.len()
+                )];
+            }
+            let done = crate::admin::reset_chambers(inner)
+                .and_then(|_| crate::set_base_name(state, inner, &name))
+                .and_then(|_| crate::admin::set_home_here(bot, state, inner));
+            match done {
+                Ok(pos) => vec![format!(
+                    "§b[pp] §fstation §b{name}§f set up: home §b{pos}§f, chambers reset, §bload {name} §fpulls"
+                )],
+                Err(e) => vec![format!("§b[pp] §c{e}")],
+            }
+        }
+        C::Whitelist(args) => whitelist(bot, state, inner, &args),
+        C::Killaura(args) if args.is_empty() => {
+            let k = &inner.auto_kill;
+            let mobs = if k.mobs.is_empty() {
+                "hostile".to_owned()
+            } else {
+                k.mobs.join(",")
+            };
+            vec![format!(
+                "§b[pp] §fkill aura {} §7range §f{} §7mobs §f{mobs}",
+                if k.enabled { "§aon" } else { "§coff" },
+                k.range
+            )]
+        }
+        C::Killaura(args) => match crate::admin::killaura(state, inner, &args) {
+            Ok(()) => answer(bot, state, inner, "pp killaura"),
             Err(e) => vec![format!("§b[pp] §c{e}")],
         },
         C::Leave => {
@@ -575,6 +735,24 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             Vec::new()
         }
         C::Unknown(word) => vec![format!("§b[pp] §cunknown command {word}§f, try §b/pp help")],
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_needs_saying_twice() {
+        let mut inner = Inner::default();
+        assert!(!confirmed(&mut inner, "reset"));
+        assert!(confirmed(&mut inner, "reset"));
+        assert!(!confirmed(&mut inner, "reset"), "used up");
+        assert!(!confirmed(&mut inner, "setup a"));
+        assert!(
+            !confirmed(&mut inner, "setup b"),
+            "another command starts over"
+        );
     }
 }
 
@@ -591,6 +769,21 @@ mod tests {
         assert_eq!(parse("pp status"), Command::Status);
         assert_eq!(parse("pp STATUS"), Command::Status);
         assert_eq!(parse("pp esp off"), Command::Esp(Some(false)));
+        assert_eq!(parse("pp name hogwarts"), Command::Base("hogwarts".into()));
+        assert_eq!(parse("pp home"), Command::Home);
+        assert_eq!(parse("pp reset"), Command::Reset);
+        assert_eq!(
+            parse("pp setup hogwarts"),
+            Command::Setup("hogwarts".into())
+        );
+        assert_eq!(
+            parse("pp whitelist add Steve"),
+            Command::Whitelist(vec!["add".into(), "Steve".into()])
+        );
+        assert_eq!(
+            parse("pp killaura RANGE 3"),
+            Command::Killaura(vec!["range".into(), "3".into()])
+        );
         assert_eq!(parse("pp esp ON"), Command::Esp(Some(true)));
         assert_eq!(parse("pp esp"), Command::Esp(None));
         assert_eq!(parse("pp c"), Command::Chambers);

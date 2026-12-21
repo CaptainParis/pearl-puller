@@ -4,8 +4,8 @@
 //! Run with `cargo run --release -- [config.json]`.
 
 mod act;
+mod admin;
 mod api;
-mod base_name;
 mod bot_api;
 mod chat;
 mod config;
@@ -21,6 +21,7 @@ mod request;
 mod server_list;
 #[cfg(test)]
 mod sim_tests;
+mod station;
 mod supplies;
 #[cfg(test)]
 mod tests;
@@ -51,7 +52,7 @@ use job::{
 use parking_lot::Mutex;
 use pull::Outcome;
 use registry::{Chamber, LabelError, NEAR_DISTANCE, Registry};
-use request::{Command, Hold, Job, Outbox, Queue, Refusal, Replies, request_pull, whitelisted};
+use request::{Command, Hold, Job, Outbox, Queue, Refusal, Replies, request_pull};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -277,9 +278,14 @@ struct Inner {
     /// Every chamber trapdoor seen this run (with its dimension), so the
     /// overlay can show the ones emptied before the attach.
     known_trapdoors: HashSet<(String, BlockPos)>,
-    /// `load <base name>` pulls the sender's nearest chamber (see
-    /// [`base_name`]).
+    /// The admin's changes, kept in `station.json` (see [`station`]).
+    station: station::Station,
+    /// `load <base name>` pulls the sender's nearest chamber.
     base_name: Option<String>,
+    /// The kill aura as configured and changed by the admin.
+    auto_kill: idle::AutoKill,
+    /// A `/pp reset` or `/pp setup` said once, waiting to be said again.
+    confirm: Option<(String, std::time::Instant)>,
     /// When each player's last pull ended, for [`PULL_LOCKOUT`].
     last_done: HashMap<Uuid, std::time::Instant>,
     /// The last job's player, outcome and Unix time (the admin's status).
@@ -448,6 +454,8 @@ struct State {
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
+    /// Who may use the bot; the admin can change it while it runs.
+    whitelist: Arc<parking_lot::RwLock<station::Whitelist>>,
 }
 
 type PacketsRx = mpsc::UnboundedReceiver<Arc<ClientboundGamePacket>>;
@@ -595,8 +603,16 @@ async fn main() -> AppExit {
         println!("logged in as {} ({})", account.username(), account.uuid());
         std::process::exit(0);
     }
+    let station = station::Station::load(&cfg.chambers_file);
+    let whitelist = Arc::new(parking_lot::RwLock::new(station.whitelist(&cfg)));
     let inner = Inner {
-        base_name: base_name::load(&cfg.chambers_file, &cfg.base_name),
+        base_name: station.base_name(&cfg),
+        auto_kill: station.auto_kill(&cfg),
+        home: station.home.as_ref().map(|h| HomeSpot {
+            pos: h.pos,
+            dimension: h.dimension.clone(),
+        }),
+        station,
         registry: Registry::load(cfg.chambers_file.clone()).unwrap_or_else(|e| {
             eprintln!("can't read {}: {e}", cfg.chambers_file.display());
             std::process::exit(1);
@@ -614,9 +630,12 @@ async fn main() -> AppExit {
         } else {
             " only (public chat off)".to_owned()
         },
-        match cfg.whitelist.len() {
-            0 => "anyone may pull their own pearls".to_owned(),
-            n => format!("only {n} whitelisted players may use the bot"),
+        match &*whitelist.read() {
+            w if !w.on => "anyone may pull their own pearls".to_owned(),
+            w => format!(
+                "only {} whitelisted players may use the bot",
+                w.players.len()
+            ),
         }
     );
     if cfg.chat.public_commands && cfg.chat.prefix.is_empty() {
@@ -642,6 +661,7 @@ async fn main() -> AppExit {
         hands: Default::default(),
         pearls,
         packets: Arc::new(Mutex::new(Some(packets))),
+        whitelist,
     };
     if let Some(handle) = &state.attach {
         handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
@@ -1085,7 +1105,7 @@ fn on_tick(bot: &Client, state: &State) {
                 "forgot chamber at {} (owner {}, pearl {}, why {why})",
                 c.trapdoor, c.owner, c.pearl_uuid
             );
-            if why == "pearl_gone" && whitelisted(&state.cfg.whitelist, c.owner) {
+            if why == "pearl_gone" && state.whitelist.read().allows(c.owner) {
                 remind_pearl_gone(bot, state, &mut inner, &c);
             }
             state.hooks.send(Hook::ChamberForgotten {
@@ -1166,7 +1186,7 @@ fn on_tick(bot: &Client, state: &State) {
 /// look around, keep from being kicked as AFK.
 fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     let cfg = &state.cfg;
-    if cfg.auto_kill.enabled {
+    if inner.auto_kill.enabled {
         // the nearest-entity search is a full scan: 5 times a second is
         // plenty. A mob aimed at is followed up every tick. No new mob
         // (and no weapon change) while auto-totem holds a slot for its swap.
@@ -1175,7 +1195,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
             && (scan || inner.attack.aiming())
             && idle::attack_nearest(
                 bot,
-                &cfg.auto_kill,
+                &inner.auto_kill,
                 &mut inner.attack,
                 (tick, scan, act::stationary(bot)),
             )
@@ -1358,7 +1378,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             inner.tracker.ignore(id);
             let name = pull::name_of(bot, owner);
             if let Some(name) = name
-                && whitelisted(&state.cfg.whitelist, owner)
+                && state.whitelist.read().allows(owner)
             {
                 let limit = state.cfg.pearl_limit;
                 let text =
@@ -1395,7 +1415,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 removed_at: None,
             });
             if new {
-                let allowed = whitelisted(&state.cfg.whitelist, owner);
+                let allowed = state.whitelist.read().allows(owner);
                 println!(
                     "a pearl of {} ({owner}, pearl {pearl_uuid}) is saved at {trapdoor}{}",
                     owner_name.as_deref().unwrap_or("?"),
@@ -1556,12 +1576,20 @@ fn set_base_name(
     text: &str,
 ) -> Result<Option<String>, &'static str> {
     let name =
-        base_name::parse(text).map_err(|()| "a base name is 1 to 32 letters, digits, _ or -")?;
-    base_name::save(&state.cfg.chambers_file, name.as_deref())
-        .map_err(|_| "couldn't save the base name")?;
+        station::parse_name(text).map_err(|()| "a base name is 1 to 32 letters, digits, _ or -")?;
+    inner.station.base_name = Some(name.clone().unwrap_or_default());
+    save_station(state, inner)?;
     println!("base name: {}", name.as_deref().unwrap_or("off"));
     inner.base_name.clone_from(&name);
     Ok(name)
+}
+
+/// Keep the admin's changes for the next start.
+pub(crate) fn save_station(state: &State, inner: &Inner) -> Result<(), &'static str> {
+    inner.station.save(&state.cfg.chambers_file).map_err(|e| {
+        eprintln!("can't save station.json: {e}");
+        "couldn't save the change"
+    })
 }
 
 fn public_pull_named(
@@ -1713,7 +1741,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         log_ignored(&name, "the message's sender doesn't match the name");
         return;
     }
-    if !whitelisted(&state.cfg.whitelist, uuid) {
+    if !state.whitelist.read().allows(uuid) {
         log_ignored(&name, "not on the bot's whitelist");
         return;
     }
@@ -1727,7 +1755,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // is named that itself
     let mut base_pull = false;
     if let Command::Pull(Some(l)) = &cmd
-        && base_name::is(inner.base_name.as_deref(), l)
+        && station::is_base(inner.base_name.as_deref(), l)
     {
         base_pull = true;
         if inner.registry.choose(uuid, Some(l), from, dim).is_none() {
@@ -1925,7 +1953,7 @@ fn start_api(bot: &Client, state: &State) {
         users: api.users.clone(),
         admin_password: api.admin_password.clone(),
         peer_password: api.peer_password.clone(),
-        whitelist: state.cfg.whitelist.clone(),
+        whitelist: state.whitelist.clone(),
         lockout: Default::default(),
         acts: Default::default(),
     });

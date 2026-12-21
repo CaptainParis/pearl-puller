@@ -114,9 +114,17 @@ server (a typo like `/ppp` does go to the server).
 | `/pp chambers` | every chamber: owner (the name saved with it), label, trapdoor, how old the pearl is |
 | `/pp pulls` | who's waiting for a pull (pulls run when you leave) |
 | `/pp esp [on\|off]` | the overlay (below) |
-| `/pp base [name\|off]` | show or set the base name (`load <name>` pulls the nearest chamber) |
+| `/pp name [name\|off]` | show or set the base name: `load <name>` pulls your nearest chamber (`/pp base` too) |
+| `/pp home` | home is where the bot stands now |
+| `/pp whitelist [on\|off\|add <name>\|rm <name>]` | who may use the bot; off lets anyone pull their own (a name must be online, or give a UUID) |
+| `/pp killaura [on\|off\|range <n>\|mobs <ids>]` | the kill aura (`auto_kill`); no argument shows it |
+| `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
+| `/pp reset` | forget every chamber (say it twice); the old file is kept as `chambers.json.bak` |
 | `/pp leave` | disconnect and give the bot back |
 | `/pp help` | this list |
+
+What these commands change is kept in `station.json` next to `chambers.json` and wins over
+the config, across restarts. Delete the file to go back to the config.
 
 The overlay is on when you attach and only your client sees it. Every chamber of the
 bot's world glows in its owner's colour with a label above it (owner, chamber label); a

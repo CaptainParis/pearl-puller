@@ -17,9 +17,9 @@ use crate::{messages, pull, registry, supplies};
 /// walked to from inside that dimension (the same coordinates in another
 /// world are somewhere else).
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct HomeSpot {
-    pub(super) pos: BlockPos,
-    pub(super) dimension: String,
+pub(crate) struct HomeSpot {
+    pub(crate) pos: BlockPos,
+    pub(crate) dimension: String,
 }
 
 pub(super) async fn run_job(bot: Client, state: State, job: Job) {
