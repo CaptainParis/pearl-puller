@@ -15,6 +15,8 @@ mod idle;
 mod job;
 mod life;
 mod messages;
+mod ops;
+mod owner;
 mod packets;
 mod pilot;
 mod pull;
@@ -30,6 +32,7 @@ mod supplies;
 #[cfg(test)]
 mod tests;
 mod visual;
+mod watch;
 mod webhook;
 
 use std::{
@@ -423,6 +426,14 @@ struct Inner {
     /// Counts logins and disconnects: a leave that began in an earlier
     /// session is stale (see [`autolog::leave`]).
     session_id: u64,
+    /// Who was online at the last look, for `stalk` (see [`watch`]).
+    stalk: watch::Stalk,
+    queue_watch: watch::QueueWatch,
+    /// The session limit warnings given this session.
+    session_warned: HashSet<u32>,
+    sched: watch::Scheduler,
+    /// The login's `connect` tasks wait for the game (not the queue).
+    connect_tasks: bool,
 }
 
 /// Say `text` in public chat as it is (no `public_format`), with the
@@ -887,7 +898,7 @@ async fn main() -> AppExit {
     }
     let cfg = state.cfg();
     if let (Some(handle), Some(cfg)) = (&state.attach, &cfg.attach) {
-        handle.set_app_commands(cfg.commands.iter().cloned());
+        handle.set_app_commands(cfg.app_commands());
         handle.set_chat_prefix(Some(cfg.chat_prefix.clone()));
         let offline = server_list::Phase::Offline;
         // the player name, never `cfg.account`: with a Microsoft login that
@@ -950,28 +961,34 @@ fn start_shutdown(bot: &Client, state: &State) {
                 }
             } => {}
         }
-        println!("stopping");
-        let lines = if bot.logged_in() {
-            let text = state.cfg().chat.messages.restarting.clone();
-            let inner = state.inner.lock();
-            restart_notices(&inner, &text, |u| pull::name_of(&bot, u).is_some())
-        } else {
-            Vec::new()
-        };
-        let tell = async {
-            for (i, line) in lines.into_iter().enumerate() {
-                if i > 0 {
-                    // one line a second
-                    tokio::time::sleep(Duration::from_millis(1100)).await;
-                }
-                bot.chat(line);
-            }
-            // the last one goes out
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        };
-        let _ = tokio::time::timeout(SHUTDOWN_TELL, tell).await;
-        std::process::exit(0);
+        shutdown(bot, state, 0).await;
     });
+}
+
+/// Tell the owners of the pulls that are lost, then exit with `code`
+/// (`/pp restart` exits with [`ops::RESTART_EXIT`]).
+async fn shutdown(bot: Client, state: State, code: i32) {
+    println!("stopping");
+    let lines = if bot.logged_in() {
+        let text = state.cfg().chat.messages.restarting.clone();
+        let inner = state.inner.lock();
+        restart_notices(&inner, &text, |u| pull::name_of(&bot, u).is_some())
+    } else {
+        Vec::new()
+    };
+    let tell = async {
+        for (i, line) in lines.into_iter().enumerate() {
+            if i > 0 {
+                // one line a second
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+            bot.chat(line);
+        }
+        // the last one goes out
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let _ = tokio::time::timeout(SHUTDOWN_TELL, tell).await;
+    std::process::exit(code);
 }
 
 /// Fewer chunks to receive, keep and tick than the default 8: the bot only
@@ -1010,6 +1027,10 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.session_id += 1;
             inner.backoff.logged_in(now);
             inner.autolog.logged_in(now);
+            inner.stalk.reset();
+            inner.queue_watch = Default::default();
+            inner.session_warned.clear();
+            inner.connect_tasks = true;
             drop(inner);
             state.hooks.send(Hook::Connected { bot: name });
         }
@@ -1034,11 +1055,14 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.forget_players();
                 state.players.set_live(false);
                 inner.online_since = None;
+                inner.stalk.reset();
+                inner.connect_tasks = false;
                 inner.session.disconnected();
                 // the weather and a pop are the old session's
                 inner.autolog.new_world();
                 drop_stale_on_disconnect(&state.hooks, &mut inner);
                 update_server_list(&bot, &state, &mut inner);
+                ops::run_event(&bot, &state, &mut inner, watch::TaskEvent::Disconnect);
                 let wait = match plan {
                     Some(p) => {
                         inner.backoff.reset();
@@ -1458,6 +1482,7 @@ fn ignored(cfg: &Config, inner: &Inner, uuid: Uuid, name: &str) -> bool {
     let vr = &cfg.visual_range;
     !vr.enabled
         || vr.listed(uuid, name)
+        || visual::listed(&cfg.ignore, uuid, name)
         || visual::listed(&cfg.friends, uuid, name)
         || (vr.ignore_chamber_owners && inner.pulls(uuid))
 }
@@ -1528,6 +1553,81 @@ fn on_players_removed(state: &State, inner: &mut Inner, ids: &[MinecraftEntityId
         }
     }
     state.players.set_live(inner.players_live());
+}
+
+/// Once a second: stalked players, the queue, the session limit and the
+/// tasks that are due.
+fn watch_tick(bot: &Client, state: &State, inner: &mut Inner) {
+    let cfg = state.cfg();
+    let now = std::time::Instant::now();
+    let phase = inner.session.phase(now);
+    let (queue, online) = match phase {
+        server_list::Phase::Queue { position, .. } => (Some(position), None),
+        server_list::Phase::Game { online } => (None, Some(online)),
+        server_list::Phase::Offline => (None, None),
+    };
+    if let Some(passed) = inner.queue_watch.step(&cfg.queue_warning, queue)
+        && let Some(position) = queue
+    {
+        println!("queue position {position} (passed {passed})");
+        notify_pilot(
+            state,
+            &format!("§b[pp] §fqueue position §e{position} §7(passed {passed})"),
+        );
+        state.hooks.send(Hook::QueueWarning {
+            queue_position: position,
+            threshold: passed,
+        });
+    }
+    if online.is_none() || !inner.in_game() {
+        return;
+    }
+    if cfg.stalk.is_empty() {
+        inner.stalk.reset();
+    } else {
+        for s in inner.stalk.step(&cfg.stalk, ops::tab_players(bot)) {
+            let action = if s.joined { "joined" } else { "left" };
+            println!("{} ({}) {action} the server", s.name, s.uuid);
+            notify_pilot(state, &format!("§b[pp] §f{} §7{action} the server", s.name));
+            state.hooks.send(Hook::Stalk {
+                player: s.name,
+                uuid: s.uuid,
+                action,
+            });
+        }
+    }
+    if let Some(online) = online
+        && let Some(left) =
+            watch::session_due(&cfg.session_limit, online, &mut inner.session_warned)
+    {
+        println!("session time limit: {left} min left");
+        notify_pilot(state, &format!("§c[pp] session time limit in §e{left} min"));
+        state.hooks.send(Hook::SessionLimit { minutes_left: left });
+    }
+    if std::mem::take(&mut inner.connect_tasks) {
+        ops::run_event(bot, state, inner, watch::TaskEvent::Connect);
+    }
+    let due = inner.sched.due(&cfg.tasks, now, unix_now());
+    for task in &due.run {
+        ops::run_task(bot, state, inner, task);
+    }
+    if !due.done.is_empty() {
+        let rest: Vec<watch::Task> = state
+            .cfg()
+            .tasks
+            .iter()
+            .filter(|t| !due.done.contains(t))
+            .cloned()
+            .collect();
+        if let Err(e) = settings::set_value(
+            state,
+            inner,
+            "tasks",
+            serde_json::to_value(rest).unwrap_or_default(),
+        ) {
+            eprintln!("can't drop a task that ran: {e}");
+        }
+    }
 }
 
 /// A line in the attached person's chat, if someone is attached.
@@ -1687,6 +1787,9 @@ fn on_tick(bot: &Client, state: &State) {
         seed_players(bot, state, &mut inner);
     }
     retry_players(bot, state, &mut inner);
+    if tick.is_multiple_of(20) {
+        watch_tick(bot, state, &mut inner);
+    }
     life::tick(bot, state, &mut inner);
     autolog::tick(bot, state, &mut inner, tick);
     if let Some(msg) = inner.outbox.release(active, tick) {
@@ -1870,7 +1973,7 @@ fn targetable_players(bot: &Client, state: &State, inner: &Inner) -> HashSet<Uui
     let cfg = state.cfg();
     let owners: HashSet<Uuid> = inner.registry.chambers.iter().map(|c| c.owner).collect();
     let known = autolog::Known {
-        ignore: &cfg.visual_range.ignore,
+        ignore: &cfg.ignore,
         friends: &cfg.friends,
         allow: &inner.attach_allow,
         chamber_owner: false,
@@ -2430,6 +2533,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     }
     if !state.whitelist.read().allows(uuid) {
         log_ignored(&name, "not on the bot's whitelist");
+        return;
+    }
+    if visual::listed(&cfg.ignore, uuid, &name) {
+        log_ignored(&name, "they are on the ignore list");
         return;
     }
     let m = &cfg.chat.messages;

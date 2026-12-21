@@ -5,8 +5,9 @@
 //!
 //! Most settings apply at once ([`apply`]). The rest are restart-only: kept
 //! in station.json and applied at the next start (the running config keeps
-//! the value it started with). Secrets are never shown or set here, and
-//! what could cut the bot off or open it up is set in config.json only.
+//! the value it started with). Secrets are never shown, and what could cut
+//! the bot off or open it up is set in config.json, or by an owner (see
+//! [`crate::owner`]) in game: those are kept for the next start.
 
 use std::{
     sync::{Arc, OnceLock},
@@ -53,6 +54,10 @@ const LOCKED: &[&str] = &[
 /// station.json files may still hold such values; they apply at the start.
 const RESTART: &[&str] = &[];
 const LIVE_IN_RESTART: &[&str] = &["attach.commands", "attach.chat_prefix"];
+/// The webhooks: a secret that applies at once (`/pp webhook`).
+pub const WEBHOOKS: &str = "webhooks";
+/// Secrets an owner may set (and never sees again).
+const OWNER_SECRET: &[&str] = &["account", "api.admin_password", "api.peer_password"];
 const LOGIN: &[&str] = &["view_distance"];
 
 fn under(path: &str, rule: &str) -> bool {
@@ -81,6 +86,14 @@ fn kind_of(path: &str, groups: bool) -> Kind {
         Kind::Login
     } else {
         Kind::Live
+    }
+}
+
+impl Kind {
+    /// Whether a change of this kind waits for a restart (the ones an owner
+    /// may set but a pilot may not are the locked and secret ones).
+    pub fn waits(self) -> bool {
+        matches!(self, Self::Restart | Self::Locked | Self::Secret)
     }
 }
 
@@ -131,7 +144,9 @@ fn pick(over: &Overrides, prefix: &str, want_live: bool) -> Overrides {
                 (!sub.is_empty()).then_some(Value::Object(sub))
             }
             _ => {
-                let live = matches!(kind_of(&path, false), Kind::Live | Kind::Login);
+                // the webhooks are a secret that applies at once
+                let live =
+                    matches!(kind_of(&path, false), Kind::Live | Kind::Login) || path == WEBHOOKS;
                 (live == want_live).then(|| v.clone())
             }
         };
@@ -482,27 +497,39 @@ pub struct Change {
     pub shown: String,
 }
 
-/// The known setting `path` names, if the admin may change it.
-fn settable(path: &str) -> Result<String, String> {
+/// The known setting `path` names, if the admin (or an owner) may change it.
+fn settable(path: &str, owner: bool) -> Result<String, String> {
     let path = resolve(path)?;
-    match blocked(&path, false) {
+    match blocked(&path, false, owner) {
         Some(why) => Err(why),
         None if !exists(&path) => Err(format!("no setting {path}")),
         None => Ok(path),
     }
 }
 
-/// Why the admin may not set (or `unset`) `path` here, if so.
-fn blocked(path: &str, unset: bool) -> Option<String> {
+/// Why the admin may not set (or `unset`) `path` here, if so. An owner may
+/// also set the locked settings and a few secrets, for the next start.
+fn blocked(path: &str, unset: bool, owner: bool) -> Option<String> {
     match kind(path) {
+        Kind::Secret if owner && OWNER_SECRET.contains(&path) => {}
+        Kind::Secret if owner && path == "api.users" => {
+            return Some("api.users is set with /pp apiuser".to_owned());
+        }
+        Kind::Secret if owner && path == WEBHOOKS => {
+            return Some("webhooks are set with /pp webhook".to_owned());
+        }
         Kind::Secret if unset => return Some(format!("{path} is secret: it is in config.json")),
         Kind::Secret => return Some(format!("{path} is secret: set it in config.json")),
         Kind::Locked => {
-            return Some(match path {
-                "home" => "home is set with /pp home".to_owned(),
-                "attach.allow" => "attach.allow is set with /pp whitelist".to_owned(),
-                _ => format!("{path} can only be set in config.json"),
-            });
+            return match path {
+                "home" => Some("home is set with /pp home".to_owned()),
+                "attach.allow" => Some("attach.allow is set with /pp whitelist".to_owned()),
+                "chambers_file" => Some("chambers_file can only be set in config.json".to_owned()),
+                _ if owner => mixed(path).then(|| {
+                    format!("{path} is a group of different settings: set them one by one")
+                }),
+                _ => Some(format!("{path} can only be set in config.json")),
+            };
         }
         _ => {}
     }
@@ -528,14 +555,34 @@ fn plan_checked(
 ) -> Result<Change, String> {
     let mut next = over.clone();
     set_override(&mut next, &path, value.clone());
-    let live = check(base, &next).map_err(|e| format!("{path}: {e}"))?;
+    let live = check(base, &next).map_err(|e| {
+        let e = format!("{path}: {e}");
+        if kind_of(&path, false) == Kind::Secret {
+            redact(e, &path, &value)
+        } else {
+            e
+        }
+    })?;
     Ok(Change {
         over: next,
         live,
         kind: kind(&path),
-        shown: show(&value),
+        shown: shown(&path, &value),
         path,
     })
+}
+
+/// An error about a secret's value that holds the value says nothing of it.
+fn redact(error: String, path: &str, value: &Value) -> String {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    };
+    if !text.is_empty() && error.contains(&text) {
+        format!("{path}: that value isn't accepted")
+    } else {
+        error
+    }
 }
 
 /// `path` set to `value`, if the result is a good config.
@@ -545,7 +592,13 @@ pub fn plan_value(
     path: &str,
     value: Value,
 ) -> Result<Change, String> {
-    plan_checked(base, over, settable(path)?, value)
+    plan_checked(base, over, settable(path, false)?, value)
+}
+
+/// `path` set to `value` without asking what may be set: for the webhooks
+/// and API users, which have commands of their own.
+pub fn plan_raw(base: &Base, over: &Overrides, path: &str, value: Value) -> Result<Change, String> {
+    plan_checked(base, over, path.to_owned(), value)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -571,8 +624,20 @@ fn class(v: &Value) -> Class {
 
 /// `plan_value` with `text` read as a value: the first reading that makes
 /// a good config.
+#[cfg(test)]
 pub fn plan_set(base: &Base, over: &Overrides, path: &str, text: &str) -> Result<Change, String> {
-    let path = settable(path)?;
+    plan_set_as(base, over, path, text, false)
+}
+
+/// [`plan_set`], for an owner if `owner`.
+pub fn plan_set_as(
+    base: &Base,
+    over: &Overrides,
+    path: &str,
+    text: &str,
+    owner: bool,
+) -> Result<Change, String> {
+    let path = settable(path, owner)?;
     let mut first_err = None;
     // the readings that have the setting's type first: their error is the
     // one that says what is wrong with the value
@@ -591,11 +656,31 @@ pub fn plan_set(base: &Base, over: &Overrides, path: &str, text: &str) -> Result
 }
 
 /// `path` back to config.json. `None` if it wasn't overridden.
+#[cfg(test)]
 pub fn plan_unset(base: &Base, over: &Overrides, path: &str) -> Result<Option<Change>, String> {
+    plan_unset_as(base, over, path, false)
+}
+
+/// [`plan_unset`], for an owner if `owner`.
+pub fn plan_unset_as(
+    base: &Base,
+    over: &Overrides,
+    path: &str,
+    owner: bool,
+) -> Result<Option<Change>, String> {
     let path = resolve(path)?;
-    if let Some(why) = blocked(&path, true) {
+    if let Some(why) = blocked(&path, true, owner) {
         return Err(why);
     }
+    unset_planned(base, over, path)
+}
+
+/// `path` back to config.json, whatever its kind.
+pub fn plan_unset_raw(base: &Base, over: &Overrides, path: &str) -> Result<Option<Change>, String> {
+    unset_planned(base, over, path.to_owned())
+}
+
+fn unset_planned(base: &Base, over: &Overrides, path: String) -> Result<Option<Change>, String> {
     let mut next = over.clone();
     if !unset_override(&mut next, &path) {
         return Ok(None);
@@ -621,17 +706,44 @@ pub fn commit(state: &State, inner: &mut Inner, change: Change) -> Result<(), &'
 
 /// Set a setting from text (`/pp set`) and keep it. The path it was, what it
 /// was set to, and when it applies.
+#[cfg(test)]
 pub fn set(
     state: &State,
     inner: &mut Inner,
     path: &str,
     text: &str,
 ) -> Result<(String, String, Kind), String> {
-    let change = plan_set(&state.base(), &inner.station.settings, path, text)?;
+    set_as(state, inner, path, text, false)
+}
+
+/// [`set`], for an owner if `owner`.
+pub fn set_as(
+    state: &State,
+    inner: &mut Inner,
+    path: &str,
+    text: &str,
+    owner: bool,
+) -> Result<(String, String, Kind), String> {
+    let change = plan_set_as(&state.base(), &inner.station.settings, path, text, owner)?;
     let (path, shown, kind) = (change.path.clone(), change.shown.clone(), change.kind);
     commit(state, inner, change).map_err(str::to_owned)?;
     println!("setting {path} = {shown}");
     Ok((path, shown, kind))
+}
+
+/// Set `path` to a JSON value, whatever it is (the webhooks, API users).
+pub fn set_raw(state: &State, inner: &mut Inner, path: &str, value: Value) -> Result<(), String> {
+    let change = plan_raw(&state.base(), &inner.station.settings, path, value)?;
+    commit(state, inner, change).map_err(str::to_owned)
+}
+
+/// Back to config.json for `path`, whatever it is.
+pub fn unset_raw(state: &State, inner: &mut Inner, path: &str) -> Result<bool, String> {
+    let Some(change) = plan_unset_raw(&state.base(), &inner.station.settings, path)? else {
+        return Ok(false);
+    };
+    commit(state, inner, change).map_err(str::to_owned)?;
+    Ok(true)
 }
 
 /// Set a setting to a JSON value.
@@ -641,12 +753,23 @@ pub fn set_value(state: &State, inner: &mut Inner, path: &str, value: Value) -> 
 }
 
 /// Back to config.json. Whether there was a change, and when it applies.
+#[cfg(test)]
 pub fn unset(
     state: &State,
     inner: &mut Inner,
     path: &str,
 ) -> Result<(String, Option<Kind>), String> {
-    let Some(change) = plan_unset(&state.base(), &inner.station.settings, path)? else {
+    unset_as(state, inner, path, false)
+}
+
+/// [`unset`], for an owner if `owner`.
+pub fn unset_as(
+    state: &State,
+    inner: &mut Inner,
+    path: &str,
+    owner: bool,
+) -> Result<(String, Option<Kind>), String> {
+    let Some(change) = plan_unset_as(&state.base(), &inner.station.settings, path, owner)? else {
         return Ok((resolve(path)?, None));
     };
     let (path, kind) = (change.path.clone(), change.kind);
@@ -693,6 +816,9 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
         inner.autolog.pop_at = None;
     }
     state.hooks.set_pings(&live.notify.events);
+    if old.webhooks != live.webhooks {
+        state.hooks.reload(&live.webhooks);
+    }
     if !live.tracks_players() {
         inner.forget_players();
         state.players.set_live(false);
@@ -702,7 +828,7 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     }
     *state.whitelist.write() = station::Whitelist::from_config(&live);
     if let (Some(handle), Some(attach)) = (&state.attach, &live.attach) {
-        handle.set_app_commands(attach.commands.iter().cloned());
+        handle.set_app_commands(attach.app_commands());
         handle.set_chat_prefix(Some(attach.chat_prefix.clone()));
     }
     state.cfg.set(live);
@@ -835,7 +961,7 @@ pub fn leaf_paths() -> std::collections::HashSet<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn base(file: Value) -> Base {
@@ -1242,7 +1368,13 @@ mod tests {
         assert!(get("visual_range.enabled", "on").enabled);
         assert!(!get("visual_range.enter", "off").enter);
         assert_eq!(get("visual_range.cooldown_s", "5").cooldown_s, 5);
-        assert_eq!(get("ignore", "Steve, Alex").ignore, ["Steve", "Alex"]);
+        assert_eq!(
+            get("visual_range.ignore", "Steve, Alex").ignore,
+            ["Steve", "Alex"]
+        );
+        // the old list is part of the top-level one
+        let both = set(&b, &o, "visual_range.ignore", "Steve").unwrap().live;
+        assert_eq!(both.ignore, ["Steve"]);
         assert!(set(&b, &o, "visual_range.ignore", "bad name!").is_err());
         assert!(set(&b, &o, "visual_range.cooldown_s", "-1").is_err());
         assert_eq!(kind("visual_range.enabled"), Kind::Live);
@@ -1323,7 +1455,7 @@ mod tests {
     }
 
     /// A state whose files are in a folder of its own.
-    fn state_in(name: &str, file: Value) -> (State, Inner, String) {
+    pub(crate) fn state_in(name: &str, file: Value) -> (State, Inner, String) {
         let dir = format!("pp_settings_test_{}_{name}", std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1695,5 +1827,145 @@ mod tests {
         super::set(&state, &mut inner, "auto_kill.target_players", "on").unwrap();
         assert!(inner.auto_kill.target_players);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn owner_file() -> Value {
+        json!({
+            "server": "a.example",
+            "account": "me@example.com",
+            "attach": {"bind": "127.0.0.1:25570"},
+            "api": {"enabled": true, "bind": "127.0.0.1:8095", "admin_password": "hunter2hunter2"},
+        })
+    }
+
+    #[test]
+    fn owners_set_the_locked_settings_for_the_next_start_only() {
+        let b = base(owner_file());
+        let o = Map::new();
+        let running = check(&b, &o).unwrap();
+        for (path, text) in [
+            ("server", "b.example"),
+            ("auth", "microsoft"),
+            ("auth_cache", "other.json"),
+            ("api.bind", "127.0.0.1:9000"),
+            ("api.allow_public_bind", "true"),
+            ("attach.bind", "127.0.0.1:25571"),
+            ("attach.client_auth", "offline"),
+            ("attach.refresh", "off"),
+            ("attach.allow_public_bind", "true"),
+            ("account", "other@example.com"),
+            ("api.admin_password", "another-long-password"),
+        ] {
+            let pilot = plan_set_as(&b, &o, path, text, false).err().unwrap();
+            assert!(!pilot.contains(text), "{path}: {pilot}");
+            let c = plan_set_as(&b, &o, path, text, true).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(c.kind.waits(), "{path}");
+            // the running config keeps what it started with
+            assert_eq!(c.live.server, running.server, "{path}");
+            assert_eq!(c.live.auth, running.auth, "{path}");
+            assert_eq!(c.live.api.bind, running.api.bind, "{path}");
+            assert_eq!(
+                c.live.attach.as_ref().map(|a| a.bind),
+                running.attach.as_ref().map(|a| a.bind),
+                "{path}"
+            );
+            assert_eq!(c.live.account, running.account, "{path}");
+            assert_eq!(
+                c.live.api.admin_password, running.api.admin_password,
+                "{path}"
+            );
+            // and it is kept for the start
+            let next = Base {
+                file: b.file.clone(),
+                boot: c.over.clone(),
+            };
+            let started = check(&next, &c.over).unwrap();
+            let again = plan_set_as(&next, &c.over, path, text, true).unwrap();
+            assert_eq!(started.server == "b.example", path == "server", "{path}");
+            assert_eq!(again.kind, c.kind);
+            // back to config.json by an owner
+            let back = plan_unset_as(&b, &c.over, path, true).unwrap().unwrap();
+            assert!(back.over.is_empty(), "{path}");
+            assert!(plan_unset_as(&b, &c.over, path, false).is_err(), "{path}");
+        }
+        let c = plan_set_as(&b, &o, "server", "b.example", true).unwrap();
+        let next = Base {
+            file: b.file.clone(),
+            boot: c.over.clone(),
+        };
+        assert_eq!(check(&next, &c.over).unwrap().server, "b.example");
+        let c = plan_set_as(&b, &o, "attach.bind", "127.0.0.1:25571", true).unwrap();
+        let next = Base {
+            file: b.file.clone(),
+            boot: c.over.clone(),
+        };
+        let bind = check(&next, &c.over)
+            .unwrap()
+            .attach
+            .map(|a| a.bind.to_string());
+        assert_eq!(bind.as_deref(), Some("127.0.0.1:25571"));
+        // a bad value is refused for an owner as for anyone
+        assert!(plan_set_as(&b, &o, "server", "", true).is_err());
+        assert!(plan_set_as(&b, &o, "attach.bind", "nowhere", true).is_err());
+        assert!(plan_set_as(&b, &o, "api.bind", "8.8.8.8:80", true).is_err());
+    }
+
+    #[test]
+    fn what_stays_out_of_an_owners_reach() {
+        let b = base(owner_file());
+        let o = Map::new();
+        for (path, said) in [
+            ("chambers_file", "config.json"),
+            ("home", "/pp home"),
+            ("attach.allow", "/pp whitelist"),
+            ("api.users", "/pp apiuser"),
+            ("webhooks", "/pp webhook"),
+            ("api", "secret"),
+            ("attach", "group"),
+        ] {
+            let e = plan_set_as(&b, &o, path, "x", true).err().unwrap();
+            assert!(e.contains(said), "{path}: {e}");
+        }
+        assert!(plan_unset_as(&b, &o, "chambers_file", true).is_err());
+        assert!(plan_unset_as(&b, &o, "api.users", true).is_err());
+    }
+
+    #[test]
+    fn a_secret_is_never_echoed_to_an_owner() {
+        let b = base(owner_file());
+        let o = Map::new();
+        let pw = "brand-new-secret-pw";
+        for path in ["api.admin_password", "account"] {
+            let c = plan_set_as(&b, &o, path, pw, true).unwrap();
+            assert_eq!(c.shown, "set", "{path}");
+            assert_eq!(c.kind, Kind::Secret);
+        }
+        // an error that holds the value says nothing of it
+        let e = redact(
+            "api.admin_password: bad value brand-new-secret-pw".to_owned(),
+            "api.admin_password",
+            &json!(pw),
+        );
+        assert!(!e.contains(pw), "{e}");
+        let e = redact(
+            "api.admin_password: too short".to_owned(),
+            "api.admin_password",
+            &json!(pw),
+        );
+        assert_eq!(e, "api.admin_password: too short", "other errors stay");
+        // peer_password has a rule of its own: the refusal doesn't hold it
+        let b = base(
+            json!({"api": {"enabled": true, "bind": "127.0.0.1:8095", "admin_password": "x",
+            "peer_bind": "100.64.0.1:8096"}}),
+        );
+        let e = plan_set_as(&b, &o, "api.peer_password", "short", true)
+            .err()
+            .unwrap();
+        assert!(!e.contains("short\""), "{e}");
+        assert!(e.contains("16"), "{e}");
+        // an old listing: the tree shows only set or unset
+        let c = plan_set_as(&base(owner_file()), &o, "api.admin_password", pw, true).unwrap();
+        let t = tree(&base(owner_file()), &c.over, &c.live);
+        assert!(!t.to_string().contains(pw));
     }
 }

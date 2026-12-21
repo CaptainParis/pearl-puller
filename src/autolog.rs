@@ -469,7 +469,7 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
     }
     let reason = inner.visual.players().find_map(|(uuid, name)| {
         let known = Known {
-            ignore: &cfg.visual_range.ignore,
+            ignore: &cfg.ignore,
             friends: &cfg.friends,
             allow: &inner.attach_allow,
             chamber_owner: inner.pulls(uuid) || inner.visual.is_puller(uuid),

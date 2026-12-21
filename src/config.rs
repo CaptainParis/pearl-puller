@@ -20,6 +20,7 @@ use crate::{
     life::{AutoReconnect, AutoRespawn},
     supplies::SuppliesConfig,
     visual::VisualRange,
+    watch::{SessionLimit, Task},
     webhook::{Notify, WebhookConfig},
 };
 
@@ -95,6 +96,18 @@ pub struct Config {
     pub auto_disconnect: AutoDisconnect,
     /// Players the bot never alerts about or leaves for: names or UUIDs.
     pub friends: Vec<String>,
+    /// Players whose commands are ignored and who are never alerted about
+    /// (`visual_range.ignore` is the same list, kept for old configs).
+    pub ignore: Vec<String>,
+    /// Players whose joining or leaving the server is told (the webhook
+    /// event `stalk`).
+    pub stalk: Vec<String>,
+    /// Queue positions to warn at (the webhook event `queue_warning`).
+    pub queue_warning: Vec<u32>,
+    /// The server's session time limit, for warnings before it.
+    pub session_limit: SessionLimit,
+    /// Commands run after a delay, every so often or on an event.
+    pub tasks: Vec<Task>,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
     /// The view distance the bot asks the server for, in chunks (2 to 32).
@@ -205,7 +218,23 @@ pub fn attach_defaults() -> (Vec<String>, String) {
     (default_commands(), default_chat_prefix())
 }
 
+/// Commands that hold secrets (a webhook URL, a password): always the
+/// bot's, never sent to the server, whatever `attach.commands` lists.
+pub const ALWAYS_APP_COMMANDS: [&str; 2] = ["webhook", "apiuser"];
+
 impl AttachConfig {
+    /// The names the attached player's `/<name>` goes to the bot for:
+    /// `commands` and [`ALWAYS_APP_COMMANDS`].
+    pub fn app_commands(&self) -> Vec<String> {
+        let mut out = self.commands.clone();
+        for name in ALWAYS_APP_COMMANDS {
+            if !out.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                out.push(name.to_owned());
+            }
+        }
+        out
+    }
+
     /// The command names and chat prefix are checked here.
     pub fn check_commands(&self) -> Result<(), String> {
         for name in &self.commands {
@@ -329,6 +358,11 @@ impl Default for Config {
             visual_range: VisualRange::default(),
             auto_disconnect: AutoDisconnect::default(),
             friends: Vec::new(),
+            ignore: Vec::new(),
+            stalk: Vec::new(),
+            queue_warning: Vec::new(),
+            session_limit: SessionLimit::default(),
+            tasks: Vec::new(),
             view_distance: 4,
             warnings: Vec::new(),
         }
@@ -574,6 +608,25 @@ impl Config {
         {
             eyre::bail!("friends: {bad:?} is not a player name or UUID");
         }
+        crate::watch::check_names("ignore", &config.ignore).map_err(|e| eyre::eyre!(e))?;
+        // one list: what visual_range.ignore holds is ignored everywhere
+        let old: Vec<String> = config
+            .visual_range
+            .ignore
+            .iter()
+            .filter(|e| {
+                !config
+                    .ignore
+                    .iter()
+                    .any(|i| crate::visual::same_entry(i, e))
+            })
+            .cloned()
+            .collect();
+        config.ignore.extend(old);
+        crate::watch::check_names("stalk", &config.stalk).map_err(|e| eyre::eyre!(e))?;
+        crate::watch::check_positions(&config.queue_warning).map_err(|e| eyre::eyre!(e))?;
+        config.session_limit.check().map_err(|e| eyre::eyre!(e))?;
+        crate::watch::check_tasks(&config.tasks).map_err(|e| eyre::eyre!(e))?;
         for (i, hook) in config.webhooks.iter().enumerate() {
             hook.check()
                 .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
@@ -1035,5 +1088,57 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn watch_settings_are_checked() {
+        let c = Config::parse(r#"{}"#).unwrap();
+        assert!(c.ignore.is_empty() && c.stalk.is_empty() && c.queue_warning.is_empty());
+        assert!(c.tasks.is_empty());
+        assert_eq!(c.session_limit.minutes, 0);
+        assert_eq!(c.session_limit.warnings_min, [10, 5, 1]);
+        let c = Config::parse(
+            r#"{"ignore": ["Steve"], "stalk": ["Alex"], "queue_warning": [50, 5],
+                "session_limit": {"minutes": 480},
+                "tasks": [{"when": {"kind": "interval", "every_s": 60}, "command": "afk on"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.queue_warning, [50, 5]);
+        assert_eq!(c.session_limit.minutes, 480);
+        assert_eq!(c.tasks.len(), 1);
+        // visual_range.ignore is part of ignore
+        let c =
+            Config::parse(r#"{"ignore": ["Steve"], "visual_range": {"ignore": ["steve", "Old"]}}"#)
+                .unwrap();
+        assert_eq!(c.ignore, ["Steve", "Old"]);
+        for bad in [
+            r#"{"ignore": ["not a name"]}"#,
+            r#"{"stalk": ["not a name"]}"#,
+            r#"{"queue_warning": [0]}"#,
+            r#"{"session_limit": {"minutes": 99999}}"#,
+            r#"{"session_limit": {"warnings_min": [0]}}"#,
+            r#"{"tasks": [{"when": {"kind": "interval", "every_s": 1}, "command": "afk on"}]}"#,
+            r#"{"tasks": [{"when": {"kind": "event", "event": "death"}, "command": "restart"}]}"#,
+            r#"{"tasks": [{"when": {"kind": "event", "event": "sunrise"}, "command": "status"}]}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn commands_with_secrets_always_go_to_the_bot() {
+        let c =
+            Config::parse(r#"{"attach": {"bind": "127.0.0.1:25570", "commands": []}}"#).unwrap();
+        let names = c.attach.unwrap().app_commands();
+        for name in ALWAYS_APP_COMMANDS {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
+        let c = Config::parse(
+            r#"{"attach": {"bind": "127.0.0.1:25570", "commands": ["status", "webhook"]}}"#,
+        )
+        .unwrap();
+        let names = c.attach.unwrap().app_commands();
+        assert_eq!(names.iter().filter(|n| *n == "webhook").count(), 1);
+        assert!(names.iter().any(|n| n == "apiuser") && names.iter().any(|n| n == "status"));
     }
 }

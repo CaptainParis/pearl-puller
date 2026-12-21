@@ -188,6 +188,10 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
 | `totem_pop` | `left` (totems left); needs `totem.pop_alert` |
 | `no_totems` | the last totem popped; needs `totem.no_totems_alert` |
 | `no_food` | `food` (the food level); needs `supplies.eat_warning` |
+| `stalk` | `player`, `uuid`, `action` (`joined` or `left` the server); needs `stalk` |
+| `queue_warning` | `queue_position`, `threshold` (the `queue_warning` entry passed); needs `queue_warning` |
+| `session_limit` | `minutes_left` (the warning reached); needs `session_limit.minutes` |
+| `test` | `bot`; sent by `/pp webhook test <n>` to that webhook alone, whatever its `events` |
 
 Every JSON message also has `event` (the name above) and `time` (Unix seconds), for example
 `{"event":"pull_done","player":"Notch","uuid":"...","trapdoor":[8,-60,0],"time":1796615074}`.

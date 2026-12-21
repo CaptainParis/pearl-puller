@@ -39,7 +39,7 @@ pub const REDRAW_TICKS: u64 = 10;
 /// Trapdoors remembered for the empty marks, at most.
 pub const KNOWN_TRAPDOORS_CAP: usize = 1024;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Command {
     Help,
     /// The options of one command (`help killaura`).
@@ -80,7 +80,80 @@ pub enum Command {
     Usage(&'static str),
     /// Disconnect.
     Leave,
+    /// Who owns the bot: `list`, `add <name>`, `rm <name>`.
+    Owner(Vec<String>),
+    /// Owners: `list`, `add <url> ...`, `rm <n>`, `<n> <field> <value>`,
+    /// `test <n>`.
+    Webhook(Vec<String>),
+    /// Owners: `add <name> <password>`, `rm <name>`.
+    ApiUser(Vec<String>),
+    /// Owners: exit so the service manager starts the bot again (said
+    /// twice).
+    Restart,
+    /// Disconnect and rejoin now (`requeue` too: true).
+    Reconnect(bool),
+    /// Owners: send this as the bot's chat line.
+    Say(String),
+    Rotate(Rotation),
+    /// Respawn if dead.
+    RespawnNow,
+    /// Owners: drop the pilot, or the named one.
+    Kick(Option<String>),
+    /// The players online, a page of them.
+    Tablist(usize),
+    Inventory(Inv),
+    /// `ignore [add|rm <name>]`.
+    Ignore(Vec<String>),
+    /// `stalk [add|rm <name>]`.
+    Stalk(Vec<String>),
+    /// `queuewarning [add|rm <position>]`.
+    QueueWarning(Vec<String>),
+    /// `sessionlimit [<minutes>|off|warn add|rm <minutes>]`.
+    SessionLimit(Vec<String>),
+    /// Owners: `list`, `add timed|interval|event ...`, `rm <n>`.
+    Tasks(Vec<String>),
     Unknown(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rotation {
+    Both(f32, f32),
+    Yaw(f32),
+    Pitch(f32),
+}
+
+/// `inv` and what it does; slots are numbered as in [`crate::ops::menu_slot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inv {
+    Show,
+    Hold(usize),
+    /// Owners.
+    Drop(usize),
+    Swap(usize, usize),
+}
+
+/// Who says a command: the attached player (none for a task) and whether
+/// they own the bot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Who {
+    pub uuid: Option<Uuid>,
+    pub owner: bool,
+}
+
+impl Command {
+    /// Whether only an owner may say it.
+    pub fn owner_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Webhook(_)
+                | Self::ApiUser(_)
+                | Self::Restart
+                | Self::Say(_)
+                | Self::Kick(_)
+                | Self::Tasks(_)
+                | Self::Inventory(Inv::Drop(_))
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +194,22 @@ pub const NAMES: &[&str] = &[
     "get",
     "set",
     "unset",
+    "owner",
+    "webhook",
+    "apiuser",
+    "restart",
+    "reconnect",
+    "requeue",
+    "say",
+    "rotate",
+    "kick",
+    "tablist",
+    "inventory",
+    "ignore",
+    "stalk",
+    "queuewarning",
+    "sessionlimit",
+    "tasks",
 ];
 
 /// Whether `word` is one of the bot's command words (what
@@ -237,7 +326,7 @@ fn visual(l: &[&str], words: &[&str]) -> Command {
     match l {
         [] => Command::Settings("visual_range".to_owned()),
         ["list" | "who"] => Command::VrList,
-        ["ignore"] => Command::Get("visual_range.ignore".to_owned()),
+        ["ignore"] => Command::Ignore(Vec::new()),
         ["ignore", verb @ ("add" | "rm" | "remove" | "del"), _] => {
             // the name as typed (case and all), not lowercased
             Command::VrIgnore(*verb == "add", words[2].to_owned())
@@ -432,6 +521,45 @@ fn notify(l: &[&str]) -> Command {
     }
 }
 
+/// `rotate <yaw> <pitch>`, `rotate yaw <y>` or `rotate pitch <p>`.
+fn rotate(l: &[&str]) -> Command {
+    const USAGE: &str = "rotate <yaw> <pitch> | yaw <y> | pitch <p>";
+    let angle = |w: &str| w.parse::<f32>().ok().filter(|a| a.is_finite());
+    match l {
+        ["yaw", y] => angle(y).map_or(Command::Usage(USAGE), |y| Command::Rotate(Rotation::Yaw(y))),
+        ["pitch", p] => angle(p).map_or(Command::Usage(USAGE), |p| {
+            Command::Rotate(Rotation::Pitch(p))
+        }),
+        [y, p] => match (angle(y), angle(p)) {
+            (Some(y), Some(p)) => Command::Rotate(Rotation::Both(y, p)),
+            _ => Command::Usage(USAGE),
+        },
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// `inv [hold <slot>|drop <slot>|swap <a> <b>]`.
+fn inventory(l: &[&str]) -> Command {
+    const USAGE: &str = "inv [hold <slot>|drop <slot>|swap <a> <b>] (help inv)";
+    let slot = |w: &str| {
+        w.parse::<usize>()
+            .ok()
+            .filter(|n| (1..=crate::ops::SLOTS).contains(n))
+    };
+    match l {
+        [] | ["show" | "list"] => Command::Inventory(Inv::Show),
+        ["hold" | "select", n] => slot(n)
+            .filter(|n| *n <= 9)
+            .map_or(Command::Usage(USAGE), |n| Command::Inventory(Inv::Hold(n))),
+        ["drop", n] => slot(n).map_or(Command::Usage(USAGE), |n| Command::Inventory(Inv::Drop(n))),
+        ["swap", a, b] => match (slot(a), slot(b)) {
+            (Some(a), Some(b)) if a != b => Command::Inventory(Inv::Swap(a, b)),
+            _ => Command::Usage(USAGE),
+        },
+        _ => Command::Usage(USAGE),
+    }
+}
+
 /// The options of one command, for `/pp help <command>`.
 pub fn help_for(word: &str) -> Option<&'static [&'static str]> {
     Some(match word {
@@ -461,7 +589,47 @@ pub fn help_for(word: &str) -> Option<&'static [&'static str]> {
             "§7walk safe on|off | jump liquid on|off",
         ],
         "autoarmor" | "armor" => &["§b/pp autoarmor §7[on|off]"],
-        "autorespawn" | "respawn" => &["§b/pp autorespawn §7[on|off] [delay <ms>]"],
+        "autorespawn" | "respawn" => &[
+            "§b/pp autorespawn §7[on|off] [delay <ms>]",
+            "§b/pp respawn §7respawns now if dead",
+        ],
+        "owner" | "owners" => &[
+            "§b/pp owner §7[list] | add <name> | rm <name>",
+            "§7owners may set locked settings, webhooks, restart",
+            "§7the last owner can't be removed",
+        ],
+        "webhook" | "webhooks" | "hook" => &[
+            "§b/pp webhook §7[list] | rm <n> | test <n> | reset",
+            "§7add <url> [format discord|json] [events a,b|all]",
+            "§7  [coords on|off]  (https, or http to localhost)",
+            "§7<n> events <a,b|all> | coords on|off",
+            "§7<n> mention <ids|off> | <n> format discord|json",
+        ],
+        "apiuser" => &[
+            "§b/pp apiuser §7add <name|uuid> <password>",
+            "§7rm <name|uuid> (applies after a restart)",
+        ],
+        "inv" | "inventory" => &[
+            "§b/pp inv §7list items by slot",
+            "§7slots 1-9 hotbar, 10-36 inventory, 37-40 armour, 41 off",
+            "§7hold <1-9> | swap <a> <b> (one a hotbar slot)",
+            "§7drop <slot> (owners)",
+        ],
+        "rotate" => &["§b/pp rotate §7<yaw> <pitch> | yaw <y> | pitch <p>"],
+        "tasks" | "task" => &[
+            "§b/pp tasks §7[list] | rm <n> (owners)",
+            "§7add timed <delay> <command>",
+            "§7add interval <every> <command> (10s to 7d)",
+            "§7add event connect|disconnect|death <command>",
+            "§7times: 90, 90s, 10m, 2h, 1d; at most 16 tasks",
+        ],
+        "stalk" => &["§b/pp stalk §7[list] | add|rm <name|uuid>: join/leave alerts"],
+        "ignore" => &["§b/pp ignore §7[list] | add|rm <name|uuid>"],
+        "queuewarning" | "qw" => &["§b/pp queuewarning §7[list] | add|rm <position>"],
+        "sessionlimit" | "sessiontimelimit" => &[
+            "§b/pp sessionlimit §7[<minutes>|off]",
+            "§7warn add|rm <minutes before the end>",
+        ],
         "autoreconnect" => &["§b/pp autoreconnect §7[delay <s>] [attempts <n>|off]"],
         "notify" => &[
             "§b/pp notify §7[<event> on|off] [clear]",
@@ -484,6 +652,10 @@ fn timed(group: &'static str, on: &'static str, num: &'static str, l: &[&str]) -
         },
         _ => Command::Usage(USAGE),
     }
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| (*a).to_owned()).collect()
 }
 
 /// `pp status` or `status` -> `Status`.
@@ -533,6 +705,7 @@ pub fn parse(command: &str) -> Command {
             &l,
             "autoarmor [on|off]",
         ),
+        "respawn" if l.is_empty() => Command::RespawnNow,
         "autorespawn" | "respawn" => respawn(&l),
         "autoreconnect" => reconnect(&l),
         "notify" => notify(&l),
@@ -540,6 +713,34 @@ pub fn parse(command: &str) -> Command {
         "look" => timed("auto_look", "auto_look.enabled", "auto_look.range", &l),
         "drop" => count("drop_pearls", &l, "drop <n>"),
         "limit" => count("pearl_limit", &l, "limit <n>|off"),
+        "owner" | "owners" => Command::Owner(owned(&args)),
+        "webhook" | "webhooks" | "hook" => Command::Webhook(owned(&args)),
+        "apiuser" => Command::ApiUser(owned(&args)),
+        "restart" if args.is_empty() => Command::Restart,
+        "restart" => Command::Usage("restart"),
+        "reconnect" if args.is_empty() => Command::Reconnect(false),
+        "requeue" if args.is_empty() => Command::Reconnect(true),
+        "reconnect" | "requeue" => Command::Usage("reconnect"),
+        "say" if !args.is_empty() => Command::Say(args.join(" ")),
+        "say" => Command::Usage("say <text>"),
+        "rotate" => rotate(&l),
+        "kick" if args.len() <= 1 => Command::Kick(args.first().map(|a| (*a).to_owned())),
+        "kick" => Command::Usage("kick [player]"),
+        "tablist" | "tab" | "players" => match l.as_slice() {
+            [] => Command::Tablist(1),
+            [n] => n
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .map_or(Command::Usage("tablist [page]"), Command::Tablist),
+            _ => Command::Usage("tablist [page]"),
+        },
+        "inventory" | "inv" => inventory(&l),
+        "ignore" => Command::Ignore(owned(&args)),
+        "stalk" => Command::Stalk(owned(&args)),
+        "queuewarning" | "qw" => Command::QueueWarning(owned(&args)),
+        "sessionlimit" | "sessiontimelimit" | "stl" => Command::SessionLimit(owned(&args)),
+        "tasks" | "task" => Command::Tasks(owned(&args)),
         "settings" | "setting" | "config" => Command::Settings(args.join(" ")),
         "get" => match args.as_slice() {
             [path] => Command::Get((*path).to_owned()),
@@ -586,6 +787,16 @@ pub const HELP: &[&str] = &[
     "§b/pp setup <name> §7- new station",
     "§b/pp reset §7- forget all chambers",
     "§b/pp leave §7- disconnect",
+    "§b/pp reconnect §7- rejoin now",
+    "§b/pp respawn §7- respawn if dead",
+    "§b/pp rotate <yaw> <pitch>",
+    "§b/pp tablist [page] §7- players online",
+    "§b/pp inv [hold|drop|swap ...] §7help inv",
+    "§b/pp ignore|stalk [list|add|rm name]",
+    "§b/pp queuewarning [add|rm pos]",
+    "§b/pp sessionlimit [min|off|warn ...]",
+    "§b/pp owner [list|add|rm name]",
+    "§7owners: webhook apiuser tasks say kick restart",
     "§b/pp help <command> §7- its options",
     "§7also /<command> or !<command> without pp",
 ];
@@ -860,6 +1071,7 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
         inner.overlay.new_pilot(a.since);
         // the last pilot's half-said reset isn't this one's
         inner.confirm = None;
+        claim_owner(state, inner, a.uuid);
         handle.notice("§b[pp] §7/pp help");
     }
     for command in handle.take_commands() {
@@ -867,7 +1079,16 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
             handle.detach();
             return;
         }
-        for line in answer(bot, state, inner, &command) {
+        let who = Who {
+            uuid: Some(a.uuid),
+            owner: crate::owner::is_owner(
+                &inner.station,
+                &state.cfg(),
+                &inner.attach_allow,
+                a.uuid,
+            ),
+        };
+        for line in answer(bot, state, inner, &command, who) {
             handle.notice(line);
         }
     }
@@ -877,6 +1098,22 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
     let marks = marks(bot, state, inner);
     // one batch: the attach keeps or drops it whole
     handle.send_to_client(inner.overlay.update(&marks));
+}
+
+/// The first pilot who is the owner by default has it kept in station.json
+/// (see [`crate::owner`]).
+fn claim_owner(state: &State, inner: &mut Inner, pilot: Uuid) {
+    let Some(owners) =
+        crate::owner::claim(&inner.station, &state.cfg(), &inner.attach_allow, pilot)
+    else {
+        return;
+    };
+    let mut next = inner.station.clone();
+    next.owners = Some(owners);
+    match crate::admin::commit(state, inner, next) {
+        Ok(()) => println!("owner stored: {pilot}"),
+        Err(e) => eprintln!("can't store the owner: {e}"),
+    }
 }
 
 /// What the overlay marks in the bot's current world.
@@ -1090,18 +1327,21 @@ fn friends(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> V
     }
 }
 
-/// A setting changed by `/pp set` or a shortcut.
-fn change(state: &State, inner: &mut Inner, path: &str, text: &str) -> Vec<String> {
+/// When a change applies, as text after it.
+fn applies(kind: crate::settings::Kind) -> &'static str {
     use crate::settings::Kind;
-    match crate::settings::set(state, inner, path, text) {
-        Ok((path, shown, kind)) => vec![format!(
-            "§b[pp] §f{path} §7= §f{shown}{}",
-            match kind {
-                Kind::Restart => " §eapplies after a restart",
-                Kind::Login => " §eapplies at the next login",
-                _ => "",
-            }
-        )],
+    match kind {
+        Kind::Login => " §eapplies at the next login",
+        k if k.waits() => " §eapplies after a restart",
+        _ => "",
+    }
+}
+
+/// A setting changed by `/pp set` or a shortcut. A secret's value is never
+/// said back.
+fn change(state: &State, inner: &mut Inner, path: &str, text: &str, owner: bool) -> Vec<String> {
+    match crate::settings::set_as(state, inner, path, text, owner) {
+        Ok((path, shown, kind)) => vec![format!("§b[pp] §f{path} §7= §f{shown}{}", applies(kind))],
         Err(e) => vec![format!("§b[pp] §c{e}")],
     }
 }
@@ -1110,7 +1350,7 @@ fn change(state: &State, inner: &mut Inner, path: &str, text: &str) -> Vec<Strin
 const LIST_LINES: usize = 24;
 
 /// The groups, a group's settings, or one setting.
-fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
+fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<String> {
     use crate::settings::{Kind, entries, groups, tree};
     let over = &inner.station.settings;
     let tree = tree(&state.base(), over, &state.cfg());
@@ -1157,9 +1397,16 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
             if e.group {
                 return format!("§b{} §7({}) /pp settings {}", e.path, e.value, e.path);
             }
+            // an owner sets what is locked, for the next start
+            let owned = owner
+                && matches!(e.kind, Kind::Locked | Kind::Secret)
+                && !matches!(e.path.as_str(), "chambers_file" | "api.users" | "webhooks");
             let tag = match e.kind {
-                Kind::Restart if e.pending => " §c(after restart)",
+                Kind::Restart | Kind::Locked | Kind::Secret if owned && e.pending => {
+                    " §c(after restart)"
+                }
                 Kind::Restart => " §8restart",
+                _ if owned => " §8restart",
                 Kind::Login => " §8login",
                 Kind::Locked => " §8file",
                 _ => "",
@@ -1243,11 +1490,25 @@ fn list_edit_lines(
 }
 
 /// The answer to one `/pp` command, as chat lines.
-fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<String> {
+/// The refusal, if only an owner may say `command` and `who` is no owner.
+fn gate(command: &Command, who: Who) -> Option<Vec<String>> {
+    (command.owner_only() && !who.owner).then(crate::ops::owners_only)
+}
+
+/// Answer a command as `who` says it (a task's: [`crate::ops::run_task`]).
+pub fn run(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Who) -> Vec<String> {
+    answer(bot, state, inner, command, who)
+}
+
+fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Who) -> Vec<String> {
     use Command as C;
     let now = unix_now();
     let ago = |t: u64| ago(now.saturating_sub(t));
-    match parse(command) {
+    let command = parse(command);
+    if let Some(refused) = gate(&command, who) {
+        return refused;
+    }
+    match command {
         C::Help => HELP.iter().map(|l| (*l).to_owned()).collect(),
         C::HelpFor(word) => help_for(&word)
             .unwrap_or_default()
@@ -1456,36 +1717,38 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 names.join("§f, §b")
             )]
         }
-        C::VrIgnore(add, who) => {
-            let mut list = state.cfg().visual_range.ignore.clone();
-            let same = |e: &String| crate::visual::same_entry(e, &who);
-            let at = list.iter().position(same);
-            match (add, at) {
-                (true, Some(_)) | (false, None) => {
-                    return vec![format!(
-                        "§b[pp] §f{who} {} the ignore list",
-                        if add { "is already on" } else { "isn't on" }
-                    )];
-                }
-                (true, None) => list.push(who),
-                (false, Some(_)) => list.retain(|e| !same(e)),
+        // `vr ignore` is `ignore`
+        C::VrIgnore(add, name) => crate::ops::edit_names(state, inner, "ignore", add, &name),
+        C::Ignore(args) => crate::ops::names(state, inner, "ignore", &args),
+        C::Stalk(args) => crate::ops::names(state, inner, "stalk", &args),
+        C::QueueWarning(args) => crate::ops::queue_warning(state, inner, &args),
+        C::SessionLimit(args) => crate::ops::session_limit(state, inner, &args),
+        C::Owner(args) => crate::ops::owner(bot, state, inner, who, &args),
+        C::Webhook(args) => crate::ops::webhook(&bot.username(), state, inner, &args),
+        C::ApiUser(args) => crate::ops::apiuser(bot, state, inner, &args),
+        C::Tasks(args) => crate::ops::tasks(state, inner, &args),
+        C::Restart => {
+            if !confirmed(inner, "restart") {
+                return vec![
+                    "§b[pp] §ethe bot stops and the service manager starts it again§f: say \
+                     §b/pp restart §fagain to do it"
+                        .to_owned(),
+                ];
             }
-            match crate::settings::set_value(state, inner, "visual_range.ignore", list.into()) {
-                Ok(()) => {
-                    let list = state.cfg().visual_range.ignore.join(", ");
-                    vec![format!(
-                        "§b[pp] §fignoring §7{}",
-                        if list.is_empty() { "nobody" } else { &list }
-                    )]
-                }
-                Err(e) => vec![format!("§b[pp] §c{e}")],
-            }
+            crate::ops::restart(bot, state)
         }
-        C::Settings(group) => settings_lines(state, inner, &group),
-        C::Get(path) => settings_lines(state, inner, &path),
-        C::Set(path, text) => change(state, inner, &path, &text),
-        C::Change(path, text) => change(state, inner, path, &text),
-        C::Unset(path) => match crate::settings::unset(state, inner, &path) {
+        C::Reconnect(requeue) => crate::ops::reconnect(bot, state, inner, requeue),
+        C::Say(text) => crate::ops::chat(bot, state, inner, &text),
+        C::Rotate(r) => crate::ops::rotate(bot, r),
+        C::RespawnNow => crate::ops::respawn(bot),
+        C::Kick(player) => crate::ops::kick(state, player.as_deref()),
+        C::Tablist(page) => crate::ops::tablist(bot, page),
+        C::Inventory(op) => crate::ops::inventory(bot, state, op),
+        C::Settings(group) => settings_lines(state, inner, &group, who.owner),
+        C::Get(path) => settings_lines(state, inner, &path, who.owner),
+        C::Set(path, text) => change(state, inner, &path, &text, who.owner),
+        C::Change(path, text) => change(state, inner, path, &text, who.owner),
+        C::Unset(path) => match crate::settings::unset_as(state, inner, &path, who.owner) {
             Ok((path, Some(kind))) => {
                 let now = crate::settings::entries(
                     &crate::settings::tree(&state.base(), &inner.station.settings, &state.cfg()),
@@ -1501,11 +1764,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 vec![format!(
                     "§b[pp] §f{path} §7back to config.json{}{}",
                     value.map_or_else(String::new, |v| format!(": §f{v}")),
-                    match kind {
-                        crate::settings::Kind::Restart => " §eapplies after a restart",
-                        crate::settings::Kind::Login => " §eapplies at the next login",
-                        _ => "",
-                    }
+                    applies(kind)
                 )]
             }
             Ok((path, None)) => vec![format!(
@@ -1630,7 +1889,7 @@ mod tests {
             ("pp vr cooldown 30", change("visual_range.cooldown_s", "30")),
             ("pp vr", Command::Settings("visual_range".into())),
             ("pp vr list", Command::VrList),
-            ("pp vr ignore", Command::Get("visual_range.ignore".into())),
+            ("pp vr ignore", Command::Ignore(vec![])),
             (
                 "pp vr ignore add Steve",
                 Command::VrIgnore(true, "Steve".into()),
@@ -1939,7 +2198,7 @@ mod list_tests {
     fn the_whitelist_shows_as_set_by_the_pilot() {
         let (state, mut inner) = (State::default(), Inner::default());
         let who = Uuid::from_u128(7);
-        let text = |inner: &Inner| settings_lines(&state, inner, "attach.allow").join("\n");
+        let text = |inner: &Inner| settings_lines(&state, inner, "attach.allow", false).join("\n");
         assert!(!text(&inner).contains(&who.to_string()));
         inner.station.attach_allow = Some([who].into());
         inner.attach_allow = [who].into();
@@ -2220,5 +2479,277 @@ mod list_tests {
         assert_eq!(ed(&["a", "b"], ListOp::Clear, ""), Some(vec![]));
         assert_eq!(ed(&[], ListOp::Clear, ""), None);
         assert_eq!(list_entry(" Minecraft:Cooked_Beef "), "cooked_beef");
+    }
+
+    fn words(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_one_off_commands_parse() {
+        assert_eq!(parse("pp owner"), Command::Owner(words(&[])));
+        assert_eq!(
+            parse("owner add Steve"),
+            Command::Owner(words(&["add", "Steve"]))
+        );
+        assert_eq!(
+            parse("pp webhook add https://X.test/Hook format discord"),
+            Command::Webhook(words(&["add", "https://X.test/Hook", "format", "discord"])),
+            "case kept"
+        );
+        assert_eq!(
+            parse("pp apiuser add Steve PassWord123456"),
+            Command::ApiUser(words(&["add", "Steve", "PassWord123456"]))
+        );
+        assert_eq!(parse("pp restart"), Command::Restart);
+        assert_eq!(parse("pp restart now"), Command::Usage("restart"));
+        assert_eq!(parse("pp reconnect"), Command::Reconnect(false));
+        assert_eq!(parse("pp requeue"), Command::Reconnect(true));
+        assert_eq!(
+            parse("pp say Hello There"),
+            Command::Say("Hello There".into())
+        );
+        assert_eq!(parse("pp say"), Command::Usage("say <text>"));
+        assert_eq!(
+            parse("pp rotate 90 -10"),
+            Command::Rotate(Rotation::Both(90.0, -10.0))
+        );
+        assert_eq!(
+            parse("pp rotate yaw 45"),
+            Command::Rotate(Rotation::Yaw(45.0))
+        );
+        assert_eq!(
+            parse("pp rotate pitch -30.5"),
+            Command::Rotate(Rotation::Pitch(-30.5))
+        );
+        for bad in [
+            "pp rotate",
+            "pp rotate 90",
+            "pp rotate a b",
+            "pp rotate yaw",
+            "pp rotate yaw x",
+            "pp rotate 1 2 3",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+        // bare respawn is the new one; the old settings stay
+        assert_eq!(parse("pp respawn"), Command::RespawnNow);
+        assert_eq!(
+            parse("pp autorespawn"),
+            Command::Settings("auto_respawn".into())
+        );
+        assert_eq!(
+            parse("pp respawn off"),
+            Command::Change("auto_respawn.enabled", "false".into())
+        );
+        assert_eq!(parse("pp kick"), Command::Kick(None));
+        assert_eq!(parse("pp kick Steve"), Command::Kick(Some("Steve".into())));
+        assert_eq!(parse("pp kick a b"), Command::Usage("kick [player]"));
+        assert_eq!(parse("pp tablist"), Command::Tablist(1));
+        assert_eq!(parse("pp tablist 3"), Command::Tablist(3));
+        assert!(matches!(parse("pp tablist 0"), Command::Usage(_)));
+        assert!(matches!(parse("pp tablist x"), Command::Usage(_)));
+        assert_eq!(parse("pp inv"), Command::Inventory(Inv::Show));
+        assert_eq!(parse("pp inventory"), Command::Inventory(Inv::Show));
+        assert_eq!(parse("pp inv hold 3"), Command::Inventory(Inv::Hold(3)));
+        assert_eq!(parse("pp inv drop 12"), Command::Inventory(Inv::Drop(12)));
+        assert_eq!(
+            parse("pp inv swap 2 20"),
+            Command::Inventory(Inv::Swap(2, 20))
+        );
+        for bad in [
+            "pp inv hold 10",
+            "pp inv hold 0",
+            "pp inv drop 42",
+            "pp inv swap 1 1",
+            "pp inv swap 1",
+            "pp inv x",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+        assert_eq!(parse("pp ignore"), Command::Ignore(words(&[])));
+        assert_eq!(
+            parse("pp ignore add Steve"),
+            Command::Ignore(words(&["add", "Steve"]))
+        );
+        assert_eq!(
+            parse("pp stalk rm Alex"),
+            Command::Stalk(words(&["rm", "Alex"]))
+        );
+        assert_eq!(
+            parse("pp queuewarning add 10"),
+            Command::QueueWarning(words(&["add", "10"]))
+        );
+        assert_eq!(parse("pp qw"), Command::QueueWarning(words(&[])));
+        assert_eq!(
+            parse("pp sessionlimit 480"),
+            Command::SessionLimit(words(&["480"]))
+        );
+        assert_eq!(
+            parse("pp sessiontimelimit off"),
+            Command::SessionLimit(words(&["off"]))
+        );
+        assert_eq!(
+            parse("pp tasks add interval 10m Say Hi"),
+            Command::Tasks(words(&["add", "interval", "10m", "Say", "Hi"]))
+        );
+        assert_eq!(
+            parse("pp vr ignore"),
+            Command::Ignore(words(&[])),
+            "vr ignore is ignore"
+        );
+        for name in [
+            "owner",
+            "webhook",
+            "apiuser",
+            "restart",
+            "reconnect",
+            "requeue",
+            "say",
+            "rotate",
+            "respawn",
+            "kick",
+            "tablist",
+            "inv",
+            "inventory",
+            "ignore",
+            "stalk",
+            "queuewarning",
+            "sessionlimit",
+            "tasks",
+        ] {
+            assert!(is_command(name), "{name}");
+        }
+        for name in [
+            "owner",
+            "webhook",
+            "apiuser",
+            "inv",
+            "rotate",
+            "tasks",
+            "stalk",
+            "ignore",
+            "queuewarning",
+            "sessionlimit",
+        ] {
+            assert!(help_for(name).is_some(), "{name}");
+            assert!(
+                help_for(name).unwrap().iter().all(|l| l.len() < 80),
+                "{name}"
+            );
+        }
+    }
+
+    fn who(owner: bool) -> Who {
+        Who {
+            uuid: Some(Uuid::from_u128(1)),
+            owner,
+        }
+    }
+
+    #[test]
+    fn owner_commands_refuse_a_pilot_and_let_an_owner_through() {
+        for said in [
+            "pp webhook",
+            "pp webhook add https://x.test/",
+            "pp apiuser add Steve LongPassword123",
+            "pp restart",
+            "pp say hi",
+            "pp kick",
+            "pp tasks",
+            "pp tasks add interval 1m afk on",
+            "pp inv drop 5",
+        ] {
+            let c = parse(said);
+            assert!(c.owner_only(), "{said}");
+            let refused = gate(&c, who(false)).unwrap_or_else(|| panic!("{said}"));
+            assert!(refused[0].contains("only an owner"), "{said}");
+            assert!(gate(&c, who(true)).is_none(), "{said}");
+        }
+        // what a pilot keeps
+        for said in [
+            "pp status",
+            "pp owner",
+            "pp owner list",
+            "pp set reach 3",
+            "pp reconnect",
+            "pp requeue",
+            "pp rotate 1 2",
+            "pp respawn",
+            "pp tablist",
+            "pp inv",
+            "pp inv hold 2",
+            "pp inv swap 1 10",
+            "pp ignore add a",
+            "pp stalk add a",
+            "pp queuewarning add 5",
+            "pp sessionlimit 60",
+            "pp whitelist",
+            "pp reset",
+            "pp leave",
+        ] {
+            let c = parse(said);
+            assert!(!c.owner_only(), "{said}");
+            assert!(gate(&c, who(false)).is_none(), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_secret_set_by_an_owner_is_never_said_back() {
+        let file = serde_json::json!({
+            "account": "me@example.com",
+            "api": {"enabled": true, "bind": "127.0.0.1:8095", "admin_password": "hunter2hunter2"},
+            "attach": {"bind": "127.0.0.1:25570"},
+        });
+        let (state, mut inner, dir) = crate::settings::tests::state_in("owner_secret", file);
+        let pw = "a-brand-new-password";
+        for path in ["api.admin_password", "account"] {
+            let said = change(&state, &mut inner, path, pw, true).join("\n");
+            assert!(!said.contains(pw), "{said}");
+            assert!(
+                said.contains("set") && said.contains("after a restart"),
+                "{said}"
+            );
+            let pilot = change(&state, &mut inner, path, "other-new-password", false).join("\n");
+            assert!(
+                pilot.contains("secret") && !pilot.contains("other-new-password"),
+                "{pilot}"
+            );
+        }
+        for path in ["api", "api.admin_password", "account", "general"] {
+            for owner in [false, true] {
+                let said = settings_lines(&state, &inner, path, owner).join("\n");
+                assert!(
+                    !said.contains(pw) && !said.contains("hunter2"),
+                    "{path}: {said}"
+                );
+                assert!(!said.contains("me@example"), "{path}: {said}");
+            }
+        }
+        // it is in station.json for the next start, and the running one is as it was
+        let saved =
+            std::fs::read_to_string(crate::station::file(&state.cfg().chambers_file)).unwrap();
+        assert!(saved.contains(pw));
+        assert_eq!(state.cfg().api.admin_password, "hunter2hunter2");
+        assert_eq!(state.cfg().account, "me@example.com");
+        // a locked setting too: said to wait, the running value stays
+        let said = change(&state, &mut inner, "server", "other.example", true).join("\n");
+        assert!(said.contains("after a restart"), "{said}");
+        assert_eq!(state.cfg().server, "localhost");
+        let unset = match crate::settings::unset_as(&state, &mut inner, "server", true) {
+            Ok((_, Some(kind))) => applies(kind),
+            other => panic!("{other:?}"),
+        };
+        assert!(unset.contains("restart"));
+        // the listing tells an owner which locked settings wait
+        change(&state, &mut inner, "server", "other.example", true);
+        let listed = settings_lines(&state, &inner, "general", true).join("\n");
+        assert!(
+            listed.contains("server") && listed.contains("(after restart)"),
+            "{listed}"
+        );
+        let pilot_list = settings_lines(&state, &inner, "general", false).join("\n");
+        assert!(pilot_list.contains("file"), "{pilot_list}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

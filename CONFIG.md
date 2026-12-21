@@ -4,7 +4,9 @@ Config file and chat settings for [pearl_puller](README.md).
 
 ## Config file
 
-A JSON file, every field optional. The bot reads it again a few seconds after it changes,
+A JSON file, every field optional. Nothing in it has to be edited by hand: an owner changes
+it all in game (see [README](README.md#owners)), and what they change is kept in `station.json`
+and wins over this file. The bot reads it again a few seconds after it changes,
 no restart needed: `server`, `account`, `auth`, `auth_cache`, `api`, `chambers_file` and
 `attach` (except `attach.commands`, `attach.chat_prefix` and `attach.allow`) keep their running
 values until a restart, and the log says so. A file that doesn't parse is ignored (the log
@@ -36,6 +38,11 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   "auto_reconnect": { "delay_s": 5, "max_attempts": 0 },
   "notify": { "events": [] },
   "friends": [],
+  "ignore": [],
+  "stalk": [],
+  "queue_warning": [],
+  "session_limit": { "minutes": 0, "warnings_min": [10, 5, 1] },
+  "tasks": [],
   "auto_disconnect": { "enabled": false, "health": true, "health_below": 6, "totem_pop": false, "min_totems": 1, "unknown_player": true, "thunder": true, "while_attached": false, "reconnect": 300 },
   "visual_range": { "enabled": false, "enter": true, "leave": true, "ignore": [], "ignore_chamber_owners": true, "cooldown_s": 60 },
   "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true, "target_players": false },
@@ -159,8 +166,8 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
     if the food bar isn't full (a full bar can't eat).
   - `eat_warning` (off): when the bot should eat and has nothing it may eat, log it, tell
     the attached player and send the webhook event `no_food`, at most every 10 minutes.
-  - `unsafe_food` (off): also eat rotten flesh, spider eyes, poisonous potatoes, pufferfish,
-    raw chicken and suspicious stew. Chorus fruit and golden apples are never eaten, except
+  - `unsafe_food` (off): also eat rotten flesh, spider eyes, poisonous potatoes, pufferfish
+    and suspicious stew. Chorus fruit and golden apples are never eaten, except
     a golden apple named in a whitelist.
   - `food_mode` (`all`) and `food_list` (item ids like `"cooked_beef"`, the `minecraft:`
     prefix optional): `whitelist` eats only the listed items (and those even if unsafe),
@@ -294,6 +301,27 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   (default 0 = no limit): after that many quick ones in a row the bot stays offline until
   `POST /connect` or a restart. `auto_disconnect.reconnect` sets its own wait. Shortcut:
   `/pp autoreconnect`.
+- `ignore` (names or UUIDs): commands from these players get no answer, and they are never
+  alerted about (`visual_range.ignore` is part of this list). `/pp ignore` (`vr ignore` too).
+- `stalk` (names or UUIDs): when one of them joins or leaves the server (the tab list changes)
+  the log, an attached pilot and the webhook event `stalk` say so. Players already online at
+  the login are not "joined". Only while the bot is in the game, not in the queue.
+  `/pp stalk`.
+- `queue_warning` (positions, 1 to 100000, at most 16): when the queue position drops to or
+  below one of them, the pilot and the webhook event `queue_warning` are told, once per
+  position and queue. `/pp queuewarning`.
+- `session_limit`: the bot can't know the server's session time limit, so tell it:
+  `minutes` (0 is off, at most 10080) from the login, and `warnings_min` (default
+  `[10, 5, 1]`, at most 16): the minutes before the end to warn at, each once per session
+  (the pilot and the webhook event `session_limit`). A warning at or past the limit is
+  skipped. `/pp sessionlimit`.
+- `tasks` (at most 16): `{"when": {"kind": "interval", "every_s": 600}, "command": "afk on"}`.
+  `when` is `{"kind": "timed", "at": <Unix seconds>}` (once, removed after it ran),
+  `{"kind": "interval", "every_s": 10 to 604800}` (counted from the start) or
+  `{"kind": "event", "event": "connect" | "disconnect" | "death"}`. `command` is a bot command as
+  typed after `/pp`, run as an owner, up to 200 characters; `restart`, `reset`, `setup`, `set`,
+  `unset`, `tasks`, `owner`, `webhook`, `apiuser`, `whitelist`, `leave`, `kick` and `help` are
+  refused, and an event task can't `reconnect`. `/pp tasks`.
 - `notify`: `events` lists the webhook events that ping the `mention` of a `discord`
   webhook (see [API.md](API.md#webhooks)): `death`, `disconnected`, `auto_disconnect`,
   `totem_pop`, `no_totems`, `no_food`, `player_entered`, `connected` or any other event
@@ -306,7 +334,8 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   ticks, then tells you and keeps the chamber (`forget` drops it). A whole job (walk there,
   click, walk back) takes at most 90 seconds, and fails if the bot is kicked, respawns or
   changes dimension.
-- `api`, `webhooks`: see [API.md](API.md). `api.bind` may be empty if `peer_bind` is set;
+- `api`, `webhooks`: see [API.md](API.md). Owners manage the webhooks in game (`/pp webhook`),
+  which replaces this list. `api.bind` may be empty if `peer_bind` is set;
   both empty is an error. `peer_password` needs `peer_bind`.
 - `attach`: see [Attach](README.md#attach). Whisper replies made while someone is attached
   are held, at most 8, and sent after the detach, one a second. `attach.server_list` sets

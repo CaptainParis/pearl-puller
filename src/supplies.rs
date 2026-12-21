@@ -46,8 +46,8 @@ pub struct SuppliesConfig {
     pub eat_health: u32,
     /// Tell the admin when the bot should eat and has nothing it may eat.
     pub eat_warning: bool,
-    /// Eat rotten flesh, spider eyes, poisonous potatoes, pufferfish, raw
-    /// chicken and suspicious stew too.
+    /// Eat rotten flesh, spider eyes, poisonous potatoes, pufferfish and
+    /// suspicious stew too.
     pub unsafe_food: bool,
     /// `all` food, only `food_list` (`whitelist`), or all but `food_list`.
     pub food_mode: FoodMode,
@@ -93,12 +93,11 @@ const NEVER: [ItemKind; 1] = [ItemKind::ChorusFruit];
 /// Too valuable to eat as a snack, unless `food_list` names it.
 const VALUABLE: [ItemKind; 2] = [ItemKind::GoldenApple, ItemKind::EnchantedGoldenApple];
 /// Food that hurts: eaten only with `unsafe_food` (or named in a whitelist).
-const UNSAFE: [ItemKind; 6] = [
+const UNSAFE: [ItemKind; 5] = [
     ItemKind::RottenFlesh,
     ItemKind::SpiderEye,
     ItemKind::PoisonousPotato,
     ItemKind::Pufferfish,
-    ItemKind::Chicken,
     ItemKind::SuspiciousStew,
 ];
 
@@ -484,12 +483,13 @@ mod tests {
             ItemKind::SpiderEye,
             ItemKind::PoisonousPotato,
             ItemKind::Pufferfish,
-            ItemKind::Chicken,
             ItemKind::SuspiciousStew,
         ] {
             assert!(!off.is_food(&stack(kind, 1)), "{kind:?}");
             assert!(on.is_food(&stack(kind, 1)), "{kind:?}");
         }
+        // raw chicken is eaten without the switch
+        assert!(off.is_food(&stack(ItemKind::Chicken, 1)));
         // gold apples and chorus fruit stay out either way
         for kind in [
             ItemKind::GoldenApple,

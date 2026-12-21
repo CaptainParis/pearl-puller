@@ -71,9 +71,6 @@ fn reload(state: &State, path: &PathBuf) {
         Ok(live) => live,
         Err(e) => return println!("config.json not applied, kept the old one: {e}"),
     };
-    if old.file.get("webhooks") != base.file.get("webhooks") {
-        state.hooks.reload(&live.webhooks);
-    }
     if inner.station.attach_allow.is_none() {
         let allow = crate::station::Station::default().attach_allow(&live);
         if allow != inner.attach_allow {

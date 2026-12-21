@@ -52,12 +52,57 @@ pub enum Kind {
     TotemPop,
     NoTotems,
     NoFood,
+    Stalk,
+    QueueWarning,
+    SessionLimit,
+    /// What `webhook test` sends; it goes to the one webhook, whatever its
+    /// `events`.
+    Test,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 20] = [
+        Kind::Connected,
+        Kind::Disconnected,
+        Kind::PullQueued,
+        Kind::PullDone,
+        Kind::PullFailed,
+        Kind::ChamberAdded,
+        Kind::ChamberForgotten,
+        Kind::Attached,
+        Kind::Detached,
+        Kind::PlayerEntered,
+        Kind::PlayerLeft,
+        Kind::AutoDisconnect,
+        Kind::Death,
+        Kind::TotemPop,
+        Kind::NoTotems,
+        Kind::NoFood,
+        Kind::Stalk,
+        Kind::QueueWarning,
+        Kind::SessionLimit,
+        Kind::Test,
+    ];
+
+    /// The event's name in the config (`pull_done`).
+    pub fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// The event a word names (`pull_done`, `pull-done`, any case).
+    pub fn parse(word: &str) -> Option<Self> {
+        let word = word.trim().to_ascii_lowercase().replace('-', "_");
+        Self::ALL.into_iter().find(|k| k.name() == word)
+    }
 }
 
 /// `json` sends the event as it is; `discord` sends a Discord message
 /// (`{"content": ...}`) that pings only the webhook's `mention`, and only
 /// for the events in `notify.events`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     #[default]
@@ -66,7 +111,7 @@ pub enum Format {
 }
 
 // no Debug: the URL is a secret
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     /// `https://...`, or `http://` to a loopback address (for testing).
@@ -279,6 +324,26 @@ pub enum Event {
     NoFood {
         food: u32,
     },
+    /// A stalked player joined or left the server.
+    Stalk {
+        player: String,
+        uuid: Uuid,
+        /// `joined` or `left`.
+        action: &'static str,
+    },
+    /// The queue reached a position set in `queue_warning`.
+    QueueWarning {
+        queue_position: u32,
+        /// The `queue_warning` entry that was passed.
+        threshold: u32,
+    },
+    /// The session time limit is near.
+    SessionLimit {
+        minutes_left: u32,
+    },
+    Test {
+        bot: String,
+    },
 }
 
 impl Event {
@@ -300,6 +365,10 @@ impl Event {
             Self::TotemPop { .. } => Kind::TotemPop,
             Self::NoTotems => Kind::NoTotems,
             Self::NoFood { .. } => Kind::NoFood,
+            Self::Stalk { .. } => Kind::Stalk,
+            Self::QueueWarning { .. } => Kind::QueueWarning,
+            Self::SessionLimit { .. } => Kind::SessionLimit,
+            Self::Test { .. } => Kind::Test,
         }
     }
 
@@ -424,6 +493,15 @@ impl fmt::Display for Text<'_> {
             Event::TotemPop { left } => write!(f, "totem popped, {left} left"),
             Event::NoTotems => write!(f, "out of totems"),
             Event::NoFood { food } => write!(f, "out of food (food level {food})"),
+            Event::Stalk { player, action, .. } => write!(f, "{player} {action} the server"),
+            Event::QueueWarning {
+                queue_position,
+                threshold,
+            } => write!(f, "queue position {queue_position} (passed {threshold})"),
+            Event::SessionLimit { minutes_left } => {
+                write!(f, "the session time limit is {minutes_left} min away")
+            }
+            Event::Test { bot } => write!(f, "test message from {bot}"),
         }
     }
 }
@@ -515,6 +593,19 @@ impl Webhooks {
             })
             .collect::<Vec<_>>();
         hooks.into()
+    }
+
+    /// Queue a test event for webhook `index` alone (it ignores `events`).
+    /// False if there is no such webhook.
+    pub fn send_test(&self, index: usize, bot: String) -> bool {
+        let hooks = self.hooks.read().clone();
+        let Some((_, tx)) = hooks.get(index) else {
+            return false;
+        };
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        tx.try_send((Event::Test { bot }, time, false)).is_ok()
     }
 
     /// Queue `event` for every webhook that wants it. Never blocks.
@@ -940,5 +1031,47 @@ mod tests {
         );
         let k: Vec<Kind> = serde_json::from_str(r#"["death", "no_totems", "no_food"]"#).unwrap();
         assert_eq!(k, [Kind::Death, Kind::NoTotems, Kind::NoFood]);
+    }
+
+    #[test]
+    fn the_watch_events_have_names_and_fields() {
+        let stalk = Event::Stalk {
+            player: "Steve".into(),
+            uuid: Uuid::from_u128(1),
+            action: "joined",
+        };
+        assert_eq!(stalk.kind(), Kind::Stalk);
+        let v = stalk.body(Format::Json, 5, true);
+        assert_eq!(
+            (v["event"].as_str(), v["action"].as_str()),
+            (Some("stalk"), Some("joined"))
+        );
+        let q = Event::QueueWarning {
+            queue_position: 9,
+            threshold: 10,
+        };
+        assert_eq!(q.kind(), Kind::QueueWarning);
+        let v = q.body(Format::Json, 5, false);
+        assert_eq!(
+            (v["queue_position"].as_u64(), v["threshold"].as_u64()),
+            (Some(9), Some(10))
+        );
+        let s = Event::SessionLimit { minutes_left: 5 };
+        assert_eq!(s.kind(), Kind::SessionLimit);
+        assert_eq!(s.body(Format::Json, 5, false)["minutes_left"], 5);
+        assert!(
+            s.body(Format::Discord, 5, false)["content"]
+                .as_str()
+                .unwrap()
+                .contains("5 min")
+        );
+        let t = Event::Test { bot: "Bot".into() };
+        assert_eq!(t.kind(), Kind::Test);
+        assert_eq!(t.body(Format::Json, 1, false)["event"], "test");
+        // a test goes to one webhook whatever its events
+        let mut h = hook("https://x.test/");
+        h.events = vec![Kind::Death];
+        assert!(!h.wants(Kind::Test));
+        assert!(!Webhooks::default().send_test(0, "Bot".into()));
     }
 }

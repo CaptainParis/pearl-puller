@@ -31,6 +31,11 @@ pub struct Station {
     /// Who may attach to the bot (the config's `attach.allow` otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attach_allow: Option<HashSet<Uuid>>,
+    /// Who may change the locked settings, webhooks and the rest of what
+    /// only an owner may do (see [`crate::owner`]). Unset: the config's
+    /// first `attach.allow` entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owners: Option<Vec<Uuid>>,
     // old fields: moved to `settings.auto_kill` when loaded, never written
     #[serde(skip_serializing)]
     pub killaura: Option<bool>,

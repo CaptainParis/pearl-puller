@@ -148,6 +148,7 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner) {
         println!("died");
         crate::notify_pilot(state, "§c[pp] the bot died");
         state.hooks.send(Hook::Death { bot: name });
+        crate::ops::run_event(bot, state, inner, crate::watch::TaskEvent::Death);
     }
     if step.respawn {
         bot.write_packet(ServerboundClientCommand {

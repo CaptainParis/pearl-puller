@@ -1,0 +1,22 @@
+{
+  "settings": {
+    "webhooks": [
+      {
+        "coords": false,
+        "events": [
+          "pull_done"
+        ],
+        "format": "json",
+        "mention": "",
+        "url": "https://file.test/hook?token=filesecret"
+      },
+      {
+        "coords": false,
+        "events": [],
+        "format": "json",
+        "mention": "123456789012345678",
+        "url": "https://other.test/x/urlsecret"
+      }
+    ]
+  }
+}
