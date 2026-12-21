@@ -183,15 +183,19 @@ A JSON file, every field optional:
     ```
 - `visual_range` (off by default): tells you when another player comes into or leaves the
   bot's view (a player entity appears or is removed; the bot itself and players not in the
-  tab list are skipped, and nothing is told while the bot is in the queue). Alerts go to
+  tab list are skipped for a moment, then dropped, and nothing is told while the bot is in
+  the queue or offline; the queue texts are read for this). Alerts go to
   the webhooks as `player_entered` and `player_left`, and to the attached player's chat.
   `enter` and `leave` pick which are told. `ignore` lists player names or UUIDs never
   told about, and `ignore_chamber_owners` (on by default) also skips everyone who has a
-  chamber. `cooldown_s` (at most 86400) is how long before the same player is told about
-  again: an enter inside it is silent, and so is its leave. A world change or a reconnect
-  clears who is in range without telling anything; players already in range after a fresh
-  process start are told once, as they come into view. Coordinates go to a webhook only
-  with `coords`. Shortcut: `/pp vr`.
+  chamber or is being (or was just) pulled. `cooldown_s` (at most 86400) is how long
+  before the same player is told about again: an enter inside it is silent, and so is its
+  leave. A world change or a reconnect clears who is in range without telling anything,
+  and counts the players told about as seen then, so those back inside `cooldown_s` are
+  not told again; players already in range after a fresh process start are told once, as
+  they come into view. Switching `visual_range` on while players are in view lists them
+  without an enter (their leave is told). Coordinates go to a webhook only with `coords`.
+  Shortcut: `/pp vr`; `/pp vr list` says when it is off.
 - `friends`: player names or UUIDs. Never alerted about by `visual_range` and never a
   reason for `auto_disconnect`. Shortcut: `/pp friend`.
 - `auto_disconnect` (off by default, after ZenithProxy's autoDisconnect): the bot leaves the
@@ -201,7 +205,8 @@ A JSON file, every field optional:
     left (inventory and offhand) are `min_totems` or fewer.
   - `unknown_player` (on): a player comes into view who isn't in `visual_range.ignore`,
     `friends`, a chamber owner or on the attach allow list. Works with `visual_range` off.
-  - `thunder` (on): it is thundering.
+  - `thunder` (on): it is thundering. The weather is always read (it changes rarely), so
+    switching this on while it thunders leaves at the next tick.
   - `while_attached` (off): also leave while someone is attached. Off, nothing happens
     while a pilot is attached.
 

@@ -74,6 +74,15 @@ impl VisualRange {
     }
 }
 
+/// Whether two list entries are the same: UUIDs in any format by value,
+/// names without regard to case.
+pub fn same_entry(a: &str, b: &str) -> bool {
+    match (a.parse::<Uuid>(), b.parse::<Uuid>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
 /// Whether `list` (names or UUIDs) has this player.
 pub fn listed(list: &[String], uuid: Uuid, name: &str) -> bool {
     list.iter().any(|e| {
@@ -110,9 +119,40 @@ impl Range {
     }
 
     /// A new world or a lost connection: everyone is gone, nothing is told.
-    pub fn clear(&mut self) {
-        self.present.clear();
+    /// Those announced count as seen now, so being back in range soon
+    /// (the same player after a reconnect) is no new enter.
+    pub fn clear(&mut self, now: Instant) {
+        for (uuid, p) in self.present.drain() {
+            if p.announced {
+                self.stamps.insert(uuid, now);
+            }
+        }
         self.by_id.clear();
+    }
+
+    /// A player already in range when tracking began: listed, and told
+    /// when they leave (unless `ignored`), but no enter is told.
+    pub fn seed(&mut self, (id, uuid, name): (i32, Uuid, &str), ignored: bool, now: Instant) {
+        if let Some(p) = self.present.get_mut(&uuid) {
+            self.by_id.remove(&p.id);
+            p.id = id;
+            p.announced = !ignored;
+        } else if self.present.len() < MAX_TRACKED {
+            self.present.insert(
+                uuid,
+                Present {
+                    id,
+                    name: name.to_owned(),
+                    announced: !ignored,
+                },
+            );
+        } else {
+            return;
+        }
+        self.take_id(id, uuid);
+        if !ignored {
+            self.stamps.insert(uuid, now);
+        }
     }
 
     /// Everyone in range, as UUID and name.
@@ -140,7 +180,7 @@ impl Range {
             // the same player under a new entity id
             self.by_id.remove(&p.id);
             p.id = id;
-            self.by_id.insert(id, uuid);
+            self.take_id(id, uuid);
             return None;
         }
         if self.present.len() >= MAX_TRACKED {
@@ -156,8 +196,12 @@ impl Range {
             if self.stamps.len() >= MAX_STAMPS {
                 self.stamps
                     .retain(|_, t| now.saturating_duration_since(*t) < cooldown);
-                if self.stamps.len() >= MAX_STAMPS {
-                    self.stamps.clear();
+                // still full: the oldest goes
+                if self.stamps.len() >= MAX_STAMPS
+                    && let Some(oldest) =
+                        self.stamps.iter().min_by_key(|(_, t)| **t).map(|(u, _)| *u)
+                {
+                    self.stamps.remove(&oldest);
                 }
             }
             self.stamps.insert(uuid, now);
@@ -170,8 +214,18 @@ impl Range {
                 announced,
             },
         );
-        self.by_id.insert(id, uuid);
+        self.take_id(id, uuid);
         (announced && cfg.enter).then(|| Alert::Entered(uuid, name.to_owned()))
+    }
+
+    /// `id` is `uuid`'s now. Whoever had it before (the server reused it
+    /// with no removal) is gone, silently.
+    fn take_id(&mut self, id: i32, uuid: Uuid) {
+        if let Some(old) = self.by_id.insert(id, uuid)
+            && old != uuid
+        {
+            self.present.remove(&old);
+        }
     }
 
     /// An entity was removed.
@@ -252,14 +306,85 @@ mod tests {
     fn a_world_change_tells_nothing_and_a_reconnect_does_not_repeat() {
         let (mut r, c, t) = (Range::default(), cfg(), Instant::now());
         assert!(r.add((1, u(1), "Ann"), false, &c, t).is_some());
-        r.clear();
+        r.clear(t);
         assert!(r.is_empty());
         assert_eq!(r.remove(1, &c), None, "no leave for a cleared world");
         let soon = t + Duration::from_secs(10);
         assert_eq!(r.add((7, u(1), "Ann"), false, &c, soon), None);
         let later = t + Duration::from_secs(100);
-        r.clear();
+        r.clear(soon);
         assert!(r.add((7, u(1), "Ann"), false, &c, later).is_some());
+    }
+
+    #[test]
+    fn a_reconnect_soon_after_a_long_stay_does_not_repeat() {
+        let (mut r, c, t) = (Range::default(), cfg(), Instant::now());
+        let at = |s| t + Duration::from_secs(s);
+        assert!(r.add((1, u(1), "Ann"), false, &c, at(0)).is_some());
+        // Ann stood there for five minutes, then the connection dropped
+        r.clear(at(300));
+        assert_eq!(r.add((9, u(1), "Ann"), false, &c, at(305)), None);
+        assert_eq!(r.remove(9, &c), None, "and no leave without an enter");
+        // an ignored player's stamp is not made up
+        assert_eq!(r.add((2, u(2), "Bob"), true, &c, at(310)), None);
+        r.clear(at(311));
+        assert!(r.add((2, u(2), "Bob"), false, &c, at(312)).is_some());
+    }
+
+    #[test]
+    fn players_in_range_when_tracking_began_are_listed_and_left_told() {
+        let (mut r, c, t) = (Range::default(), cfg(), Instant::now());
+        r.seed((1, u(1), "Ann"), false, t);
+        r.seed((2, u(2), "Bob"), true, t);
+        assert_eq!(r.names(), ["Ann", "Bob"]);
+        assert_eq!(r.remove(1, &c), Some(Alert::Left(u(1), "Ann".into())));
+        assert_eq!(r.remove(2, &c), None, "ignored");
+        // no enter for Ann again soon: she was told about by the seed
+        assert_eq!(r.add((3, u(1), "Ann"), false, &c, t), None);
+        // seeding what is tracked already (for the autolog) sets its verdict
+        r.add((4, u(4), "Cy"), true, &c, t);
+        r.seed((4, u(4), "Cy"), false, t);
+        assert_eq!(r.remove(4, &c), Some(Alert::Left(u(4), "Cy".into())));
+    }
+
+    #[test]
+    fn a_reused_entity_id_drops_the_player_that_had_it() {
+        let (mut r, c, t) = (Range::default(), cfg(), Instant::now());
+        assert!(r.add((1, u(1), "Ann"), false, &c, t).is_some());
+        assert!(r.add((1, u(2), "Bob"), false, &c, t).is_some());
+        assert_eq!(r.names(), ["Bob"], "Ann has no ghost");
+        assert_eq!(r.remove(1, &c), Some(Alert::Left(u(2), "Bob".into())));
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn a_full_stamp_table_forgets_the_oldest_one_only() {
+        let (mut r, t) = (Range::default(), Instant::now());
+        let c = VisualRange {
+            cooldown_s: 86_400,
+            ..cfg()
+        };
+        let at = |s| t + Duration::from_secs(s);
+        for n in 0..MAX_STAMPS as u128 {
+            r.add((n as i32, u(n + 1), "x"), false, &c, at(n as u64));
+            r.remove(n as i32, &c);
+        }
+        assert_eq!(r.stamps.len(), MAX_STAMPS);
+        let late = at(5000);
+        assert!(r.add((0, u(9999), "New"), false, &c, late).is_some());
+        assert_eq!(r.stamps.len(), MAX_STAMPS);
+        assert!(!r.stamps.contains_key(&u(1)), "the oldest went");
+        assert!(r.stamps.contains_key(&u(2)), "the rest stay");
+        assert_eq!(r.add((7, u(2), "x"), false, &c, late), None, "still quiet");
+    }
+
+    #[test]
+    fn list_entries_match_by_uuid_value_or_name() {
+        let id = u(5);
+        assert!(same_entry(&id.to_string(), &id.simple().to_string()));
+        assert!(same_entry("Steve", "steve"));
+        assert!(!same_entry("Steve", &id.to_string()));
+        assert!(!same_entry(&u(6).to_string(), &id.to_string()));
     }
 
     #[test]

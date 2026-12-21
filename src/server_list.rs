@@ -174,6 +174,12 @@ impl Session {
         }
     }
 
+    /// The server no longer says it queues this bot (a new world, a tab
+    /// list header with no position).
+    pub fn leave_queue(&mut self) {
+        self.queue = None;
+    }
+
     pub fn phase(&mut self, now: Instant) -> Phase {
         let Some(connected) = self.connected_at else {
             return Phase::Offline;
@@ -511,6 +517,17 @@ mod tests {
         assert!(same_key_pairs > phases.len());
         assert_eq!(game(3600).shown(), game(3659).shown());
         assert_ne!(game(3599).shown(), game(3600).shown());
+    }
+
+    #[test]
+    fn a_world_or_plain_header_ends_the_queue() {
+        let (mut s, t) = (Session::default(), Instant::now());
+        s.connected(t);
+        s.on_text("Position in queue: 5", t);
+        assert!(matches!(s.phase(t), Phase::Queue { .. }));
+        s.leave_queue();
+        assert!(matches!(s.phase(t), Phase::Game { .. }));
+        assert!(s.had_queue(), "the wait is still remembered");
     }
 
     #[test]

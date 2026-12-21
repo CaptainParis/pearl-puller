@@ -152,6 +152,35 @@ fn park_reconnect(bot: &Client) {
     }
 }
 
+/// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting
+/// or parked (the bot is online or joining).
+fn resume_reconnect(bot: &Client) -> bool {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    let parked = match ecs.get_resource_mut::<AutoReconnectDelay>() {
+        Some(mut wait) if wait.delay == Duration::MAX => {
+            wait.delay = RECONNECT_BASE;
+            true
+        }
+        _ => false,
+    };
+    let after = InternalReconnectAfter {
+        instant: std::time::Instant::now(),
+    };
+    let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else {
+        return false;
+    };
+    if let Some(mut waiting) = entity.get_mut::<InternalReconnectAfter>() {
+        *waiting = after;
+        true
+    } else if parked {
+        entity.insert(after);
+        true
+    } else {
+        false
+    }
+}
+
 /// Longest wait between restock trips that keep failing or gain nothing.
 const RESTOCK_WAIT_MAX: Duration = Duration::from_secs(3600);
 /// The longest wait before the next restock trip after one that an attach
@@ -357,6 +386,12 @@ struct Inner {
     saving: bool,
     /// Players in the bot's view (see [`visual`]).
     visual: visual::Range,
+    /// Player entities whose tab list entry isn't there yet, tried again
+    /// for a moment (see [`retry_players`]).
+    pending_players: Vec<PendingPlayer>,
+    /// Tracking players just began: the ones already in view are listed
+    /// at the next tick.
+    reseed: bool,
     /// Auto disconnect between two ticks (see [`autolog`]).
     autolog: autolog::AutoState,
 }
@@ -407,7 +442,77 @@ fn tell_prio(
     }
 }
 
+/// A player entity that appeared before the tab list named it.
+struct PendingPlayer {
+    seen: Seen,
+    since: std::time::Instant,
+}
+
+/// A player entity as the packet told it.
+struct Seen {
+    id: i32,
+    uuid: Uuid,
+    position: BlockPos,
+}
+
+/// How long a player with no tab list entry is waited for: past it they
+/// are an NPC or a ghost.
+const PLAYER_RETRY: Duration = Duration::from_secs(3);
+/// Most such players kept.
+const MAX_PENDING_PLAYERS: usize = 64;
+
 impl Inner {
+    /// Whether the bot is in the game: online and not in the server's queue.
+    fn in_game(&mut self) -> bool {
+        matches!(
+            self.session.phase(std::time::Instant::now()),
+            server_list::Phase::Game { .. }
+        )
+    }
+
+    /// Whether `uuid` is a puller: owns a chamber, is being pulled or was
+    /// just pulled (their chamber is gone with the pull). Someone coming
+    /// into view for it is no stranger.
+    fn pulls(&self, uuid: Uuid) -> bool {
+        self.registry.chambers.iter().any(|c| c.owner == uuid)
+            || self.running() == Some(uuid)
+            || self
+                .last_done
+                .get(&uuid)
+                .is_some_and(|t| t.elapsed() < PULL_LOCKOUT)
+    }
+
+    /// The waiting players that `name_of` knows now, with their names. The
+    /// rest keep waiting, until [`PLAYER_RETRY`] is over.
+    fn take_named(
+        &mut self,
+        now: std::time::Instant,
+        name_of: impl Fn(Uuid) -> Option<String>,
+    ) -> Vec<(Seen, String)> {
+        let mut named = Vec::new();
+        for pending in std::mem::take(&mut self.pending_players) {
+            if let Some(name) = name_of(pending.seen.uuid) {
+                named.push((pending.seen, name));
+            } else if now.duration_since(pending.since) < PLAYER_RETRY {
+                self.pending_players.push(pending);
+            }
+        }
+        named
+    }
+
+    /// Whether a removal of players still matters: some are tracked or
+    /// waited for.
+    fn players_live(&self) -> bool {
+        !self.visual.is_empty() || !self.pending_players.is_empty()
+    }
+
+    /// Everyone in view is gone (a new world, a lost connection): nothing
+    /// is told.
+    fn forget_players(&mut self) {
+        self.visual.clear(std::time::Instant::now());
+        self.pending_players.clear();
+    }
+
     /// Whose job is running.
     fn running(&self) -> Option<Uuid> {
         self.running_job.as_ref().map(|j| j.uuid)
@@ -486,8 +591,10 @@ struct State {
     pearls: packets::PearlFilter,
     /// Lock-free gate for visual range packets.
     players: packets::PlayerFilter,
-    /// Lock-free gate for weather and totem pop packets.
+    /// Lock-free gate for totem pop packets.
     events: packets::EventFilter,
+    /// Lock-free gate for the queue's texts.
+    texts: packets::TextFilter,
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
@@ -712,17 +819,14 @@ async fn main() -> AppExit {
     let server = cfg.server.clone();
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let view: Arc<Mutex<pull::ServerView>> = Default::default();
-    // the queue's texts are only read if something shows them
-    let shows_queue = attach.is_some() || cfg.api.enabled;
-    let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), shows_queue);
+    // the queue's texts are only read if something needs them
+    let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), cfg.reads_queue());
+    let texts = tap.texts();
     let pearls = tap.pearls();
     let players = tap.players();
     players.set_enabled(cfg.tracks_players());
     let events = tap.events();
-    events.set(
-        cfg.auto_disconnect.watches_weather(),
-        cfg.auto_disconnect.watches_pops(),
-    );
+    events.set(cfg.auto_disconnect.watches_pops());
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         hooks: Webhooks::start(&cfg.webhooks),
@@ -734,6 +838,7 @@ async fn main() -> AppExit {
         pearls,
         players,
         events,
+        texts,
         packets: Arc::new(Mutex::new(Some(packets))),
         whitelist,
     };
@@ -791,7 +896,6 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.session.connected(now);
             inner.backoff.logged_in(now);
             inner.autolog.logged_in(now);
-            inner.autolog.new_world();
             drop(inner);
             state.hooks.send(Hook::Connected { bot: name });
         }
@@ -812,7 +916,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.tracker.clear();
                 inner.registry.clear_removals();
                 state.pearls.set_live(false);
-                inner.visual.clear();
+                inner.forget_players();
                 state.players.set_live(false);
                 inner.online_since = None;
                 inner.session.disconnected();
@@ -993,6 +1097,7 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         | ClientboundGamePacket::RemoveEntities(_) => state.server.lock().on_packet(packet),
         _ => false,
     };
+    let is_tab = matches!(packet, ClientboundGamePacket::TabList(_));
     let text_event = match packet {
         ClientboundGamePacket::TabList(p) => Some(p.header.to_string()),
         ClientboundGamePacket::SetActionBarText(p) => Some(p.text.to_string()),
@@ -1002,6 +1107,8 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         let pos = server_list::queue_position(&s);
         (pos.is_some() || s.contains("Connected to the server")).then_some((s, pos))
     });
+    // a tab list header that says nothing of a queue: the server's own
+    let plain_tab = is_tab && text_event.is_none();
     let pearls = matches!(packet, ClientboundGamePacket::RemoveEntities(_))
         || matches!(packet, ClientboundGamePacket::AddEntity(p)
             if p.entity_type == EntityKind::EnderPearl);
@@ -1019,7 +1126,13 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         if p.event_id == autolog::TOTEM_EVENT
             && bot.minecraft_id().is_ok_and(|id| id == p.entity_id));
     // most packets need nothing from the bot's state
-    if !new_world && !pearls && !player_add && text_event.is_none() && thunder.is_none() && !own_pop
+    if !new_world
+        && !pearls
+        && !player_add
+        && !plain_tab
+        && text_event.is_none()
+        && thunder.is_none()
+        && !own_pop
     {
         return;
     }
@@ -1029,12 +1142,16 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
             .session
             .on_text_with(&text, std::time::Instant::now(), pos);
     }
+    if plain_tab {
+        inner.session.leave_queue();
+    }
     let tick = inner.tick;
     if new_world {
         inner.tracker.clear();
         inner.registry.clear_removals();
         state.pearls.set_live(false);
-        inner.visual.clear();
+        inner.forget_players();
+        inner.session.leave_queue();
         state.players.set_live(false);
         inner.world_since = tick;
         inner.autolog.new_world();
@@ -1133,61 +1250,135 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
 }
 
 /// A player entity appeared: an enter, if alerts are on and it counts.
+/// One the tab list doesn't name yet is tried again for a moment.
 fn on_player_added(bot: &Client, state: &State, inner: &mut Inner, p: &ClientboundAddEntity) {
+    inner.pending_players.retain(|q| q.seen.uuid != p.uuid);
+    let seen = Seen {
+        id: p.id.0,
+        uuid: p.uuid,
+        position: BlockPos::from(p.position),
+    };
+    match pull::name_of(bot, p.uuid) {
+        Some(name) => admit(bot, state, inner, &seen, &name),
+        None if inner.pending_players.len() < MAX_PENDING_PLAYERS
+            && p.uuid != bot.uuid()
+            && state.cfg().tracks_players()
+            && inner.in_game() =>
+        {
+            inner.pending_players.push(PendingPlayer {
+                seen,
+                since: std::time::Instant::now(),
+            });
+        }
+        None => {}
+    }
+    state.players.finish_add(inner.players_live());
+    autolog::scan_players(bot, state, inner);
+}
+
+/// A player named by the tab list: tracked and, if it counts, told.
+/// Nothing in the queue (or while offline): those players aren't the
+/// base's.
+fn admit(bot: &Client, state: &State, inner: &mut Inner, seen: &Seen, name: &str) {
     let cfg = state.cfg();
     let vr = &cfg.visual_range;
-    let in_queue = matches!(
-        inner.session.phase(std::time::Instant::now()),
-        server_list::Phase::Queue { .. }
+    if !cfg.tracks_players() || seen.uuid == bot.uuid() || !inner.in_game() {
+        return;
+    }
+    let ignored = ignored(&cfg, inner, seen.uuid, name);
+    let alert = inner.visual.add(
+        (seen.id, seen.uuid, name),
+        ignored,
+        vr,
+        std::time::Instant::now(),
     );
-    // a player that isn't in the tab list is an NPC or a ghost: no alert
-    let name = pull::name_of(bot, p.uuid);
-    let alert = match name {
-        Some(name) if cfg.tracks_players() && !in_queue && p.uuid != bot.uuid() => {
-            // with alerts off the player is only tracked, for the autolog
-            let ignored = !vr.enabled
-                || vr.listed(p.uuid, &name)
-                || visual::listed(&cfg.friends, p.uuid, &name)
-                || (vr.ignore_chamber_owners
-                    && inner.registry.chambers.iter().any(|c| c.owner == p.uuid));
-            inner.visual.add(
-                (p.id.0, p.uuid, &name),
-                ignored,
-                vr,
-                std::time::Instant::now(),
-            )
-        }
-        _ => None,
-    };
-    state.players.finish_add(!inner.visual.is_empty());
-    autolog::scan_players(bot, state, inner);
     if let Some(visual::Alert::Entered(uuid, name)) = alert {
-        let position = BlockPos::from(p.position);
         println!("{name} ({uuid}) entered visual range");
         notify_pilot(state, &format!("§b[pp] §f{name} §7entered visual range"));
         state.hooks.send(Hook::PlayerEntered {
             player: name,
             uuid,
-            position,
+            position: seen.position,
         });
     }
 }
 
+/// Whether no alert is told about this player. With alerts off the player
+/// is only tracked, for the autolog.
+fn ignored(cfg: &Config, inner: &Inner, uuid: Uuid, name: &str) -> bool {
+    let vr = &cfg.visual_range;
+    !vr.enabled
+        || vr.listed(uuid, name)
+        || visual::listed(&cfg.friends, uuid, name)
+        || (vr.ignore_chamber_owners && inner.pulls(uuid))
+}
+
+/// The players loaded now, as entity id and UUID.
+fn loaded_players(bot: &Client) -> Vec<(i32, Uuid)> {
+    use azalea::{
+        ecs::prelude::{With, Without},
+        entity::{EntityUuid, LocalEntity, metadata::Player},
+    };
+    let mut ecs = bot.ecs.write();
+    let mut query = ecs
+        .query_filtered::<(&MinecraftEntityId, &EntityUuid), (With<Player>, Without<LocalEntity>)>(
+        );
+    query.iter(&ecs).map(|(id, uuid)| (id.0, **uuid)).collect()
+}
+
+/// Tracking players began (alerts switched on): those already in view are
+/// listed, told when they leave, and no enter is told.
+fn seed_players(bot: &Client, state: &State, inner: &mut Inner) {
+    let cfg = state.cfg();
+    if !cfg.tracks_players() || !inner.in_game() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    for (id, uuid) in loaded_players(bot) {
+        let Some(name) = pull::name_of(bot, uuid).filter(|_| uuid != bot.uuid()) else {
+            continue;
+        };
+        let ignored = ignored(&cfg, inner, uuid, &name);
+        inner.visual.seed((id, uuid, &name), ignored, now);
+    }
+    state.players.set_live(inner.players_live());
+    autolog::scan_players(bot, state, inner);
+}
+
+/// The players waiting for the tab list: those it names now are admitted,
+/// those it never names are dropped.
+fn retry_players(bot: &Client, state: &State, inner: &mut Inner) {
+    if inner.pending_players.is_empty() {
+        return;
+    }
+    let named = inner.take_named(std::time::Instant::now(), |u| pull::name_of(bot, u));
+    for (seen, name) in named {
+        admit(bot, state, inner, &seen, &name);
+    }
+    state.players.set_live(inner.players_live());
+    autolog::scan_players(bot, state, inner);
+}
+
 /// Entities were removed: the players among them left.
 fn on_players_removed(state: &State, inner: &mut Inner, ids: &[MinecraftEntityId]) {
+    inner
+        .pending_players
+        .retain(|p| !ids.iter().any(|id| id.0 == p.seen.id));
     if inner.visual.is_empty() {
+        state.players.set_live(inner.players_live());
         return;
     }
     let cfg = state.cfg();
     for id in ids {
-        if let Some(visual::Alert::Left(uuid, name)) = inner.visual.remove(id.0, &cfg.visual_range)
-        {
+        let alert = inner.visual.remove(id.0, &cfg.visual_range);
+        // tracked for the autolog only, with alerts off: no leave told
+        if let Some(visual::Alert::Left(uuid, name)) = alert.filter(|_| cfg.visual_range.enabled) {
             println!("{name} ({uuid}) left visual range");
             notify_pilot(state, &format!("§b[pp] §f{name} §7left visual range"));
             state.hooks.send(Hook::PlayerLeft { player: name, uuid });
         }
     }
-    state.players.set_live(!inner.visual.is_empty());
+    state.players.set_live(inner.players_live());
 }
 
 /// A line in the attached person's chat, if someone is attached.
@@ -1341,6 +1532,10 @@ fn on_tick(bot: &Client, state: &State) {
         pilot::remember_trapdoors(&mut inner);
     }
     pilot::tick(bot, state, &mut inner, redraw);
+    if std::mem::take(&mut inner.reseed) {
+        seed_players(bot, state, &mut inner);
+    }
+    retry_players(bot, state, &mut inner);
     autolog::tick(bot, state, &mut inner, tick);
     if let Some(msg) = inner.outbox.release(active, tick) {
         bot.chat(msg);

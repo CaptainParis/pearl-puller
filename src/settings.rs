@@ -152,7 +152,7 @@ fn live_value(base: &Base, over: &Overrides) -> Value {
 }
 
 fn parse(v: &Value) -> Result<Config, String> {
-    Config::parse_live(&v.to_string()).map_err(|e| e.to_string())
+    Config::parse_live(v.clone()).map_err(|e| e.to_string())
 }
 
 /// Parse config.json with `over` on top, both as it will be at the next
@@ -235,6 +235,7 @@ fn schema() -> &'static Value {
         let mut v = serde_json::to_value(Config::default()).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
             o.insert("attach".into(), attach_stub());
+            o.insert("account".into(), json!(""));
             o.insert("webhooks".into(), json!({}));
             if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
                 api.insert("users".into(), json!({}));
@@ -411,13 +412,26 @@ fn candidates(text: &str) -> Vec<Value> {
         out.push(v);
     }
     out.push(Value::String(text.to_owned()));
-    let list: Vec<Value> = text
+    let words: Vec<&str> = text
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|w| !w.is_empty())
-        .map(|w| serde_json::from_str(w).unwrap_or_else(|_| Value::String(w.to_owned())))
+        .collect();
+    let list: Vec<Value> = words
+        .iter()
+        .map(|w| serde_json::from_str(w).unwrap_or_else(|_| Value::String((*w).to_owned())))
         .collect();
     if !list.is_empty() {
+        // names like 12345 or true are not numbers or switches in a list
+        // of names
+        let names: Vec<Value> = words
+            .iter()
+            .map(|w| Value::String((*w).to_owned()))
+            .collect();
+        let all_names = list == names;
         out.push(Value::Array(list));
+        if !all_names {
+            out.push(Value::Array(names));
+        }
     }
     out
 }
@@ -534,12 +548,38 @@ pub fn plan_value(
     plan_checked(base, over, settable(path)?, value)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+fn class(v: &Value) -> Class {
+    match v {
+        Value::Null => Class::Null,
+        Value::Bool(_) => Class::Bool,
+        Value::Number(_) => Class::Number,
+        Value::String(_) => Class::String,
+        Value::Array(_) => Class::Array,
+        Value::Object(_) => Class::Object,
+    }
+}
+
 /// `plan_value` with `text` read as a value: the first reading that makes
 /// a good config.
 pub fn plan_set(base: &Base, over: &Overrides, path: &str, text: &str) -> Result<Change, String> {
     let path = settable(path)?;
     let mut first_err = None;
-    for value in candidates(text) {
+    // the readings that have the setting's type first: their error is the
+    // one that says what is wrong with the value
+    let want = lookup(schema(), &path).map(class);
+    let mut readings = candidates(text);
+    readings.sort_by_key(|v| want.is_some_and(|w| w != Class::Null && class(v) != w));
+    for value in readings {
         match plan_checked(base, over, path.clone(), value) {
             Ok(change) => return Ok(change),
             Err(e) => {
@@ -600,15 +640,19 @@ pub fn set_value(state: &State, inner: &mut Inner, path: &str, value: Value) -> 
     commit(state, inner, change).map_err(str::to_owned)
 }
 
-/// Back to config.json. Whether there was a change.
-pub fn unset(state: &State, inner: &mut Inner, path: &str) -> Result<(String, bool), String> {
+/// Back to config.json. Whether there was a change, and when it applies.
+pub fn unset(
+    state: &State,
+    inner: &mut Inner,
+    path: &str,
+) -> Result<(String, Option<Kind>), String> {
     let Some(change) = plan_unset(&state.base, &inner.station.settings, path)? else {
-        return Ok((resolve(path)?, false));
+        return Ok((resolve(path)?, None));
     };
-    let path = change.path.clone();
+    let (path, kind) = (change.path.clone(), change.kind);
     commit(state, inner, change).map_err(str::to_owned)?;
     println!("setting {path} back to config.json");
-    Ok((path, true))
+    Ok((path, Some(kind)))
 }
 
 /// Make `live` the bot's config: the shared handle and every copy kept in
@@ -642,13 +686,14 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
         .replies
         .set_cooldown(Duration::from_secs(live.cooldown_s));
     state.players.set_enabled(live.tracks_players());
-    state.events.set(
-        live.auto_disconnect.watches_weather(),
-        live.auto_disconnect.watches_pops(),
-    );
+    state.texts.set(live.reads_queue());
+    state.events.set(live.auto_disconnect.watches_pops());
     if !live.tracks_players() {
-        inner.visual.clear();
+        inner.forget_players();
         state.players.set_live(false);
+    } else if !old.tracks_players() || (!old.visual_range.enabled && live.visual_range.enabled) {
+        // those in view already are listed, silently
+        inner.reseed = true;
     }
     *state.whitelist.write() = station::Whitelist::from_config(&live);
     if let (Some(handle), Some(attach)) = (&state.attach, &live.attach) {
@@ -684,6 +729,10 @@ pub fn tree(base: &Base, over: &Overrides, cfg: &Config) -> Value {
     }
     if let Some(o) = t.as_object_mut() {
         o.insert("attach".into(), attach);
+        o.insert(
+            "account".into(),
+            json!(if cfg.account.is_empty() { "" } else { "hidden" }),
+        );
         o.insert("webhooks".into(), json!(vec!["hidden"; cfg.webhooks.len()]));
         if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
             let text = |s: &str| if s.is_empty() { "" } else { "hidden" };
@@ -752,6 +801,18 @@ pub fn entries(
             .collect());
     }
     let path = resolve(&path)?;
+    // below a secret (an entry of webhooks, a user): hidden whether it
+    // exists or not, so the count isn't told
+    if SECRET.iter().any(|r| *r != path && under(&path, r)) {
+        return Ok(vec![Entry {
+            path,
+            value: "hidden".to_owned(),
+            kind: Kind::Secret,
+            overridden: false,
+            pending: false,
+            group: false,
+        }]);
+    }
     let v = lookup(tree, &path).ok_or_else(|| format!("no setting {path}"))?;
     match v {
         Value::Object(o) if !o.is_empty() && kind_of(&path, false) != Kind::Secret => Ok(o
@@ -1277,6 +1338,120 @@ mod tests {
         (state, Inner::default(), dir)
     }
 
+    fn secret_file() -> Value {
+        json!({
+            "account": "someone@example.com",
+            "api": {"enabled": true, "admin_password": "hunter2hunter2"},
+            "webhooks": [{"url": "https://discord.com/api/webhooks/1/tok"}],
+        })
+    }
+
+    #[test]
+    fn a_wrong_value_is_told_by_its_meaning_and_never_by_a_position() {
+        let b = base(secret_file());
+        let o = Map::new();
+        for (path, text, said) in [
+            ("visual_range.ignore", "bad!", "not a player name"),
+            ("auto_kill.mobs", "notamob", "notamob"),
+            ("anti_afk.every_s", "x", "every_s"),
+            ("auto_kill.range", "x", "range"),
+            ("whitelist", "1", "whitelist"),
+        ] {
+            let e = set(&b, &o, path, text).err().unwrap();
+            assert!(e.contains(said), "{path}: {e}");
+            assert!(
+                !e.contains("line 1") && !e.contains("column"),
+                "{path}: {e}"
+            );
+        }
+        let e = set(&b, &o, "attach.commands", "warp").err().unwrap();
+        assert!(!e.contains("column"), "{e}");
+        // names that read as numbers or switches are names in a list
+        let c = set(&b, &o, "visual_range.ignore", "12345").unwrap();
+        assert_eq!(c.live.visual_range.ignore, ["12345"]);
+        let c = set(&b, &o, "visual_range.ignore", "Steve,true null").unwrap();
+        assert_eq!(c.live.visual_range.ignore, ["Steve", "true", "null"]);
+        let c = set(&b, &o, "visual_range.ignore", r#"["a", "b"]"#).unwrap();
+        assert_eq!(c.live.visual_range.ignore, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_account_is_never_written_out_or_shown() {
+        let b = base(secret_file());
+        let o = Map::new();
+        let cfg = check(&b, &o).unwrap();
+        assert_eq!(cfg.account, "someone@example.com");
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("someone"));
+        let t = tree(&b, &o, &cfg);
+        assert_eq!(t["account"], "hidden");
+        let e = entries(&t, &o, &o, "account").unwrap();
+        assert_eq!(e[0].value, "set");
+        assert!(
+            set(&b, &o, "account", "x")
+                .err()
+                .unwrap()
+                .contains("secret")
+        );
+    }
+
+    #[test]
+    fn below_a_secret_nothing_tells_what_exists() {
+        let b = base(
+            json!({"api": {"enabled": true, "users": {"00000000-0000-0000-0000-000000000001": "pw"},
+                           "admin_password": "hunter2hunter2"},
+                   "webhooks": [{"url": "https://discord.com/api/webhooks/1/tok"}]}),
+        );
+        let o = Map::new();
+        let t = tree(&b, &o, &check(&b, &o).unwrap());
+        for path in [
+            "api.users.0",
+            "api.users.9",
+            "webhooks.0",
+            "webhooks.7",
+            "webhooks.0.url",
+        ] {
+            let e = entries(&t, &o, &o, path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(e.len(), 1, "{path}");
+            assert_eq!((e[0].value.as_str(), e[0].kind), ("hidden", Kind::Secret));
+        }
+    }
+
+    #[test]
+    fn unset_says_when_a_setting_applies() {
+        let (state, mut inner, dir) = state_in("unset_kind", json!({"view_distance": 4}));
+        super::set(&state, &mut inner, "view_distance", "8").unwrap();
+        let (path, kind) = unset(&state, &mut inner, "view_distance").unwrap();
+        assert_eq!((path.as_str(), kind), ("view_distance", Some(Kind::Login)));
+        assert_eq!(state.cfg().view_distance, 4);
+        super::set(&state, &mut inner, "reach", "3").unwrap();
+        assert_eq!(
+            unset(&state, &mut inner, "reach").unwrap().1,
+            Some(Kind::Live)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_alerts_on_reads_the_queue_and_lists_who_is_in_view() {
+        let (state, mut inner, dir) = state_in("alerts_on", json!({}));
+        assert!(!state.texts.get() && !inner.reseed);
+        super::set(&state, &mut inner, "visual_range.enabled", "on").unwrap();
+        assert!(state.texts.get(), "the queue must be known");
+        assert!(inner.reseed, "players in view now are listed");
+        inner.reseed = false;
+        super::set(&state, &mut inner, "visual_range.cooldown_s", "30").unwrap();
+        assert!(!inner.reseed, "only when it begins");
+        super::set(&state, &mut inner, "visual_range.enabled", "off").unwrap();
+        assert!(!state.texts.get());
+        // the autolog tracks players too: switching alerts on lists them again
+        super::set(&state, &mut inner, "auto_disconnect.enabled", "on").unwrap();
+        assert!(state.texts.get() && inner.reseed);
+        inner.reseed = false;
+        super::set(&state, &mut inner, "visual_range.enabled", "on").unwrap();
+        assert!(inner.reseed, "their verdicts change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn turning_auto_totem_off_ends_a_swap() {
         let (state, mut inner, dir) = state_in("totem", json!({}));
@@ -1359,12 +1534,12 @@ mod tests {
         );
         // and back to config.json's value
         let (_, changed) = unset(&state, &mut inner, "eat_below").unwrap();
-        assert!(!changed, "never changed");
+        assert_eq!(changed, None, "never changed");
         super::set(&state, &mut inner, "supplies.eat_below", "5").unwrap();
         assert_eq!(state.cfg().supplies.eat_below, 5);
         assert_eq!(
             unset(&state, &mut inner, "supplies.eat_below").unwrap(),
-            ("supplies.eat_below".to_owned(), true)
+            ("supplies.eat_below".to_owned(), Some(Kind::Live))
         );
         assert_eq!(state.cfg().supplies.eat_below, 12, "config.json's");
         // the base name goes the same way (the API's)

@@ -98,17 +98,31 @@ impl PlayerFilter {
     }
 }
 
-/// Whether the autolog wants weather and totem pops.
+/// Whether the autolog wants totem pops (thunder changes are rare: always
+/// read, so the state is known when the autolog is switched on).
 #[derive(Clone, Default)]
 pub struct EventFilter {
-    weather: Arc<AtomicBool>,
     pops: Arc<AtomicBool>,
 }
 
 impl EventFilter {
-    pub fn set(&self, weather: bool, pops: bool) {
-        self.weather.store(weather, Ordering::SeqCst);
+    pub fn set(&self, pops: bool) {
         self.pops.store(pops, Ordering::SeqCst);
+    }
+}
+
+/// Whether the server's queue texts are read (the tab list header and the
+/// action bar): set by the config, so a switch applies at once.
+#[derive(Clone, Default)]
+pub struct TextFilter(Arc<AtomicBool>);
+
+impl TextFilter {
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -125,8 +139,6 @@ pub struct Want {
     pub players: bool,
     /// A player is tracked or an add is in flight: removals matter.
     pub players_live: bool,
-    /// Thunder changes matter (auto disconnect).
-    pub weather: bool,
     /// Totem pops matter (auto disconnect).
     pub pops: bool,
 }
@@ -149,9 +161,7 @@ pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
         ClientboundGamePacket::TabList(_) | ClientboundGamePacket::SetActionBarText(_) => {
             want.texts
         }
-        ClientboundGamePacket::GameEvent(p) => {
-            want.weather && p.event == EventType::ThunderLevelChange
-        }
+        ClientboundGamePacket::GameEvent(p) => p.event == EventType::ThunderLevelChange,
         ClientboundGamePacket::EntityEvent(p) => {
             want.pops && p.event_id == crate::autolog::TOTEM_EVENT
         }
@@ -176,7 +186,7 @@ pub struct PacketTap {
     pearls: PearlFilter,
     players: PlayerFilter,
     events: EventFilter,
-    texts: bool,
+    texts: TextFilter,
 }
 
 impl PacketTap {
@@ -193,7 +203,11 @@ impl PacketTap {
                 pearls: PearlFilter::default(),
                 players: PlayerFilter::default(),
                 events: EventFilter::default(),
-                texts,
+                texts: {
+                    let gate = TextFilter::default();
+                    gate.set(texts);
+                    gate
+                },
             },
             rx,
         )
@@ -209,7 +223,12 @@ impl PacketTap {
         self.players.clone()
     }
 
-    /// The weather and totem gate, set by the config.
+    /// The queue texts gate, set by the config.
+    pub fn texts(&self) -> TextFilter {
+        self.texts.clone()
+    }
+
+    /// The totem pop gate, set by the config.
     pub fn events(&self) -> EventFilter {
         self.events.clone()
     }
@@ -233,10 +252,9 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
     let mut want = Want {
         watching,
         pearls: watching || tap.pearls.has_any(),
-        texts: tap.texts,
+        texts: tap.texts.get(),
         players: tap.players.enabled(),
         players_live: tap.players.has_any(),
-        weather: tap.events.weather.load(Ordering::SeqCst),
         pops: tap.events.pops.load(Ordering::SeqCst),
     };
     for event in packets.read() {
@@ -390,7 +408,6 @@ mod tests {
                             texts,
                             players,
                             players_live: players,
-                            weather: players,
                             pops: !players,
                         };
                         assert!(relevant(&time(1), w));
@@ -400,7 +417,7 @@ mod tests {
                         assert!(!relevant(&keep_alive(), w));
                         assert_eq!(relevant(&block_update(), w), watching);
                         assert_eq!(relevant(&action_bar(), w), texts);
-                        assert_eq!(relevant(&thunder(), w), players);
+                        assert!(relevant(&thunder(), w));
                         assert!(!relevant(&rain(), w));
                         assert_eq!(relevant(&pop(), w), !players);
                         assert!(!relevant(&other_event(), w));
@@ -419,6 +436,7 @@ mod tests {
         let pearls = tap.pearls();
         let tap_players = tap.players();
         let events = tap.events();
+        let texts = tap.texts();
         let mut app = App::new();
         app.add_plugins(tap);
         let send = |app: &mut App, packets: Vec<ClientboundGamePacket>| {
@@ -501,24 +519,36 @@ mod tests {
         assert!(rx.try_recv().is_err());
         players.set_enabled(false);
 
-        // weather and pops pass only when the autolog wants them
-        send(&mut app, vec![thunder(), pop(), rain()]);
+        // the queue's texts pass once something reads them, live
+        send(&mut app, vec![action_bar()]);
         assert!(rx.try_recv().is_err());
-        events.set(true, false);
+        texts.set(true);
+        send(&mut app, vec![action_bar()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::SetActionBarText(_))
+        ));
+        texts.set(false);
+
+        // thunder always passes, pops only when the autolog wants them
         send(&mut app, vec![thunder(), pop(), rain()]);
         assert!(matches!(
             rx.try_recv().as_deref(),
             Ok(ClientboundGamePacket::GameEvent(_))
         ));
         assert!(rx.try_recv().is_err());
-        events.set(false, true);
+        events.set(true);
         send(&mut app, vec![thunder(), pop(), other_event()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::GameEvent(_))
+        ));
         assert!(matches!(
             rx.try_recv().as_deref(),
             Ok(ClientboundGamePacket::EntityEvent(p)) if p.event_id == 35
         ));
         assert!(rx.try_recv().is_err());
-        events.set(false, false);
+        events.set(false);
 
         // while a pull confirms, block changes and removals come through too
         server.lock().set_watch(Watch {

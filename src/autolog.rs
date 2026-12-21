@@ -16,8 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::{
-    Inner, State, attach_active, notify_pilot, server_list, supplies, visual::listed,
-    webhook::Event as Hook,
+    Inner, State, attach_active, notify_pilot, supplies, visual::listed, webhook::Event as Hook,
 };
 
 /// The entity event id of a totem popping.
@@ -133,10 +132,6 @@ impl AutoDisconnect {
         self.enabled && self.unknown_player
     }
 
-    pub fn watches_weather(&self) -> bool {
-        self.enabled && self.thunder
-    }
-
     pub fn watches_pops(&self) -> bool {
         self.enabled && self.totem_pop
     }
@@ -177,9 +172,9 @@ impl fmt::Display for Reason {
 }
 
 /// Whether an autolog may happen now: the module is on, the bot is in the
-/// game (not the queue) and nobody is attached unless `while_attached`.
-pub fn allowed(ad: &AutoDisconnect, queue: bool, attached: bool) -> bool {
-    ad.enabled && !queue && (!attached || ad.while_attached)
+/// game (not the queue, not offline) and nobody is attached unless `while_attached`.
+pub fn allowed(ad: &AutoDisconnect, in_game: bool, attached: bool) -> bool {
+    ad.enabled && in_game && (!attached || ad.while_attached)
 }
 
 pub fn low_health(ad: &AutoDisconnect, hp: f32) -> Option<Reason> {
@@ -315,12 +310,8 @@ pub fn raise(bot: &Client, state: &State, inner: &mut Inner, reason: Reason) {
     if inner.autolog.pending.is_some() {
         return;
     }
-    let queue = matches!(
-        inner.session.phase(std::time::Instant::now()),
-        server_list::Phase::Queue { .. }
-    );
     let attached = attach_active(bot, state);
-    if !allowed(ad, queue, attached) {
+    if !allowed(ad, inner.in_game(), attached) {
         return;
     }
     let Some(plan) = inner.autolog.plan(ad, &reason, Instant::now()) else {
@@ -344,7 +335,7 @@ pub fn raise(bot: &Client, state: &State, inner: &mut Inner, reason: Reason) {
 }
 
 /// Save the chambers, hand the bot back from a pilot, disconnect.
-async fn leave(bot: Client, state: State, attached: bool) {
+pub async fn leave(bot: Client, state: State, attached: bool) {
     if attached {
         // the notice goes out first
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -384,7 +375,11 @@ async fn leave(bot: Client, state: State, attached: bool) {
 pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
     let cfg = state.cfg();
     let ad = &cfg.auto_disconnect;
-    if !ad.watches_players() || inner.autolog.pending.is_some() || inner.visual.is_empty() {
+    if !ad.watches_players()
+        || inner.autolog.pending.is_some()
+        || inner.visual.is_empty()
+        || !inner.in_game()
+    {
         return;
     }
     let reason = inner.visual.players().find_map(|(uuid, name)| {
@@ -392,7 +387,7 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
             ignore: &cfg.visual_range.ignore,
             friends: &cfg.friends,
             allow: &inner.attach_allow,
-            chamber_owner: inner.registry.chambers.iter().any(|c| c.owner == uuid),
+            chamber_owner: inner.pulls(uuid),
         };
         stranger(ad, (uuid, name), &known)
     });
@@ -537,16 +532,16 @@ mod tests {
     #[test]
     fn the_queue_and_a_pilot_hold_it_back() {
         let ad = on();
-        assert!(allowed(&ad, false, false));
-        assert!(!allowed(&ad, true, false), "queue");
-        assert!(!allowed(&ad, false, true), "attached");
+        assert!(allowed(&ad, true, false));
+        assert!(!allowed(&ad, false, false), "queue or offline");
+        assert!(!allowed(&ad, true, true), "attached");
         let attached = AutoDisconnect {
             while_attached: true,
             ..on()
         };
-        assert!(allowed(&attached, false, true));
-        assert!(!allowed(&attached, true, true), "queue still");
-        assert!(!allowed(&AutoDisconnect::default(), false, false), "off");
+        assert!(allowed(&attached, true, true));
+        assert!(!allowed(&attached, false, true), "queue still");
+        assert!(!allowed(&AutoDisconnect::default(), true, false), "off");
     }
 
     #[test]

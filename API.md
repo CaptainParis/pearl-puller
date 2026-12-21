@@ -89,6 +89,8 @@ curl -u admin:password http://127.0.0.1:8095/status
 curl -u admin:password http://127.0.0.1:8095/chambers   # every chamber
 curl -u admin:password 'http://127.0.0.1:8095/chat?after=0'   # chat seen, {"lines":[{seq,time,text}],"last":N}
 curl -u admin:password --data-binary '/msg Alice hi' http://127.0.0.1:8095/chat   # say it as the bot
+curl -u admin:password -X POST http://127.0.0.1:8095/connect   # rejoin now, also after an autolog "never": {"result":"connecting"}; 409 already_online if online or joining
+curl -u admin:password -X POST http://127.0.0.1:8095/disconnect   # save the chambers, leave and stay offline until /connect: {"result":"disconnecting"}; 409 offline
 curl -u admin:password --data-binary 'hogwarts' http://127.0.0.1:8095/base_name   # set the base name ("off" clears it): {"result":"set","base_name":...}; 400 bad_base_name, 500 save_failed
 ```
 

@@ -1388,3 +1388,110 @@ fn chat_is_only_kept_for_the_admin_console() {
     cfg.api.admin_password = "a-long-admin-password".into();
     assert!(admin_console(&cfg));
 }
+
+#[test]
+fn only_the_game_counts_not_the_queue_nor_offline() {
+    let mut inner = Inner::default();
+    let now = std::time::Instant::now();
+    assert!(!inner.in_game(), "offline");
+    inner.session.connected(now);
+    assert!(inner.in_game());
+    inner.session.on_text("Position in queue: 5", now);
+    assert!(!inner.in_game(), "queued");
+    // the old world's queue ends with the world, or at a plain tab header
+    inner.session.leave_queue();
+    assert!(inner.in_game());
+    inner.session.disconnected();
+    assert!(!inner.in_game(), "offline again");
+}
+
+#[test]
+fn a_puller_owns_a_chamber_or_is_being_or_was_just_pulled() {
+    let (ann, bob, cy, dee) = (
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        Uuid::from_u128(3),
+        Uuid::from_u128(4),
+    );
+    let mut inner = Inner::default();
+    assert!(![ann, bob, cy, dee].iter().any(|u| inner.pulls(*u)));
+    inner.registry.chambers.push(chamber_of(ann, 1, None));
+    inner.running_job = Some(Job {
+        uuid: bob,
+        ..job(2)
+    });
+    // their only chamber went with the pull, the lockout holds
+    inner.last_done.insert(cy, std::time::Instant::now());
+    assert!(inner.pulls(ann) && inner.pulls(bob) && inner.pulls(cy));
+    assert!(!inner.pulls(dee), "a stranger");
+    let long_ago = std::time::Instant::now() - PULL_LOCKOUT * 2;
+    inner.last_done.insert(cy, long_ago);
+    assert!(!inner.pulls(cy));
+}
+
+#[test]
+fn players_without_a_tab_entry_wait_a_moment_then_are_dropped() {
+    let (ann, bob) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let t = std::time::Instant::now();
+    let seen = |id: i32, uuid| Seen {
+        id,
+        uuid,
+        position: BlockPos::new(0, 64, 0),
+    };
+    let mut inner = Inner::default();
+    for (id, uuid) in [(1, ann), (2, bob)] {
+        inner.pending_players.push(PendingPlayer {
+            seen: seen(id, uuid),
+            since: t,
+        });
+    }
+    // nobody is named yet: both stay
+    let named = inner.take_named(t + Duration::from_secs(1), |_| None);
+    assert!(named.is_empty() && inner.pending_players.len() == 2);
+    assert!(inner.players_live(), "removals must reach them");
+    // the tab list names Ann
+    let named = inner.take_named(t + Duration::from_secs(2), |u| {
+        (u == ann).then(|| "Ann".to_owned())
+    });
+    assert_eq!(named.len(), 1);
+    assert_eq!((named[0].0.id, named[0].1.as_str()), (1, "Ann"));
+    // Bob never is: dropped
+    let named = inner.take_named(t + PLAYER_RETRY, |_| None);
+    assert!(named.is_empty() && inner.pending_players.is_empty());
+    assert!(!inner.players_live());
+}
+
+#[test]
+fn a_new_world_forgets_who_was_waited_for_and_who_was_in_view() {
+    let t = std::time::Instant::now();
+    let mut inner = Inner::default();
+    let c = config::Config::default().visual_range;
+    inner
+        .visual
+        .add((1, Uuid::from_u128(1), "Ann"), false, &c, t);
+    inner.pending_players.push(PendingPlayer {
+        seen: Seen {
+            id: 2,
+            uuid: Uuid::from_u128(2),
+            position: BlockPos::new(0, 64, 0),
+        },
+        since: t,
+    });
+    assert!(inner.players_live());
+    inner.forget_players();
+    assert!(!inner.players_live());
+}
+
+#[test]
+fn the_queue_is_read_when_something_needs_it() {
+    let mut cfg = config::Config::default();
+    assert!(!cfg.reads_queue());
+    cfg.visual_range.enabled = true;
+    assert!(cfg.reads_queue());
+    cfg.visual_range.enabled = false;
+    cfg.auto_disconnect.enabled = true;
+    assert!(cfg.reads_queue(), "the autolog must not fire in the queue");
+    cfg.auto_disconnect.enabled = false;
+    cfg.api.enabled = true;
+    assert!(cfg.reads_queue());
+}

@@ -397,6 +397,41 @@ impl api::Backend for BotApi {
         self.state.attach.as_ref().map(AttachHandle::detach)
     }
 
+    fn connect(&self) -> bool {
+        let mut inner = self.state.inner.lock();
+        if inner.online_since.is_some() || !crate::resume_reconnect(&self.bot) {
+            return false;
+        }
+        // a stop that was to last (autolog "never") is over
+        inner.autolog.pending = None;
+        inner.backoff.reset();
+        println!("connecting now (asked through the API)");
+        true
+    }
+
+    fn disconnect(&self) -> bool {
+        let mut inner = self.state.inner.lock();
+        if inner.online_since.is_none() {
+            return false;
+        }
+        if inner.autolog.pending.is_none() {
+            // like an autolog that never rejoins: only /connect (or a
+            // restart) brings the bot back
+            inner.autolog.pending = Some(crate::autolog::Plan {
+                message: "asked through the API".to_owned(),
+                wait: None,
+            });
+            println!("disconnecting (asked through the API): staying offline");
+            let attached = attach_active(&self.bot, &self.state);
+            tokio::spawn(crate::autolog::leave(
+                self.bot.clone(),
+                self.state.clone(),
+                attached,
+            ));
+        }
+        true
+    }
+
     fn chat_log(&self, after: u64) -> Value {
         let inner = self.state.inner.lock();
         let lines: Vec<Value> = inner

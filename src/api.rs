@@ -84,6 +84,12 @@ pub trait Backend: Send + Sync {
     /// Detach the client attached to the bot. `None` if attach is off,
     /// else whether a client was attached.
     fn detach(&self) -> Option<bool>;
+    /// Rejoin now, ending a stay offline that was to last (an autolog that
+    /// never rejoins). False: the bot is online or joining.
+    fn connect(&self) -> bool;
+    /// Leave and stay offline until `connect` (or a restart). False: the
+    /// bot isn't online.
+    fn disconnect(&self) -> bool;
     /// Chat lines the bot saw after line number `after` (admin console).
     fn chat_log(&self, after: u64) -> Value;
     /// Say something in chat as the bot (a `/command` too). Err: why not.
@@ -569,10 +575,25 @@ fn route_admin(
             }
         }
         ("POST", "/detach") => detach(backend),
+        ("POST", "/connect") if backend.connect() => {
+            (200, json!({"result": "connecting"}).to_string())
+        }
+        ("POST", "/connect") => (
+            409,
+            failed("already_online", "the bot is online or joining"),
+        ),
+        ("POST", "/disconnect") if backend.disconnect() => {
+            (200, json!({"result": "disconnecting"}).to_string())
+        }
+        ("POST", "/disconnect") => (409, failed("offline", "the bot isn't online")),
         ("POST", path) if ACTS.contains(&path) => {
             (403, failed("admin_cannot_pull", "the admin can't pull"))
         }
-        (_, "/status" | "/chambers" | "/chat" | "/detach" | "/base_name") => (405, String::new()),
+        (
+            _,
+            "/status" | "/chambers" | "/chat" | "/detach" | "/base_name" | "/connect"
+            | "/disconnect",
+        ) => (405, String::new()),
         (_, path) if ACTS.contains(&path) => (405, String::new()),
         _ => (404, String::new()),
     }
@@ -822,6 +843,8 @@ mod tests {
         holds: Mutex<HashSet<Uuid>>,
         pending: Mutex<Vec<oneshot::Sender<Outcome>>>,
         said: Mutex<Vec<String>>,
+        /// Whether the bot is online (`Default` is offline).
+        online: Mutex<bool>,
     }
 
     impl Backend for Fake {
@@ -880,6 +903,15 @@ mod tests {
                 *a = Some(false);
             }
             was
+        }
+        fn connect(&self) -> bool {
+            let mut on = self.online.lock();
+            let was = *on;
+            *on = true;
+            !was
+        }
+        fn disconnect(&self) -> bool {
+            std::mem::replace(&mut *self.online.lock(), false)
         }
         fn chat_log(&self, after: u64) -> Value {
             json!({"after": after})
@@ -1412,6 +1444,42 @@ mod tests {
             call("GET", "/chat", Some(basic("alice", "pw")), &b).await.0,
             404
         );
+    }
+
+    #[tokio::test]
+    async fn the_admin_connects_and_disconnects_the_bot() {
+        let b = Fake::default();
+        let admin = || Some(basic("admin", "adminpw"));
+        assert_eq!(
+            call("POST", "/disconnect", admin(), &b).await,
+            (409, failed("offline", "the bot isn't online"))
+        );
+        assert_eq!(
+            call("POST", "/connect", admin(), &b).await,
+            (200, r#"{"result":"connecting"}"#.to_owned())
+        );
+        assert_eq!(
+            call("POST", "/connect", admin(), &b).await,
+            (
+                409,
+                failed("already_online", "the bot is online or joining")
+            )
+        );
+        assert_eq!(
+            call("POST", "/disconnect", admin(), &b).await,
+            (200, r#"{"result":"disconnecting"}"#.to_owned())
+        );
+        assert_eq!(call("GET", "/connect", admin(), &b).await.0, 405);
+        assert_eq!(call("GET", "/disconnect", admin(), &b).await.0, 405);
+        // players and the peer can't
+        assert_eq!(call("POST", "/connect", None, &b).await.0, 401);
+        for path in ["/connect", "/disconnect"] {
+            assert_eq!(
+                call("POST", path, Some(basic("alice", "pw")), &b).await.0,
+                404
+            );
+        }
+        assert!(!*b.online.lock(), "nothing of theirs ran");
     }
 
     async fn call_peer(

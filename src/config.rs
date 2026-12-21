@@ -28,7 +28,8 @@ use crate::{
 pub struct Config {
     pub server: String,
     /// The account name (offline) or the Microsoft account's email
-    /// (`"auth": "microsoft"`).
+    /// (`"auth": "microsoft"`). Never written out: it is a secret.
+    #[serde(skip_serializing)]
     pub account: String,
     /// `offline` (default) or `microsoft`.
     pub auth: AuthMode,
@@ -98,6 +99,16 @@ impl Config {
     /// Whether players in view are tracked: alerts or autolog want them.
     pub fn tracks_players(&self) -> bool {
         self.visual_range.enabled || self.auto_disconnect.watches_players()
+    }
+
+    /// Whether the server's queue texts (tab list header, action bar) are
+    /// read: something shows them, or alerts and the autolog must not fire
+    /// while the bot waits in the queue.
+    pub fn reads_queue(&self) -> bool {
+        self.attach.is_some()
+            || self.api.enabled
+            || self.visual_range.enabled
+            || self.auto_disconnect.enabled
     }
 }
 
@@ -380,21 +391,27 @@ impl Config {
         Self::parse_with(json, true)
     }
 
-    /// `parse` without reading the server list icon file (a settings check
-    /// must not depend on the disk).
-    pub fn parse_live(json: &str) -> eyre::Result<Self> {
-        Self::parse_with(json, false)
+    /// `parse` of a value, without reading the server list icon file (a
+    /// settings check must not depend on the disk). Its errors carry no
+    /// position in the text: the text holds secrets.
+    pub fn parse_live(mut value: serde_json::Value) -> eyre::Result<Self> {
+        let warnings = migrate_old_keys(&mut value);
+        Self::checked(serde_json::from_value(value)?, warnings, false)
     }
 
     fn parse_with(json: &str, icon_file: bool) -> eyre::Result<Self> {
         let mut value: serde_json::Value = serde_json::from_str(json)?;
         let warnings = migrate_old_keys(&mut value);
         // the text parse gives the line and column of a mistake
-        let mut config: Self = if warnings.is_empty() {
+        let config: Self = if warnings.is_empty() {
             serde_json::from_str(json)?
         } else {
             serde_json::from_value(value)?
         };
+        Self::checked(config, warnings, icon_file)
+    }
+
+    fn checked(mut config: Self, warnings: Vec<String>, icon_file: bool) -> eyre::Result<Self> {
         config.warnings = warnings;
         config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
         if !config.base_name.is_empty()

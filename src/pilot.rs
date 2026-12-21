@@ -889,6 +889,11 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
         let p = h.pos;
         crate::settings::show(&serde_json::json!([p.x, p.y, p.z]))
     });
+    let allow = inner.station.attach_allow.is_some().then(|| {
+        let mut who: Vec<String> = inner.attach_allow.iter().map(Uuid::to_string).collect();
+        who.sort();
+        crate::settings::show(&serde_json::json!(who))
+    });
     let mut lines: Vec<String> = list
         .iter()
         .take(LIST_LINES)
@@ -898,6 +903,12 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
                 && let Some(home) = &home
             {
                 return format!("§7home §f{home} §8/pp home");
+            }
+            // so is the whitelist
+            if e.path == "attach.allow"
+                && let Some(allow) = &allow
+            {
+                return format!("§7attach.allow §f{allow} §8/pp whitelist");
             }
             if e.group {
                 return format!("§b{} §7({}) /pp settings {}", e.path, e.value, e.path);
@@ -1101,6 +1112,9 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             )]
         }
         C::VrList => {
+            if !state.cfg().visual_range.enabled {
+                return vec!["§b[pp] §fvisual range is off §7(§b/pp vr on§7)".to_owned()];
+            }
             let names = inner.visual.names();
             if names.is_empty() {
                 return vec!["§b[pp] §fnobody in visual range".to_owned()];
@@ -1113,7 +1127,8 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         }
         C::VrIgnore(add, who) => {
             let mut list = state.cfg().visual_range.ignore.clone();
-            let at = list.iter().position(|e| e.eq_ignore_ascii_case(&who));
+            let same = |e: &String| crate::visual::same_entry(e, &who);
+            let at = list.iter().position(same);
             match (add, at) {
                 (true, Some(_)) | (false, None) => {
                     return vec![format!(
@@ -1122,9 +1137,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                     )];
                 }
                 (true, None) => list.push(who),
-                (false, Some(i)) => {
-                    list.remove(i);
-                }
+                (false, Some(_)) => list.retain(|e| !same(e)),
             }
             match crate::settings::set_value(state, inner, "visual_range.ignore", list.into()) {
                 Ok(()) => {
@@ -1142,7 +1155,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         C::Set(path, text) => change(state, inner, &path, &text),
         C::Change(path, text) => change(state, inner, path, &text),
         C::Unset(path) => match crate::settings::unset(state, inner, &path) {
-            Ok((path, true)) => {
+            Ok((path, Some(kind))) => {
                 let now = crate::settings::entries(
                     &crate::settings::tree(&state.base, &inner.station.settings, &state.cfg()),
                     &inner.station.settings,
@@ -1155,11 +1168,16 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                     .and_then(|e| e.into_iter().next())
                     .map(|e| e.value);
                 vec![format!(
-                    "§b[pp] §f{path} §7back to config.json{}",
-                    value.map_or_else(String::new, |v| format!(": §f{v}"))
+                    "§b[pp] §f{path} §7back to config.json{}{}",
+                    value.map_or_else(String::new, |v| format!(": §f{v}")),
+                    match kind {
+                        crate::settings::Kind::Restart => " §eapplies after a restart",
+                        crate::settings::Kind::Login => " §eapplies at the next login",
+                        _ => "",
+                    }
                 )]
             }
-            Ok((path, false)) => vec![format!(
+            Ok((path, None)) => vec![format!(
                 "§b[pp] §f{path} §7isn't changed: it is config.json's"
             )],
             Err(e) => vec![format!("§b[pp] §c{e}")],
@@ -1579,5 +1597,36 @@ mod tests {
         assert_eq!(ago(30), "<1m");
         assert_eq!(ago(7200), "2h");
         assert_eq!(ago(3 * 86400), "3d");
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn the_whitelist_shows_as_set_by_the_pilot() {
+        let (state, mut inner) = (State::default(), Inner::default());
+        let who = Uuid::from_u128(7);
+        let text = |inner: &Inner| settings_lines(&state, inner, "attach.allow").join("\n");
+        assert!(!text(&inner).contains(&who.to_string()));
+        inner.station.attach_allow = Some([who].into());
+        inner.attach_allow = [who].into();
+        let shown = text(&inner);
+        assert!(shown.contains(&who.to_string()) && shown.contains("/pp whitelist"));
+        inner.attach_allow.clear();
+        inner.station.attach_allow = Some(Default::default());
+        assert!(!text(&inner).contains(&who.to_string()), "removed: gone");
+    }
+
+    #[test]
+    fn a_list_entry_is_matched_by_uuid_in_any_format() {
+        let id = Uuid::from_u128(9);
+        let list = [id.simple().to_string(), "Steve".to_owned()];
+        assert!(
+            list.iter()
+                .any(|e| crate::visual::same_entry(e, &id.to_string()))
+        );
+        assert!(list.iter().any(|e| crate::visual::same_entry(e, "steve")));
     }
 }
