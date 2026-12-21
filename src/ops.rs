@@ -3,7 +3,7 @@
 //! the watch lists (`ignore`, `stalk`, `queuewarning`, `sessionlimit`,
 //! `tasks`). The parts that decide something are plain functions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use azalea::{
     entity::inventory::Inventory,
@@ -19,8 +19,10 @@ use uuid::Uuid;
 
 use crate::{
     Inner, State, admin, attach_active,
+    config::Config,
     pilot::{Inv, Rotation, Who},
     settings,
+    station::Station,
     watch::{self, Task, TaskEvent, When},
     webhook::{Format, Kind, WebhookConfig},
 };
@@ -193,8 +195,12 @@ fn format_of(w: &str) -> Result<Format, String> {
 }
 
 fn events_of(text: &str) -> Result<Vec<Kind>, String> {
-    if text.eq_ignore_ascii_case("all") || text.eq_ignore_ascii_case("none") {
+    // an empty list means every event: only "all" says that
+    if text.eq_ignore_ascii_case("all") {
         return Ok(Vec::new());
+    }
+    if text.eq_ignore_ascii_case("none") {
+        return Err("a webhook can't have no events: use all or a list, or remove it".to_owned());
     }
     let mut out = Vec::new();
     for word in text.split(',').filter(|w| !w.is_empty()) {
@@ -203,6 +209,9 @@ fn events_of(text: &str) -> Result<Vec<Kind>, String> {
         if !out.contains(&kind) {
             out.push(kind);
         }
+    }
+    if out.is_empty() {
+        return Err("give the events: all or a list".to_owned());
     }
     Ok(out)
 }
@@ -476,8 +485,28 @@ pub fn restart(bot: &Client, state: &State) -> Vec<String> {
 }
 
 /// `/pp reconnect` (`requeue`): leave and rejoin in a moment.
-pub fn reconnect(bot: &Client, state: &State, inner: &mut Inner, requeue: bool) -> Vec<String> {
-    if !bot.logged_in() || inner.online_since.is_none() {
+pub fn reconnect(
+    bot: &Client,
+    state: &State,
+    inner: &mut Inner,
+    who: Who,
+    requeue: bool,
+) -> Vec<String> {
+    if !bot.logged_in() {
+        // offline, maybe given up after auto_reconnect.max_attempts: an
+        // owner starts it over
+        if !who.owner {
+            return err("the bot is offline: only an owner may rejoin it");
+        }
+        if !crate::resume_reconnect(bot) {
+            return err("the bot isn't offline");
+        }
+        inner.autolog.pending = None;
+        inner.backoff.reset();
+        println!("connecting now (asked in game)");
+        return say("rejoining now");
+    }
+    if inner.online_since.is_none() {
         return err("the bot isn't online");
     }
     if inner.autolog.pending.is_some() {
@@ -502,11 +531,21 @@ pub fn reconnect(bot: &Client, state: &State, inner: &mut Inner, requeue: bool) 
     }
 }
 
+/// Why `text` can't be said: too long, or with what the server kicks for.
+pub fn say_refusal(text: &str) -> Option<String> {
+    if text.chars().count() > MAX_SAY {
+        return Some(format!("at most {MAX_SAY} characters"));
+    }
+    text.chars()
+        .any(|c| c.is_control() || c == '§')
+        .then(|| "no control characters or §".to_owned())
+}
+
 /// `/pp say <text>`: a chat line from the bot, through the outbox (it
 /// waits while someone is attached). The text is never logged.
 pub fn chat(bot: &Client, state: &State, inner: &mut Inner, text: &str) -> Vec<String> {
-    if text.chars().count() > MAX_SAY {
-        return err(format!("at most {MAX_SAY} characters"));
+    if let Some(why) = say_refusal(text) {
+        return err(why);
     }
     if !bot.logged_in() {
         return err("the bot isn't online");
@@ -555,16 +594,19 @@ pub fn rotate(bot: &Client, r: Rotation) -> Vec<String> {
     }
 }
 
-/// `/pp respawn`: respawn now if the bot is dead.
-pub fn respawn(bot: &Client) -> Vec<String> {
-    if bot.health().is_ok_and(|hp| hp <= 0.0) {
-        bot.write_packet(ServerboundClientCommand {
-            action: Action::PerformRespawn,
-        });
-        say("respawning")
-    } else {
-        say("the bot isn't dead")
+/// `/pp respawn`: respawn now if the bot is dead. Not for a task while a
+/// person is attached: they respawn the bot themselves.
+pub fn respawn(bot: &Client, state: &State, inner: &Inner, who: Who) -> Vec<String> {
+    if !crate::life::is_dead(bot, inner) {
+        return say("the bot isn't dead");
     }
+    if who.uuid.is_none() && attach_active(bot, state) {
+        return err("someone is attached: they respawn the bot");
+    }
+    bot.write_packet(ServerboundClientCommand {
+        action: Action::PerformRespawn,
+    });
+    say("respawning")
 }
 
 /// `/pp kick [player]`: drop the pilot (there is one at most), or the
@@ -602,7 +644,7 @@ const TAB_LINE: usize = 6;
 /// A page of names (1-based) as chat lines, and the number of pages.
 pub fn tab_page(names: &[String], page: usize) -> (Vec<String>, usize) {
     let pages = names.len().div_ceil(TAB_PAGE).max(1);
-    let from = (page.max(1) - 1) * TAB_PAGE;
+    let from = (page.max(1) - 1).saturating_mul(TAB_PAGE);
     let lines = names
         .iter()
         .skip(from)
@@ -622,10 +664,11 @@ pub fn tab_page(names: &[String], page: usize) -> (Vec<String>, usize) {
     (lines, pages)
 }
 
-/// Everyone in the tab list, sorted without regard to case.
+/// Everyone in the tab list, sorted without regard to case. Read in place:
+/// the list is big and holds skins.
 pub fn tab_names(bot: &Client) -> Vec<String> {
     let mut names: Vec<String> = bot
-        .tab_list()
+        .component::<azalea::local_player::TabList>()
         .map(|t| t.values().map(|p| p.profile.name.clone()).collect())
         .unwrap_or_default();
     names.sort_by_key(|n| n.to_ascii_lowercase());
@@ -637,10 +680,11 @@ pub fn tablist(bot: &Client, page: usize) -> Vec<String> {
     if names.is_empty() {
         return say("the tab list is empty");
     }
-    let (page_lines, pages) = tab_page(&names, page);
+    let pages = names.len().div_ceil(TAB_PAGE).max(1);
     if page > pages {
         return err(format!("{} players online, {pages} pages", names.len()));
     }
+    let (page_lines, pages) = tab_page(&names, page);
     let mut lines = vec![format!(
         "§b[pp] §f{} online §7(page {page}/{pages}{})",
         names.len(),
@@ -654,10 +698,11 @@ pub fn tablist(bot: &Client, page: usize) -> Vec<String> {
     lines
 }
 
-/// The online players as UUID and name, the bot left out (for `stalk`).
+/// The online players as UUID and name, the bot left out (for `stalk`),
+/// read in place: no skins are copied.
 pub fn tab_players(bot: &Client) -> HashMap<Uuid, String> {
     let me = bot.uuid();
-    bot.tab_list()
+    bot.component::<azalea::local_player::TabList>()
         .map(|t| {
             t.values()
                 .filter(|p| p.profile.uuid != me)
@@ -707,17 +752,21 @@ fn item_line(n: usize, item: &ItemStack) -> Option<String> {
     Some(format!("§7{n}§f {} x{}", data.kind, data.count))
 }
 
-/// Why the inventory can't be used now, if so: a container is open or the
-/// bot's hands are taken.
-fn inventory_blocked(bot: &Client, state: &State) -> Option<&'static str> {
-    if state.hands.taken() {
+/// Why the inventory can't be used now, if so: a container is open, the
+/// bot's hands are taken (an eat, a totem swap, armor on), it is moving or
+/// busy with a pull or a walk. Nothing but one thing at a time touches it.
+fn inventory_blocked(bot: &Client, state: &State, inner: &Inner) -> Option<&'static str> {
+    if state.hands.taken() || inner.totem.swapping() || inner.tick < inner.armor_next {
         return Some("the bot's hands are busy: try again in a moment");
+    }
+    if inner.busy || !crate::act::stationary(bot) {
+        return Some("the bot is busy: try again in a moment");
     }
     let closed = bot.component::<Inventory>().is_ok_and(|i| i.id == 0);
     (!closed).then_some("a container is open")
 }
 
-pub fn inventory(bot: &Client, state: &State, op: Inv) -> Vec<String> {
+pub fn inventory(bot: &Client, state: &State, inner: &Inner, op: Inv) -> Vec<String> {
     match op {
         Inv::Show => {
             let held = bot.selected_hotbar_slot().map_or(0, |s| usize::from(s) + 1);
@@ -736,11 +785,14 @@ pub fn inventory(bot: &Client, state: &State, op: Inv) -> Vec<String> {
             lines
         }
         Inv::Hold(n) => {
+            if let Some(why) = inventory_blocked(bot, state, inner) {
+                return err(why);
+            }
             bot.set_selected_hotbar_slot((n - 1) as u8);
             say(format!("holding slot {n}"))
         }
         Inv::Drop(n) => {
-            if let Some(why) = inventory_blocked(bot, state) {
+            if let Some(why) = inventory_blocked(bot, state, inner) {
                 return err(why);
             }
             let Some(slot) = menu_slot(n) else {
@@ -753,7 +805,7 @@ pub fn inventory(bot: &Client, state: &State, op: Inv) -> Vec<String> {
             say(format!("dropped slot {n}"))
         }
         Inv::Swap(a, b) => {
-            if let Some(why) = inventory_blocked(bot, state) {
+            if let Some(why) = inventory_blocked(bot, state, inner) {
                 return err(why);
             }
             let (source_slot, target_slot) = match plan_swap(a, b) {
@@ -978,7 +1030,7 @@ pub fn session_limit(state: &State, inner: &mut Inner, args: &[String]) -> Vec<S
 
 /// The task `tasks add ...` makes from its words (the command keeps its
 /// case). `now` is Unix seconds.
-pub fn parse_task(args: &[String], now: u64) -> Result<Task, String> {
+pub fn parse_task(args: &[String], now: u64, created_by: Option<Uuid>) -> Result<Task, String> {
     const USAGE: &str = "use /pp tasks add timed <delay> <cmd> | interval <every> <cmd> | event connect|disconnect|death <cmd>";
     let words: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let rest = |from: usize| args.get(from..).unwrap_or_default().join(" ");
@@ -1008,13 +1060,17 @@ pub fn parse_task(args: &[String], now: u64) -> Result<Task, String> {
         _ => return Err(USAGE.to_owned()),
     };
     let (when, command) = when_and_command;
-    let task = Task { when, command };
+    let task = Task {
+        when,
+        command,
+        created_by,
+    };
     task.check()?;
     Ok(task)
 }
 
 /// `/pp tasks ...`: owners only (the caller checks).
-pub fn tasks(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn tasks(state: &State, inner: &mut Inner, who: Who, args: &[String]) -> Vec<String> {
     let list = state.cfg().tasks.clone();
     let now = crate::unix_now();
     let verb = args.first().map(|a| a.to_lowercase());
@@ -1030,7 +1086,10 @@ pub fn tasks(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
             lines
         }
         Some("add") => {
-            let task = match parse_task(&args[1..], now) {
+            if !who.owner {
+                return owners_only();
+            }
+            let task = match parse_task(&args[1..], now, who.uuid) {
                 Ok(t) => t,
                 Err(e) => return err(e),
             };
@@ -1057,10 +1116,10 @@ pub fn tasks(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
 }
 
 fn save_tasks(state: &State, inner: &mut Inner, next: &[Task], done: &str) -> Vec<String> {
-    match settings::set_value(
+    match settings::set_raw(
         state,
         inner,
-        "tasks",
+        settings::TASKS,
         serde_json::to_value(next).unwrap_or_default(),
     ) {
         Ok(()) => say(done),
@@ -1068,16 +1127,31 @@ fn save_tasks(state: &State, inner: &mut Inner, next: &[Task], done: &str) -> Ve
     }
 }
 
+/// Whether a task runs as an owner now: its creator still is one (a task
+/// without one is the operator's, from config.json).
+pub fn task_owner(task: &Task, station: &Station, cfg: &Config, allow: &HashSet<Uuid>) -> bool {
+    task.created_by
+        .is_none_or(|u| crate::owner::is_owner(station, cfg, allow, u))
+}
+
 /// Run a task's command as an owner; what it answers goes to the log's
 /// first word only (the command text is never logged).
 pub fn run_task(bot: &Client, state: &State, inner: &mut Inner, task: &Task) {
+    let word = task.command.split_whitespace().next().unwrap_or("");
+    if !task_owner(task, &inner.station, &state.cfg(), &inner.attach_allow) {
+        println!("task skipped: its creator is no longer an owner ({word})");
+        return;
+    }
+    if let Err(e) = task.check() {
+        println!("task skipped: {e} ({word})");
+        return;
+    }
     let who = Who {
         uuid: None,
         owner: true,
         spectator: false,
     };
     let lines = crate::pilot::run(bot, state, inner, &task.command, who);
-    let word = task.command.split_whitespace().next().unwrap_or("");
     println!("task ran: {word}");
     if let Some(line) = lines.first() {
         crate::notify_pilot(state, &format!("§7[task {word}] {line}"));
@@ -1392,18 +1466,24 @@ mod tests {
     #[test]
     fn tasks_are_made_from_words() {
         let now = 1_000;
-        let t = parse_task(&args(&["timed", "10m", "autoeat", "on"]), now).unwrap();
+        let t = parse_task(&args(&["timed", "10m", "autoeat", "on"]), now, None).unwrap();
         assert_eq!(
             t,
             Task {
                 when: When::Timed { at: now + 600 },
-                command: "autoeat on".into()
+                command: "autoeat on".into(),
+                created_by: None,
             }
         );
-        let t = parse_task(&args(&["interval", "1h", "Say", "Hello", "There"]), now).unwrap();
+        let t = parse_task(
+            &args(&["interval", "1h", "Say", "Hello", "There"]),
+            now,
+            None,
+        )
+        .unwrap();
         assert_eq!(t.when, When::Interval { every_s: 3600 });
         assert_eq!(t.command, "Say Hello There", "the command keeps its case");
-        let t = parse_task(&args(&["event", "death", "status"]), now).unwrap();
+        let t = parse_task(&args(&["event", "death", "status"]), now, None).unwrap();
         assert_eq!(
             t.when,
             When::Event {
@@ -1425,7 +1505,7 @@ mod tests {
             vec!["interval", "1m", "nonsense"],
             vec!["whenever", "1m", "afk", "on"],
         ] {
-            assert!(parse_task(&args(&bad), now).is_err(), "{bad:?}");
+            assert!(parse_task(&args(&bad), now, None).is_err(), "{bad:?}");
         }
     }
 
@@ -1783,7 +1863,13 @@ mod tests {
     #[test]
     fn tasks_are_listed_added_and_removed_in_the_settings() {
         let (state, mut inner, dir) = state_in("tasks", json!({}));
-        let run = |inner: &mut Inner, a: &[&str]| said(tasks(&state, inner, &args(a)));
+        let me = Uuid::from_u128(5);
+        let owner = Who {
+            uuid: Some(me),
+            owner: true,
+            spectator: false,
+        };
+        let run = |inner: &mut Inner, a: &[&str]| said(tasks(&state, inner, owner, &args(a)));
         assert!(run(&mut inner, &[]).contains("no tasks"));
         let out = run(&mut inner, &["add", "interval", "10m", "autoeat", "on"]);
         assert!(out.contains("task added"), "{out}");
@@ -1824,5 +1910,100 @@ mod tests {
         );
         assert!(run(&mut inner, &["frob"]).contains("use /pp tasks"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_owner_makes_a_task_and_it_keeps_who_did() {
+        let (state, mut inner, dir) = owner_state("task_owner");
+        let (steve, alex) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let who = |uuid, owner| Who {
+            uuid: Some(uuid),
+            owner,
+            spectator: false,
+        };
+        let add = ["add", "interval", "1m", "afk", "on"];
+        // alex is no owner: refused, nothing stored
+        let out = said(tasks(&state, &mut inner, who(alex, false), &args(&add)));
+        assert!(out.contains("only an owner"), "{out}");
+        assert!(state.cfg().tasks.is_empty());
+        // steve is: the task is his
+        said(tasks(&state, &mut inner, who(steve, true), &args(&add)));
+        let task = state.cfg().tasks[0].clone();
+        assert_eq!(task.created_by, Some(steve));
+        // and it is kept in the file with its maker
+        let saved = crate::station::Station::load(&state.cfg().chambers_file).unwrap();
+        assert!(saved.settings["tasks"][0]["created_by"].is_string());
+        // it runs while he is an owner, and not when he no longer is
+        let cfg = state.cfg();
+        let allow = inner.attach_allow.clone();
+        assert!(task_owner(&task, &inner.station, &cfg, &allow));
+        let st = crate::station::Station {
+            owners: Some(vec![alex]),
+            ..Default::default()
+        };
+        assert!(!task_owner(&task, &st, &cfg, &allow), "no longer an owner");
+        // a task of config.json (no maker) is the operator's
+        let own = Task {
+            created_by: None,
+            ..task
+        };
+        assert!(task_owner(&own, &st, &cfg, &allow));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tasks_are_secret_settings_only_the_tasks_command_changes() {
+        let (state, mut inner, dir) = owner_state("task_secret");
+        let owner = Who {
+            uuid: Some(Uuid::from_u128(1)),
+            owner: true,
+            spectator: false,
+        };
+        said(tasks(
+            &state,
+            &mut inner,
+            owner,
+            &args(&["add", "interval", "1m", "afk", "on"]),
+        ));
+        for as_owner in [false, true] {
+            // neither read nor written nor wiped by set/unset
+            let e = settings::set_as(&state, &mut inner, "tasks", "[]", as_owner).unwrap_err();
+            assert!(e.contains("/pp tasks"), "{e}");
+            assert!(settings::unset_as(&state, &mut inner, "tasks", as_owner).is_err());
+        }
+        assert_eq!(state.cfg().tasks.len(), 1);
+        let tree = settings::tree(&state.base(), &inner.station.settings, &state.cfg());
+        let shown = settings::entries(&tree, &inner.station.settings, &Default::default(), "tasks")
+            .unwrap();
+        assert_eq!(shown[0].value, "set", "masked");
+        assert!(!tree.to_string().contains("afk on"), "{tree}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn say_refuses_what_gets_the_bot_kicked() {
+        assert!(say_refusal("hello world").is_none());
+        for bad in ["a\nb", "a\rb", "§ahello", "x\u{7f}", "x\u{0}"] {
+            assert!(say_refusal(bad).is_some(), "{bad:?}");
+        }
+        assert!(say_refusal(&"x".repeat(MAX_SAY + 1)).is_some());
+    }
+
+    #[test]
+    fn events_none_is_not_all() {
+        assert_eq!(events_of("all"), Ok(vec![]));
+        assert!(events_of("none").is_err());
+        assert!(events_of("NONE").is_err());
+        assert!(events_of(",").is_err(), "an empty list is all");
+        assert!(events_of("").is_err());
+        assert_eq!(events_of("death").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_huge_tab_page_neither_panics_nor_wraps() {
+        let names: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+        let (lines, pages) = tab_page(&names, usize::MAX);
+        assert!(lines.is_empty() && pages == 2);
+        assert!(!tab_page(&names, 2).0.is_empty());
     }
 }

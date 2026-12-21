@@ -40,6 +40,7 @@ const SECRET: &[&str] = &[
     "api.admin_password",
     "api.peer_password",
     "webhooks",
+    "tasks",
 ];
 const LOCKED: &[&str] = &[
     "chambers_file",
@@ -56,6 +57,9 @@ const RESTART: &[&str] = &[];
 const LIVE_IN_RESTART: &[&str] = &["attach.commands", "attach.chat_prefix"];
 /// The webhooks: a secret that applies at once (`/pp webhook`).
 pub const WEBHOOKS: &str = "webhooks";
+/// The tasks: a secret too (a command may hold one) that applies at once
+/// (`/pp tasks`).
+pub const TASKS: &str = "tasks";
 /// Secrets an owner may set (and never sees again).
 const OWNER_SECRET: &[&str] = &["account", "api.admin_password", "api.peer_password"];
 const LOGIN: &[&str] = &["view_distance"];
@@ -65,6 +69,8 @@ const OWNER_ONLY: &[&str] = &[
     "chat_history",
     "coord_obf",
     "spectators.enabled",
+    "attach.commands",
+    "attach.chat_prefix",
 ];
 /// Never said in chat: spectators read what the bot says.
 const HIDDEN: &[&str] = &["coord_obf", "coord_obf.offset_x", "coord_obf.offset_z"];
@@ -114,13 +120,22 @@ pub struct Base {
     pub boot: Overrides,
 }
 
+/// Objects replaced whole by an override, not merged key by key: a user
+/// left out of the override is a user removed.
+const REPLACED: &[&str] = &["api.users"];
+
 pub fn merge(base: &mut Value, over: &Value) {
+    merge_at(base, over, "");
+}
+
+fn merge_at(base: &mut Value, over: &Value, path: &str) {
     match (base, over) {
         (Value::Object(b), Value::Object(o)) => {
             for (k, v) in o {
+                let at = join(path, k);
                 match b.get_mut(k) {
-                    Some(bv) => merge(bv, v),
-                    None => {
+                    Some(bv) if !REPLACED.contains(&at.as_str()) => merge_at(bv, v, &at),
+                    _ => {
                         b.insert(k.clone(), v.clone());
                     }
                 }
@@ -154,8 +169,9 @@ fn pick(over: &Overrides, prefix: &str, want_live: bool) -> Overrides {
             }
             _ => {
                 // the webhooks are a secret that applies at once
-                let live =
-                    matches!(kind_of(&path, false), Kind::Live | Kind::Login) || path == WEBHOOKS;
+                let live = matches!(kind_of(&path, false), Kind::Live | Kind::Login)
+                    || path == WEBHOOKS
+                    || path == TASKS;
                 (live == want_live).then(|| v.clone())
             }
         };
@@ -186,6 +202,42 @@ pub fn check(base: &Base, over: &Overrides) -> Result<Config, String> {
     merge(&mut full, &Value::Object(over.clone()));
     parse(&full)?;
     parse(&live_value(base, over))
+}
+
+/// The base and config to start with. Settings from station.json that don't
+/// make a good config are dropped whole (the file is copied to
+/// `station.json.bad-<time>` first) so an in-game setting can't stop the bot
+/// from starting; config.json alone must be fine.
+pub fn boot(
+    file: Value,
+    station: &mut station::Station,
+    chambers_file: &std::path::Path,
+) -> Result<(Base, Config), String> {
+    let mut base = Base {
+        file,
+        boot: station.settings.clone(),
+    };
+    match check(&base, &base.boot) {
+        Ok(cfg) => Ok((base, cfg)),
+        Err(e) if base.boot.is_empty() => Err(e),
+        Err(e) => {
+            eprintln!("ERROR: bad settings in station.json: {e}");
+            let path = station::file(chambers_file);
+            let bad = path.with_file_name(format!("station.json.bad-{}", crate::unix_now()));
+            match std::fs::copy(&path, &bad) {
+                Ok(_) => eprintln!("ERROR: the file is kept as {}", bad.display()),
+                Err(e) => eprintln!("ERROR: can't keep a copy of station.json: {e}"),
+            }
+            eprintln!("ERROR: starting with config.json only: the settings are dropped");
+            station.settings = Map::new();
+            base.boot = Map::new();
+            let cfg = check(&base, &base.boot)?;
+            if let Err(e) = station.save(chambers_file) {
+                eprintln!("ERROR: can't rewrite station.json: {e}");
+            }
+            Ok((base, cfg))
+        }
+    }
 }
 
 // paths
@@ -531,6 +583,9 @@ fn blocked(path: &str, unset: bool, owner: bool) -> Option<String> {
         Kind::Secret if owner && path == WEBHOOKS => {
             return Some("webhooks are set with /pp webhook".to_owned());
         }
+        Kind::Secret if path == TASKS => {
+            return Some("tasks are set with /pp tasks".to_owned());
+        }
         Kind::Secret if unset => return Some(format!("{path} is secret: it is in config.json")),
         Kind::Secret => return Some(format!("{path} is secret: set it in config.json")),
         Kind::Locked => {
@@ -549,10 +604,22 @@ fn blocked(path: &str, unset: bool, owner: bool) -> Option<String> {
         }
         _ => {}
     }
-    if !owner && OWNER_ONLY.iter().any(|r| under(path, r)) {
+    if !owner && owner_only(path) {
         return Some(format!("{path} can only be changed by an owner"));
     }
     mixed(path).then(|| format!("{path} is a group of different settings: set them one by one"))
+}
+
+/// Whether `path` or a setting inside it is for owners only.
+fn owner_only(path: &str) -> bool {
+    OWNER_ONLY.iter().any(|r| under(path, r) || under(r, path))
+}
+
+/// Whether a task may set `path`: a live setting that anyone may change.
+pub fn task_may_set(path: &str) -> bool {
+    resolve(path).is_ok_and(|p| {
+        !p.is_empty() && matches!(kind(&p), Kind::Live | Kind::Login) && !owner_only(&p)
+    })
 }
 
 /// Whether `path` is a group whose settings are not all of its own kind.
@@ -805,7 +872,7 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     // a long wait set under the old values must not outlast them
     if old.anti_afk != live.anti_afk {
         inner.next_swing = None;
-        inner.afk = Default::default();
+        inner.afk.reset();
     }
     if old.supplies.barrel != live.supplies.barrel
         || old.supplies.restock_every_s != live.supplies.restock_every_s
@@ -885,6 +952,7 @@ pub fn tree(base: &Base, over: &Overrides, cfg: &Config) -> Value {
             json!(if cfg.account.is_empty() { "" } else { "hidden" }),
         );
         o.insert("webhooks".into(), json!(vec!["hidden"; cfg.webhooks.len()]));
+        o.insert("tasks".into(), json!(vec!["hidden"; cfg.tasks.len()]));
         if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
             let text = |s: &str| if s.is_empty() { "" } else { "hidden" };
             api.insert("users".into(), json!(vec!["hidden"; cfg.api.users.len()]));
@@ -997,6 +1065,10 @@ pub(crate) mod tests {
 
     fn set(b: &Base, o: &Overrides, path: &str, text: &str) -> Result<Change, String> {
         plan_set(b, o, path, text)
+    }
+
+    fn set_owner(b: &Base, o: &Overrides, path: &str, text: &str) -> Result<Change, String> {
+        plan_set_as(b, o, path, text, true)
     }
 
     #[test]
@@ -1179,7 +1251,8 @@ pub(crate) mod tests {
         assert!(set(&b, &o, "Attach..Bind", "x").is_err());
         assert!(set(&b, &o, ".server.", "x").is_err());
         let b = base(json!({"attach": {"bind": "127.0.0.1:25570"}}));
-        assert!(set(&b, &o, "attach..commands", "status").is_ok());
+        assert!(set_owner(&b, &o, "attach..commands", "status").is_ok());
+        assert!(set(&b, &o, "attach..commands", "status").is_err(), "owners");
         assert_eq!(kind("view_distance"), Kind::Login);
         assert_eq!(kind("attach.commands"), Kind::Live);
         assert_eq!(kind("attach..commands"), Kind::Live);
@@ -1318,7 +1391,14 @@ pub(crate) mod tests {
         let file = json!({"attach": {"bind": "127.0.0.1:25570", "allow": [user]}});
         let b = base(file);
         let o = Map::new();
-        let c = set(&b, &o, "attach.commands", "status killaura").unwrap();
+        // the commands and the prefix are for owners: a pilot can't turn the
+        // interception of secrets off
+        for path in ["attach.commands", "attach.chat_prefix"] {
+            let e = set(&b, &o, path, "status").err().unwrap();
+            assert!(e.contains("owner"), "{e}");
+            assert!(plan_unset(&b, &over(json!({"attach": {"commands": ["x"]}})), path).is_err());
+        }
+        let c = set_owner(&b, &o, "attach.commands", "status killaura").unwrap();
         assert!(set(&b, &o, "attach.bind", "127.0.0.1:25571").is_err());
         assert_eq!(c.kind, Kind::Live);
         assert_eq!(
@@ -1329,11 +1409,11 @@ pub(crate) mod tests {
         assert_eq!(a.bind.port(), 25570);
         assert_eq!(a.commands, ["status", "killaura"]);
         // a name that is no bot command is refused
-        assert!(set(&b, &o, "attach.commands", "warp").is_err());
-        assert!(set(&b, &o, "attach.chat_prefix", "a b").is_err());
-        assert!(set(&b, &o, "attach.chat_prefix", "/").is_err());
+        assert!(set_owner(&b, &o, "attach.commands", "warp").is_err());
+        assert!(set_owner(&b, &o, "attach.chat_prefix", "a b").is_err());
+        assert!(set_owner(&b, &o, "attach.chat_prefix", "/").is_err());
         assert_eq!(
-            set(&b, &o, "attach.chat_prefix", "$")
+            set_owner(&b, &o, "attach.chat_prefix", "$")
                 .unwrap()
                 .live
                 .attach
@@ -1476,10 +1556,12 @@ pub(crate) mod tests {
 
     /// A state whose files are in a folder of its own.
     pub(crate) fn state_in(name: &str, file: Value) -> (State, Inner, String) {
-        let dir = format!("pp_settings_test_{}_{name}", std::process::id());
+        let dir =
+            std::env::temp_dir().join(format!("pp_settings_test_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let chambers = format!("{dir}/chambers.json");
+        let chambers = dir.join("chambers.json").to_string_lossy().into_owned();
+        let dir = dir.to_string_lossy().into_owned();
         let mut file = file;
         file["chambers_file"] = json!(chambers);
         let b = Base {
@@ -1987,5 +2069,116 @@ pub(crate) mod tests {
         let c = plan_set_as(&base(owner_file()), &o, "api.admin_password", pw, true).unwrap();
         let t = tree(&base(owner_file()), &c.over, &c.live);
         assert!(!t.to_string().contains(pw));
+    }
+
+    #[test]
+    fn an_override_of_the_api_users_replaces_the_whole_map() {
+        let a = "00000000-0000-0000-0000-00000000000a";
+        let b2 = "00000000-0000-0000-0000-00000000000b";
+        let mut file =
+            json!({"api": {"enabled": true, "users": {a: "passwordA12345", b2: "passwordB12345"}}});
+        // user a was removed: the override holds b alone
+        merge(
+            &mut file,
+            &json!({"api": {"users": {b2: "passwordB12345"}, "enabled": true}}),
+        );
+        let users = file["api"]["users"].as_object().unwrap();
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert!(users.contains_key(b2) && !users.contains_key(a));
+        // the rest of api still merges key by key
+        let mut file = json!({"api": {"bind": "127.0.0.1:1", "users": {a: "x"}}});
+        merge(&mut file, &json!({"api": {"enabled": true}}));
+        assert_eq!(file["api"]["bind"], "127.0.0.1:1");
+        assert_eq!(file["api"]["users"][a], "x");
+    }
+
+    #[test]
+    fn a_task_cannot_set_what_a_pilot_may_not() {
+        for ok in [
+            "reach",
+            "auto_kill.range",
+            "supplies.eat_below",
+            "view_distance",
+        ] {
+            assert!(task_may_set(ok), "{ok}");
+        }
+        for bad in [
+            "account",
+            "tasks",
+            "webhooks",
+            "api",
+            "api.users",
+            "server",
+            "attach",
+            "attach.allow",
+            "attach.commands",
+            "attach.chat_prefix",
+            "coord_obf",
+            "coord_obf.mode",
+            "action_limiter",
+            "chat_history",
+            "spectators",
+            "spectators.enabled",
+            "no_such_setting",
+            "",
+        ] {
+            assert!(!task_may_set(bad), "{bad}");
+        }
+        // a pilot can't switch the spectator rules on through their group
+        let b = base(json!({}));
+        assert!(set(&b, &Map::new(), "spectators", r#"{"enabled": true}"#).is_err());
+        assert!(set_owner(&b, &Map::new(), "spectators.enabled", "true").is_ok());
+    }
+
+    fn boot_files(name: &str, station: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pp_boot_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chambers = dir.join("chambers.json");
+        std::fs::write(dir.join("station.json"), station).unwrap();
+        (dir, chambers)
+    }
+
+    #[test]
+    fn a_bad_setting_in_station_json_does_not_stop_the_start() {
+        let station = r#"{"settings": {"auth_cache": "station.json", "reach": 4.0},
+            "owners": ["00000000-0000-0000-0000-000000000001"]}"#;
+        let (dir, chambers) = boot_files("bad", station);
+        let mut st = station::Station::load(&chambers).unwrap();
+        let file = json!({"reach": 3.0, "auto_kill": {"enabled": false}});
+        let (base, cfg) = boot(file, &mut st, &chambers).unwrap();
+        // config.json alone runs; the overrides are gone from memory and file
+        assert!(base.boot.is_empty() && st.settings.is_empty());
+        assert!((cfg.reach - 3.0).abs() < 1e-9);
+        let saved = station::Station::load(&chambers).unwrap();
+        assert!(saved.settings.is_empty(), "rewritten without them");
+        assert_eq!(saved.owners, st.owners, "the rest of the file is kept");
+        // the old file is kept
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("station.json.bad-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1);
+        let copy = std::fs::read_to_string(kept[0].path()).unwrap();
+        assert!(copy.contains("auth_cache") && copy.contains("reach"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn good_settings_start_as_they_were_and_a_bad_config_json_still_stops() {
+        let (dir, chambers) = boot_files("good", r#"{"settings": {"reach": 4.0}}"#);
+        let mut st = station::Station::load(&chambers).unwrap();
+        let (base, cfg) = boot(json!({}), &mut st, &chambers).unwrap();
+        assert!((cfg.reach - 4.0).abs() < 1e-9 && base.boot.len() == 1);
+        assert!(!dir.join("station.json.bad-0").exists());
+        // config.json itself bad: nothing to start from
+        let mut st = station::Station::default();
+        assert!(boot(json!({"reach": "far"}), &mut st, &chambers).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

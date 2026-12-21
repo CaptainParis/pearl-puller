@@ -134,10 +134,16 @@ impl Death {
     }
 }
 
+/// Whether the bot is dead: health is known and zero (before the first
+/// reading it is a placeholder).
+pub fn is_dead(bot: &Client, inner: &Inner) -> bool {
+    inner.autolog.health_known && bot.health().is_ok_and(|hp| hp <= 0.0)
+}
+
 /// Once per tick: tell of a death, respawn if due.
 pub fn tick(bot: &Client, state: &State, inner: &mut Inner) {
     let cfg = state.cfg();
-    let dead = inner.autolog.health_known && bot.health().is_ok_and(|hp| hp <= 0.0);
+    let dead = is_dead(bot, inner);
     // nothing to read while alive and nothing was going on
     let human = dead && attach_active(bot, state);
     let step = inner

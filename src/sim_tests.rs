@@ -3,7 +3,7 @@
 //! in `act`, `idle` and `packets` runs. These are the packets an anti-cheat
 //! sees.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use azalea::{
     BlockPos, Client, Vec3,
@@ -349,13 +349,43 @@ fn a_stored_totem_is_clicked_in_only_when_idle_and_the_inventory_closed() {
     assert!(closed_at > clicked_at, "{sent:?}");
 }
 
-fn none() -> HashSet<Uuid> {
-    HashSet::new()
+/// Nobody may be hit.
+fn none() -> impl Fn(Uuid, &str) -> bool {
+    |_, _| false
+}
+
+/// A player the tab list knows (the bot reads names from there), as the
+/// server sends one before the player comes into view.
+fn add_player(game: &mut Game, id: i32, uuid: Uuid, name: &str, at: Vec3) {
+    use azalea::protocol::packets::game::{
+        ClientboundPlayerInfoUpdate,
+        c_player_info_update::{ActionEnumSet, PlayerInfoEntry},
+    };
+    game.sim.receive_packet(ClientboundPlayerInfoUpdate {
+        actions: ActionEnumSet {
+            add_player: true,
+            initialize_chat: false,
+            update_game_mode: false,
+            update_listed: true,
+            update_latency: false,
+            update_display_name: false,
+            update_list_order: false,
+            update_hat: false,
+        },
+        entries: vec![PlayerInfoEntry {
+            profile: azalea::auth::game_profile::GameProfile::new(uuid, name.to_owned()),
+            listed: true,
+            ..Default::default()
+        }],
+    });
+    let mut packet = make_basic_add_entity(EntityKind::Player, id, at);
+    packet.uuid = uuid;
+    game.sim.receive_packet(packet);
 }
 
 /// Run auto-kill for ticks 100 to 119 (a scan every fourth) and say which
 /// entities were hit.
-fn fight(game: &mut Game, kill: &idle::AutoKill, players: &HashSet<Uuid>) -> Vec<i32> {
+fn fight(game: &mut Game, kill: &idle::AutoKill, players: idle::MayHit) -> Vec<i32> {
     let mut attack = idle::Attack::default();
     for tick in 100..120 {
         let scan = tick % 4 == 0;
@@ -557,23 +587,63 @@ fn raycast_off_hits_through_a_wall() {
 }
 
 /// Players are hit only with `target_players`, and only the ones the bot
-/// may target: a friend (left out of that set) never is.
+/// may hit: one it protects never is, even when aimed at already.
 #[test]
-fn players_are_hit_only_when_asked_and_never_friends() {
+fn players_are_hit_only_when_asked_and_never_the_protected() {
     let on = r#"{"enabled": true, "range": 6.0, "target_players": true}"#;
-    let target = |players: &HashSet<Uuid>, json: &str| {
+    let stranger = Uuid::from_u128(1234);
+    let target = |may: idle::MayHit, json: &str| {
         let mut game = game();
-        let player = make_basic_add_entity(EntityKind::Player, 9, Vec3::new(2.5, 64., 0.5));
-        game.sim.receive_packet(player);
+        add_player(&mut game, 9, stranger, "Stranger", Vec3::new(2.5, 64., 0.5));
         game.ticks(12);
         game.sent();
-        fight(&mut game, &kill_with(json), players)
+        fight(&mut game, &kill_with(json), may)
     };
-    let known = HashSet::from([Uuid::from_u128(1234)]);
-    assert_eq!(target(&known, on), [9], "a stranger is hit");
-    assert!(target(&none(), on).is_empty(), "a friend or unknown is not");
+    assert_eq!(target(&|_, _| true, on), [9], "a stranger is hit");
+    assert!(target(&none(), on).is_empty(), "a protected one is not");
+    let by_name = |_: Uuid, name: &str| name != "Stranger";
+    assert!(
+        target(&by_name, on).is_empty(),
+        "the name is what is checked"
+    );
     let off = r#"{"enabled": true, "range": 6.0}"#;
-    assert!(target(&known, off).is_empty(), "players are off by default");
+    assert!(
+        target(&|_, _| true, off).is_empty(),
+        "players are off by default"
+    );
+}
+
+/// A player aimed at who becomes protected before the hit is let go.
+#[test]
+fn a_target_that_becomes_protected_is_dropped() {
+    let on = r#"{"enabled": true, "range": 6.0, "target_players": true}"#;
+    let mut game = game();
+    add_player(
+        &mut game,
+        9,
+        Uuid::from_u128(1234),
+        "Stranger",
+        Vec3::new(2.5, 64., 0.5),
+    );
+    game.ticks(12);
+    game.sent();
+    let kill = kill_with(on);
+    let mut attack = idle::Attack::default();
+    let open = |_: Uuid, _: &str| true;
+    // the scan aims at the stranger
+    assert!(game.bot(|bot| {
+        idle::attack_nearest(bot, &kill, &mut attack, (100, true, false), None, &open)
+    }));
+    assert!(attack.aiming());
+    // now a friend: no hit, and the aim is gone
+    for tick in 101..110 {
+        game.ticks(1);
+        game.bot(|bot| {
+            idle::attack_nearest(bot, &kill, &mut attack, (tick, false, false), None, &none())
+        });
+    }
+    assert!(!attack.aiming());
+    assert!(attacks(&game.sent()).is_empty());
 }
 
 /// Neutral mobs only with `target_neutral`, and by default only angry ones.

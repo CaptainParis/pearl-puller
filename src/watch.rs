@@ -308,38 +308,11 @@ pub struct Task {
     pub when: When,
     /// A bot command, as typed after `/pp`.
     pub command: String,
+    /// The owner who made it. It runs only while they are one. Unset (a
+    /// task in config.json): the operator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Uuid>,
 }
-
-/// Commands a task may not run: they need a person's say-so (a second
-/// word, a confirmation) or would undo the task itself.
-const NOT_IN_TASKS: &[&str] = &[
-    "restart",
-    "reset",
-    "setup",
-    "task",
-    "tasks",
-    "owner",
-    "apiuser",
-    "webhook",
-    "set",
-    "unset",
-    "whitelist",
-    "wl",
-    "leave",
-    "disconnect",
-    "kick",
-    "swap",
-    "spectate",
-    "detach",
-    "spectator",
-    "spec",
-    "actionlimiter",
-    "al",
-    "chathistory",
-    "coordobf",
-    "help",
-    "?",
-];
 
 impl Task {
     pub fn check(&self) -> Result<(), String> {
@@ -347,23 +320,9 @@ impl Task {
         if command.is_empty() || command.chars().count() > MAX_COMMAND {
             return Err(format!("a task's command is 1 to {MAX_COMMAND} characters"));
         }
-        let mut words = command.split_whitespace();
-        let mut first = words.next().unwrap_or("");
-        if first.eq_ignore_ascii_case(crate::pilot::PREFIX) {
-            first = words.next().unwrap_or("");
-        }
-        let first = first.to_ascii_lowercase();
-        if NOT_IN_TASKS.contains(&first.as_str()) {
-            return Err(format!("a task can't run {first}"));
-        }
-        if matches!(self.when, When::Event { .. }) && first == "reconnect" {
-            return Err("an event task can't reconnect: it would loop".to_owned());
-        }
-        if matches!(
-            crate::pilot::parse(command),
-            crate::pilot::Command::Unknown(_) | crate::pilot::Command::Usage(_)
-        ) {
-            return Err("not a bot command".to_owned());
+        let event = matches!(self.when, When::Event { .. });
+        if let Some(why) = crate::pilot::parse(command).task_refusal(event) {
+            return Err(why.to_owned());
         }
         match &self.when {
             When::Timed { .. } => Ok(()),
@@ -459,16 +418,21 @@ pub struct Due {
 #[derive(Debug, Default)]
 pub struct Scheduler {
     next: HashMap<Task, Instant>,
+    /// Timed tasks that ran, so one runs once even if it can't be dropped.
+    fired: HashSet<Task>,
 }
 
 impl Scheduler {
     pub fn due(&mut self, tasks: &[Task], now: Instant, unix: u64) -> Due {
         let mut out = Due::default();
         self.next.retain(|t, _| tasks.contains(t));
+        self.fired.retain(|t| tasks.contains(t));
         for t in tasks {
             match &t.when {
                 When::Timed { at } if unix >= *at => {
-                    out.run.push(t.clone());
+                    if self.fired.insert(t.clone()) {
+                        out.run.push(t.clone());
+                    }
                     out.done.push(t.clone());
                 }
                 When::Interval { every_s } => {
@@ -681,6 +645,7 @@ mod tests {
         Task {
             when,
             command: command.to_owned(),
+            created_by: None,
         }
     }
 
@@ -691,13 +656,55 @@ mod tests {
         assert!(ok(every.clone(), "afk on").is_ok());
         assert!(ok(every.clone(), "pp killaura off").is_ok());
         assert!(ok(every.clone(), "say hello").is_ok());
+        for good in [
+            "set reach 3",
+            "set auto_kill.range 4",
+            "killaura on",
+            "respawn",
+        ] {
+            assert!(ok(every.clone(), good).is_ok(), "{good}");
+        }
         for bad in [
             "",
             "restart",
             "pp restart",
             "tasks list",
-            "set reach 3",
+            "task list",
             "owner add x",
+            "owners add x",
+            "webhooks list",
+            "hook add https://example.com/x",
+            "whitelist add x",
+            "wl rm x",
+            "kick",
+            // the Kelvin sign lowercases to k: still kick
+            "\u{212A}ick",
+            "\u{212A}ick someone",
+            "set account me@example.com",
+            "set api.users {}",
+            "set tasks []",
+            "set webhooks []",
+            "set auth microsoft",
+            "set server evil.example",
+            "set attach.allow x",
+            "set attach.commands status",
+            "set attach.chat_prefix !",
+            "unset webhooks",
+            "set coord_obf random",
+            "set action_limiter.enabled false",
+            "set chat_history.enabled false",
+            "set spectators.enabled true",
+            "set spectators {\"enabled\": true}",
+            "set nonsense 1",
+            "set",
+            "setup base",
+            "reset",
+            "help",
+            "disconnect",
+            "detach",
+            "spec on",
+            "al off",
+            "chathistory off",
             "nonsense",
             "afk maybe",
             "webhook list",
@@ -724,6 +731,11 @@ mod tests {
             .is_err()
         );
         assert!(ok(When::Timed { at: 1 }, "reconnect").is_ok());
+        for event in [TaskEvent::Connect, TaskEvent::Disconnect, TaskEvent::Death] {
+            for c in ["requeue", "reconnect", "pp requeue"] {
+                assert!(ok(When::Event { event }, c).is_err(), "{c} on {event:?}");
+            }
+        }
         assert!(
             ok(
                 When::Event {
@@ -758,6 +770,43 @@ mod tests {
             .collect();
         assert!(check_tasks(&full).is_ok());
         assert!(add_task(&full, task(every, "look on")).is_err(), "bounded");
+    }
+
+    #[test]
+    fn a_timed_task_runs_once_even_when_it_cannot_be_dropped() {
+        let (t0, unix) = (Instant::now(), 1_000_000);
+        let timed = task(When::Timed { at: unix + 30 }, "afk on");
+        let all = [timed.clone()];
+        let mut s = Scheduler::default();
+        let d = s.due(&all, t0, unix + 30);
+        assert_eq!(d.run, std::slice::from_ref(&timed));
+        // the save failed: the task is still listed, and is due, but not run
+        for i in 1..5 {
+            let d = s.due(&all, t0 + Duration::from_secs(i), unix + 30 + i);
+            assert!(d.run.is_empty(), "ran again");
+            assert_eq!(d.done, std::slice::from_ref(&timed), "still to be dropped");
+        }
+        // gone from the list: forgotten (bounded by the list)
+        assert!(s.due(&[], t0, unix + 40).done.is_empty());
+        assert!(s.fired.is_empty());
+    }
+
+    #[test]
+    fn a_task_holds_who_made_it_and_old_files_still_load() {
+        let who = Uuid::from_u128(7);
+        let t = Task {
+            created_by: Some(who),
+            ..task(When::Interval { every_s: 60 }, "afk on")
+        };
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), t);
+        let old = r#"{"when": {"kind": "interval", "every_s": 60}, "command": "afk on"}"#;
+        assert_eq!(serde_json::from_str::<Task>(old).unwrap().created_by, None);
+        assert!(
+            !serde_json::to_string(&task(When::Timed { at: 1 }, "afk on"))
+                .unwrap()
+                .contains("created_by")
+        );
     }
 
     #[test]

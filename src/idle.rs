@@ -3,7 +3,7 @@
 //! player, keep a totem of undying in its offhand, and attack hostile mobs
 //! in reach with its best weapon. Each is set in the config.
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use azalea::{
     BlockPos, Vec3,
@@ -62,8 +62,7 @@ pub struct AntiAfk {
     /// during a pull or an attach.
     pub walk: bool,
     pub walk_ticks: u32,
-    /// Walk only to blocks with a solid floor, and over floors only: never
-    /// off an edge.
+    /// Old setting: a walk always stays on solid floor at home's level.
     pub safe_walk: bool,
     /// Jump every `jump_ticks`, only in water or lava with `only_in_liquid`.
     pub jump: bool,
@@ -162,6 +161,25 @@ pub struct AfkClock {
 const SNEAK_TICKS: u64 = 10;
 
 impl AfkClock {
+    /// Forget when the actions are due (the settings changed), but not a
+    /// sneak under way: it must still end.
+    pub fn reset(&mut self) {
+        *self = Self {
+            unsneak: self.unsneak,
+            ..Self::default()
+        };
+    }
+
+    /// Whether the bot is to stop sneaking now: the sneak is over, or `now`
+    /// (something else needs the bot standing).
+    pub fn release(&mut self, tick: u64, now: bool) -> bool {
+        if self.unsneak.is_some_and(|t| now || tick >= t) {
+            self.unsneak = None;
+            return true;
+        }
+        false
+    }
+
     /// What is due at `tick`; `roll` gives random numbers.
     pub fn due(&mut self, cfg: &AntiAfk, tick: u64, mut roll: impl FnMut() -> u64) -> Afk {
         let mut out = Afk::default();
@@ -214,16 +232,24 @@ pub fn in_liquid(bot: &Client) -> bool {
 /// How far from home a walk goes at most, in blocks.
 pub const WALK_RADIUS: f64 = 2.0;
 
-/// Where to step from `home`: a spot within [`WALK_RADIUS`] other than home
-/// itself, the first (from where `roll` starts) that `ok` takes. A safe walk
-/// takes a spot only if every column of the box from home to it is
-/// `standable`, so that no step goes over an edge or a hole.
+/// Where to step from `home`, with the bot standing at `from`: a spot within
+/// [`WALK_RADIUS`] other than home itself, the first (from where `roll`
+/// starts) that is `standable` along the way: every column of the box from
+/// `from` to it, and from it to home, at home's height. So no step goes over
+/// an edge or a hole, or off the level of home.
 pub fn walk_target(
     home: BlockPos,
+    from: BlockPos,
     roll: u64,
-    safe: bool,
     standable: impl Fn(BlockPos) -> bool,
 ) -> Option<BlockPos> {
+    if from.y != home.y {
+        return None;
+    }
+    let floor = |a: BlockPos, b: BlockPos| {
+        (a.x.min(b.x)..=a.x.max(b.x))
+            .all(|x| (a.z.min(b.z)..=a.z.max(b.z)).all(|z| standable(BlockPos::new(x, home.y, z))))
+    };
     let mut spots = Vec::new();
     for dx in -2i32..=2 {
         for dz in -2i32..=2 {
@@ -235,14 +261,8 @@ pub fn walk_target(
     let start = (roll % spots.len() as u64) as usize;
     (0..spots.len())
         .map(|i| spots[(start + i) % spots.len()])
-        .find(|&(dx, dz)| {
-            !safe
-                || (dx.min(0)..=dx.max(0)).all(|x| {
-                    (dz.min(0)..=dz.max(0))
-                        .all(|z| standable(BlockPos::new(home.x + x, home.y, home.z + z)))
-                })
-        })
         .map(|(dx, dz)| BlockPos::new(home.x + dx, home.y, home.z + dz))
+        .find(|&t| floor(from, t) && floor(t, home))
 }
 
 /// Whether the bot may stand at `at` (the block at its feet): a full block
@@ -487,12 +507,6 @@ impl AutoKill {
         self.targets.wants(kind, monster, angry) && !(self.skip_named && named)
     }
 
-    /// Whether a player is one to hit: `targetable` has the players that
-    /// are neither friends nor known to the bot (see [`targetable_players`]).
-    pub fn wants_player(&self, uuid: Uuid, targetable: &HashSet<Uuid>) -> bool {
-        self.target_players && targetable.contains(&uuid)
-    }
-
     /// How far the bot hits: `range`, but never past what vanilla reaches.
     pub fn reach(&self) -> f64 {
         self.range.min(ATTACK_REACH)
@@ -532,25 +546,6 @@ pub fn shows_anger(
         EntityKind::Bee => bee.map(|t| t > 0),
         _ => None,
     }
-}
-
-/// The players auto-kill may hit: those in the tab list (`players`: UUID
-/// and name) who are no friend, ignored, allowed to attach or a chamber
-/// owner (`owners`).
-pub fn targetable_players<'a>(
-    players: impl Iterator<Item = (Uuid, &'a str)>,
-    known: &crate::autolog::Known,
-    owners: &HashSet<Uuid>,
-) -> HashSet<Uuid> {
-    players
-        .filter(|(uuid, name)| {
-            !(crate::visual::listed(known.ignore, *uuid, name)
-                || crate::visual::listed(known.friends, *uuid, name)
-                || known.allow.contains(uuid)
-                || owners.contains(uuid))
-        })
-        .map(|(uuid, _)| uuid)
-        .collect()
 }
 
 /// Weapons, best first, with their type and whether they are diamond or
@@ -1073,6 +1068,7 @@ type Row<'a> = (
     Option<&'a Creepy>,
     Option<&'a WolfRemainingAngerTime>,
     Option<&'a BeeRemainingAngerTime>,
+    Option<&'a azalea::player::GameProfileComponent>,
 );
 
 type RowQuery = (
@@ -1086,11 +1082,17 @@ type RowQuery = (
     Option<&'static Creepy>,
     Option<&'static WolfRemainingAngerTime>,
     Option<&'static BeeRemainingAngerTime>,
+    Option<&'static azalea::player::GameProfileComponent>,
 );
 
 /// Living entities only: attacking an item, an XP orb or an arrow gets the
 /// bot kicked, and they never die, so a listed one would be hit forever.
 type RowFilter = (With<AbstractLiving>, Without<LocalEntity>, Without<Dead>);
+
+/// Whether the bot may hit this player (UUID and name): no friend, owner,
+/// puller or anyone else it protects. Called with the world locked: it must
+/// not read the client.
+pub type MayHit<'a> = &'a dyn Fn(Uuid, &str) -> bool;
 
 /// Whether a row is a mob or player to hit, in reach, not just blocked.
 fn is_target(
@@ -1099,15 +1101,21 @@ fn is_target(
     eye: Vec3,
     blocked: Option<(Entity, u64)>,
     tick: u64,
-    players: &HashSet<Uuid>,
+    may_hit: MayHit,
 ) -> bool {
-    let (entity, p, dimensions, kind, monster, name, uuid, creepy, wolf, bee) = row;
+    let (entity, p, dimensions, kind, monster, name, uuid, creepy, wolf, bee, profile) = row;
     if blocked.is_some_and(|(mob, until)| mob == entity && tick < until) {
         return false;
     }
-    let wanted = if **kind == EntityKind::Player {
-        kill.wants_player(**uuid, players)
-    } else {
+    let in_reach = || distance_to_box(eye, &dimensions.make_bounding_box(**p)) <= kill.reach();
+    if **kind == EntityKind::Player {
+        // checked last: only a player in reach is looked up. One whose name
+        // isn't known can't be checked against the lists: left alone
+        return kill.target_players
+            && in_reach()
+            && profile.is_some_and(|p| may_hit(**uuid, &p.name));
+    }
+    let wanted = {
         let angry = shows_anger(
             **kind,
             creepy.map(|c| c.0),
@@ -1116,7 +1124,7 @@ fn is_target(
         );
         kill.wants(**kind, monster, name.is_some_and(|n| n.0.is_some()), angry)
     };
-    wanted && distance_to_box(eye, &dimensions.make_bounding_box(**p)) <= kill.reach()
+    wanted && in_reach()
 }
 
 /// The wanted, non-blocked mob within reach: the nearest, or any with
@@ -1128,15 +1136,31 @@ fn nearest_target(
     eye: Vec3,
     blocked: Option<(Entity, u64)>,
     tick: u64,
-    players: &HashSet<Uuid>,
+    may_hit: MayHit,
 ) -> Option<Entity> {
-    let wants = |row: Row<'_>| is_target(row, kill, eye, blocked, tick, players);
+    let wants = |row: Row<'_>| is_target(row, kill, eye, blocked, tick, may_hit);
     match kill.priority {
         Priority::Nearest => bot.nearest_entity_id_by::<RowQuery, RowFilter>(wants),
         Priority::None => bot.any_entity_id_by::<RowQuery, RowFilter>(wants),
     }
     .ok()
     .flatten()
+}
+
+/// Whether `target`, if a player, may still be hit.
+fn still_wanted(bot: &Client, target: Entity, may_hit: MayHit) -> bool {
+    let mob = azalea::EntityRef::new(bot.clone(), target);
+    if mob
+        .get_component::<EntityKindComponent>()
+        .is_none_or(|k| **k != EntityKind::Player)
+    {
+        return true;
+    }
+    let uuid = mob.get_component::<EntityUuid>().map(|u| **u);
+    let name = mob
+        .get_component::<azalea::player::GameProfileComponent>()
+        .map(|p| p.name.clone());
+    matches!((uuid, name), (Some(u), Some(n)) if may_hit(u, &n))
 }
 
 /// Whether the line to the mob is clear: always, with `raycast` off.
@@ -1157,7 +1181,7 @@ pub fn attack_nearest(
     attack: &mut Attack,
     (tick, scan, may_click): (u64, bool, bool),
     tps: Option<f64>,
-    players: &HashSet<Uuid>,
+    may_hit: MayHit,
 ) -> bool {
     let Ok(eye) = bot.eye_position() else {
         attack.aimed = None;
@@ -1171,7 +1195,7 @@ pub fn attack_nearest(
         if !scan || !charged(bot, kill, attack, tps) {
             return false;
         }
-        let target = nearest_target(bot, kill, eye, attack.blocked, tick, players);
+        let target = nearest_target(bot, kill, eye, attack.blocked, tick, may_hit);
         let Some((target, on)) = target.and_then(|t| Some((t, target_box(bot, t)?))) else {
             return false;
         };
@@ -1187,6 +1211,11 @@ pub fn attack_nearest(
         attack.aimed = None;
         return false;
     };
+    // a player who became one to protect since the aim is let go
+    if !still_wanted(bot, target, may_hit) {
+        attack.aimed = None;
+        return false;
+    }
     if tick < aimed_at + act::AIM_TICKS as u64 || !charged(bot, kill, attack, tps) {
         return true;
     }
@@ -1222,6 +1251,8 @@ pub fn attack_nearest(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -1510,37 +1541,6 @@ mod tests {
     }
 
     #[test]
-    fn players_are_never_targeted_when_known_to_the_bot() {
-        let id = |n: u128| Uuid::from_u128(n);
-        let players = [
-            (id(1), "Stranger"),
-            (id(2), "Friend"),
-            (id(3), "Owner"),
-            (id(4), "Ignored"),
-            (id(5), "Pilot"),
-            (id(6), "ByUuid"),
-        ];
-        let friends = vec!["friend".to_owned(), id(6).to_string()];
-        let ignore = vec!["IGNORED".to_owned()];
-        let allow = HashSet::from([id(5)]);
-        let owners = HashSet::from([id(3)]);
-        let known = crate::autolog::Known {
-            ignore: &ignore,
-            friends: &friends,
-            allow: &allow,
-            chamber_owner: false,
-        };
-        let set = targetable_players(players.iter().copied(), &known, &owners);
-        assert_eq!(set, HashSet::from([id(1)]), "only the stranger");
-        let k = checked_kill(r#"{"target_players": true}"#);
-        assert!(k.wants_player(id(1), &set));
-        assert!(!k.wants_player(id(2), &set), "a friend");
-        assert!(!k.wants_player(id(9), &set), "not in the tab list");
-        let off = checked_kill("{}");
-        assert!(!off.wants_player(id(1), &set), "players are off by default");
-    }
-
-    #[test]
     fn a_hit_holds_off_the_cooldown_plus_the_delay() {
         assert_eq!(hold_after_hit(12.5, 0), Duration::from_millis(625));
         assert_eq!(hold_after_hit(12.5, 10), Duration::from_millis(1125));
@@ -1693,34 +1693,40 @@ mod tests {
     }
 
     #[test]
-    fn a_safe_walk_never_leaves_the_floor_or_the_radius() {
+    fn a_walk_never_leaves_the_floor_the_level_or_the_radius() {
         let home = BlockPos::new(10, 64, 10);
         // a floor of 3x3 around home, nothing beyond
         let small = |p: BlockPos| (p.x - 10).abs() <= 1 && (p.z - 10).abs() <= 1;
         for roll in 0..200 {
-            let t = walk_target(home, roll, true, small).expect("a spot on the floor");
+            let t = walk_target(home, home, roll, small).expect("a spot on the floor");
             assert!(small(t) && t != home, "{t}");
         }
         // the only floor is the corner: a step only toward where it holds
         let corner = |p: BlockPos| p.x >= 10 && p.z >= 10 && p.x <= 11 && p.z <= 10;
         for roll in 0..200 {
-            let t = walk_target(home, roll, true, corner).unwrap();
+            let t = walk_target(home, home, roll, corner).unwrap();
             assert_eq!(t, BlockPos::new(11, 64, 10));
         }
         // a hole between home and the far spot: nothing past it
         let hole = |p: BlockPos| p != BlockPos::new(11, 64, 10);
         for roll in 0..200 {
-            let t = walk_target(home, roll, true, hole).unwrap();
+            let t = walk_target(home, home, roll, hole).unwrap();
             assert!(t.x <= 10, "no step through the hole at x=11: {t}");
         }
         // home itself not standable, or no floor at all: no walk
-        assert_eq!(walk_target(home, 3, true, |_| false), None);
-        assert_eq!(walk_target(home, 3, true, |p| p == home), None);
-        // every spot is within two blocks, over many rolls and without the
-        // safety (which then asks nothing of the floor)
+        assert_eq!(walk_target(home, home, 3, |_| false), None);
+        assert_eq!(walk_target(home, home, 3, |p| p == home), None);
+        // not at home's level (fallen or lifted): no walk
+        assert_eq!(walk_target(home, home.down(1), 3, |_| true), None);
+        // from a spot off home the way there and back must hold too
+        let from = BlockPos::new(11, 64, 10);
+        let gap = |p: BlockPos| p != BlockPos::new(10, 64, 10) && small(p);
+        assert_eq!(walk_target(home, from, 3, gap), None, "home is a hole");
+        // every spot is within two blocks, over many rolls
         let mut seen = HashSet::new();
+        let wide = |p: BlockPos| (p.x - 10).abs() <= 2 && (p.z - 10).abs() <= 2;
         for roll in 0..50 {
-            let t = walk_target(home, roll, false, |_| false).unwrap();
+            let t = walk_target(home, home, roll, wide).unwrap();
             let d = f64::from((t.x - 10).pow(2) + (t.z - 10).pow(2)).sqrt();
             assert!(d <= WALK_RADIUS && t != home && t.y == home.y, "{t}");
             seen.insert(t);
@@ -1735,5 +1741,37 @@ mod tests {
             assert!((1080..1120).contains(&t), "{t}");
         }
         assert_eq!(next_tick(0, 10, 99), 8 + 99 % 4);
+    }
+
+    #[test]
+    fn a_sneak_ends_when_asked_even_if_the_settings_changed() {
+        let cfg = AntiAfk {
+            sneak: true,
+            sneak_ticks: 20,
+            ..AntiAfk::default()
+        };
+        let mut clock = AfkClock::default();
+        clock.due(&cfg, 0, || 0);
+        let mut t = 1;
+        while !clock.due(&cfg, t, || 0).sneak {
+            t += 1;
+        }
+        // a setting changes: the clock forgets its times, not the sneak
+        clock.reset();
+        assert!(!clock.release(t + 1, false), "not over yet");
+        assert!(
+            clock.release(t + 2, true),
+            "something else needs the bot up"
+        );
+        assert!(!clock.release(t + 3, true), "once");
+        // it ends on time without anything else
+        let mut clock = AfkClock::default();
+        clock.due(&cfg, 0, || 0);
+        let mut t = 1;
+        while !clock.due(&cfg, t, || 0).sneak {
+            t += 1;
+        }
+        assert!(!clock.release(t + SNEAK_TICKS - 1, false));
+        assert!(clock.release(t + SNEAK_TICKS, false));
     }
 }

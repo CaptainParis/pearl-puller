@@ -3,8 +3,9 @@
 //! kept in `station.json` (`owners`, in order).
 //!
 //! While `owners` is unset, the owner is the first `attach.allow` entry of
-//! config.json, if that player may still attach. With none, the first
-//! player allowed to attach who attaches becomes the owner. Either way it
+//! config.json, if that player may still attach, and nobody else can become
+//! one. Only with no `attach.allow` at all does the first player allowed to
+//! attach who attaches become the owner. Either way it
 //! is stored the first time that player attaches, so a later change of
 //! config.json's list doesn't hand the bot to someone else.
 
@@ -52,7 +53,9 @@ pub fn claim(
     if station.owners.is_some() || !allow.contains(&pilot) {
         return None;
     }
-    match default_owner(cfg, allow) {
+    let first = cfg.attach.as_ref().and_then(|a| a.allow.first().copied());
+    match first {
+        // a list names who: nobody else takes the bot, whatever it became
         Some(owner) => (owner == pilot).then(|| vec![pilot]),
         None => Some(vec![pilot]),
     }
@@ -201,5 +204,31 @@ mod tests {
         let text = std::fs::read_to_string(crate::station::file(&chambers)).unwrap();
         assert!(!text.contains("owners"), "{text}");
         assert_eq!(Station::load(&chambers).unwrap().owners, None);
+    }
+
+    #[test]
+    fn nobody_but_the_first_listed_becomes_the_bootstrap_owner() {
+        let c = cfg(&[5, 6]);
+        let st = Station::default();
+        // the first entry was taken off the attach list (a pilot did, or an
+        // old whitelist): the second attacher must not become the owner
+        let without_first = allow(&[6]);
+        assert_eq!(claim(&st, &c, &without_first, u(6)), None);
+        assert_eq!(claim(&st, &c, &without_first, u(5)), None, "can't attach");
+        // the first entry once on the list again: it can
+        assert_eq!(claim(&st, &c, &allow(&[5, 6]), u(5)), Some(vec![u(5)]));
+        // an attach list from station.json with nobody from config.json
+        let none = cfg(&[]);
+        assert_eq!(claim(&st, &none, &allow(&[7, 8]), u(7)), Some(vec![u(7)]));
+        assert_eq!(
+            claim(&st, &none, &allow(&[7, 8]), u(9)),
+            None,
+            "not allowed"
+        );
+        assert_eq!(
+            claim(&st, &Config::default(), &allow(&[7]), u(7)),
+            Some(vec![u(7)])
+        );
+        assert_eq!(claim(&st, &Config::default(), &allow(&[]), u(7)), None);
     }
 }

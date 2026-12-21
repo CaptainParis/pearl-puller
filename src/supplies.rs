@@ -279,6 +279,10 @@ pub fn eat_need(bot: &Client, cfg: &SuppliesConfig) -> Need {
     if !hungry(cfg, h.food, hp) {
         return Need::No;
     }
+    // a container is open: the slots are its, and a meal would fail
+    if !bot.component::<Inventory>().is_ok_and(|i| i.id == 0) {
+        return Need::No;
+    }
     if with_inventory(bot, |m| find(m, |s| cfg.is_food(s)).is_some()) {
         Need::Food
     } else {

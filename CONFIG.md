@@ -324,8 +324,9 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   `when` is `{"kind": "timed", "at": <Unix seconds>}` (once, removed after it ran),
   `{"kind": "interval", "every_s": 10 to 604800}` (counted from the start) or
   `{"kind": "event", "event": "connect" | "disconnect" | "death"}`. `command` is a bot command as
-  typed after `/pp`, run as an owner, up to 200 characters; `restart`, `reset`, `setup`, `set`,
-  `unset`, `tasks`, `owner`, `webhook`, `apiuser`, `whitelist`, `leave`, `kick` and `help` are
+  typed after `/pp`, up to 200 characters. In game only an owner adds one and it runs only while
+  that owner is one; `restart`, `reset`, `setup`, `tasks`, `owner`, `webhook`, `apiuser`,
+  `whitelist`, `leave`, `kick`, `help` and any `set`/`unset` of a locked or secret setting are
   refused, and an event task can't `reconnect`. `/pp tasks`.
 - `notify`: `events` lists the webhook events that ping the `mention` of a `discord`
   webhook (see [API.md](API.md#webhooks)): `death`, `disconnected`, `auto_disconnect`,
@@ -405,10 +406,11 @@ one. A change is accepted only if the merged config passes the checks of this fi
 - Applied at once: everything except the next two lists.
 - Next login: `view_distance`.
 - Only in this file: `server`, `auth`, `auth_cache`, `api.*`, `attach.*` except
-  `attach.commands` and `attach.chat_prefix`, `chambers_file`; `home`, `attach.allow` and
+  `chambers_file`; `home`, `attach.allow` and
   `attach.spectator_allow` are set with `/pp home`, `/pp whitelist` and
   `/pp spectator whitelist`.
-- Only an owner: `action_limiter.*`, `chat_history.*`, `coord_obf.*` and `spectators.enabled`.
+- Only an owner: `action_limiter.*`, `chat_history.*`, `coord_obf.*`, `spectators.enabled`,
+  `attach.commands` and `attach.chat_prefix`.
 - Never shown or set: `account`, `api.users`, `api.admin_password`, `api.peer_password` and
   `webhooks` (shown as set or unset).
 

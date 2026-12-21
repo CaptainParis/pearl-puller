@@ -170,6 +170,21 @@ fn park_reconnect(bot: &Client) -> bool {
         .is_some()
 }
 
+/// The bot stays offline: told in the log and to the webhooks, since nobody
+/// may be looking. `/pp reconnect` (an owner) or the API's /connect rejoins.
+fn gave_up(state: &State, name: String, attempts: u32) {
+    eprintln!(
+        "ERROR: giving up after {attempts} rejoin attempts (auto_reconnect.max_attempts): \
+         staying offline until /pp reconnect, /connect or a restart"
+    );
+    state.hooks.send(Hook::Disconnected {
+        bot: name,
+        reason: Some(format!(
+            "gave up rejoining after {attempts} attempts: the bot stays offline"
+        )),
+    });
+}
+
 /// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting
 /// or parked (the bot is online or joining).
 fn resume_reconnect(bot: &Client) -> bool {
@@ -742,6 +757,15 @@ async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
     })
 }
 
+/// The account for logs: a Microsoft account is an email, kept out of them.
+fn account_label(cfg: &Config) -> &str {
+    if cfg.auth == AuthMode::Microsoft {
+        "the Microsoft account"
+    } else {
+        &cfg.account
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> AppExit {
     let Some(args) = parse_args(std::env::args().skip(1)) else {
@@ -759,23 +783,22 @@ async fn main() -> AppExit {
         eprintln!("bad config: {e}");
         std::process::exit(1);
     });
-    let station = station::Station::load(&file_cfg.chambers_file).unwrap_or_else(|e| {
+    let mut station = station::Station::load(&file_cfg.chambers_file).unwrap_or_else(|e| {
         eprintln!("{e} (fix or delete it)");
         std::process::exit(1);
     });
     // config.json with the admin's settings over it
-    let base = Arc::new(settings::Base {
-        file: file_value,
-        boot: station.settings.clone(),
-    });
-    let cfg = settings::check(&base, &base.boot).unwrap_or_else(|e| {
-        eprintln!("bad settings in station.json: {e} (fix or delete them)");
-        std::process::exit(1);
-    });
+    let (base, cfg) = settings::boot(file_value, &mut station, &file_cfg.chambers_file)
+        .unwrap_or_else(|e| {
+            eprintln!("bad config: {e}");
+            std::process::exit(1);
+        });
+    let base = Arc::new(base);
     if args.config.is_none() {
         println!(
             "no config file given: running with the defaults (server {}, offline account {})",
-            cfg.server, cfg.account
+            cfg.server,
+            account_label(&cfg)
         );
     }
     for w in &cfg.warnings {
@@ -807,14 +830,14 @@ async fn main() -> AppExit {
             Err(e) if e.to_string().contains("HTTP 429") => {
                 eprintln!(
                     "can't log in as {}: too many sign-ins from this address ({e}); trying again in {} min",
-                    cfg.account,
+                    account_label(&cfg),
                     wait.as_secs() / 60
                 );
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(3600));
             }
             Err(e) => {
-                eprintln!("can't log in as {}: {e}", cfg.account);
+                eprintln!("can't log in as {}: {e}", account_label(&cfg));
                 std::process::exit(1);
             }
         }
@@ -976,6 +999,16 @@ fn start_shutdown(bot: &Client, state: &State) {
 /// (`/pp restart` exits with [`ops::RESTART_EXIT`]).
 async fn shutdown(bot: Client, state: State, code: i32) {
     println!("stopping");
+    // an attached pilot would hold the bot's chat back
+    if let Some(handle) = &state.attach
+        && handle.attached().is_some()
+    {
+        handle.detach();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if !autolog::flush_saves(&state).await {
+        eprintln!("couldn't save chambers before stopping");
+    }
     let lines = if bot.logged_in() {
         let text = state.cfg().chat.messages.restarting.clone();
         let inner = state.inner.lock();
@@ -1083,9 +1116,10 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                             re.max_attempts,
                         );
                         if wait.is_none() {
-                            println!(
-                                "giving up after {} rejoin attempts (auto_reconnect.max_attempts)",
-                                re.max_attempts
+                            gave_up(
+                                &state,
+                                inner.username.clone().unwrap_or_else(|| bot.username()),
+                                re.max_attempts,
                             );
                         }
                         wait
@@ -1117,10 +1151,11 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                     set_reconnect_delay(&bot, wait);
                 }
                 None => {
-                    println!(
-                        "couldn't connect ({e}): giving up after {} attempts \
-                         (auto_reconnect.max_attempts)",
-                        re.max_attempts
+                    println!("couldn't connect ({e})");
+                    gave_up(
+                        &state,
+                        inner.username.clone().unwrap_or_else(|| bot.username()),
+                        re.max_attempts,
                     );
                     park_reconnect(&bot);
                 }
@@ -1626,10 +1661,10 @@ fn watch_tick(bot: &Client, state: &State, inner: &mut Inner) {
             .filter(|t| !due.done.contains(t))
             .cloned()
             .collect();
-        if let Err(e) = settings::set_value(
+        if let Err(e) = settings::set_raw(
             state,
             inner,
-            "tasks",
+            settings::TASKS,
             serde_json::to_value(rest).unwrap_or_default(),
         ) {
             eprintln!("can't drop a task that ran: {e}");
@@ -1783,6 +1818,11 @@ fn on_tick(bot: &Client, state: &State) {
             state.hooks.send(Hook::Detached);
         }
     }
+    // the crouch ends whatever else the bot is doing, and before it walks
+    let stand = active || inner.busy;
+    if inner.afk.release(tick, stand) {
+        let _ = bot.set_crouching(false);
+    }
     let redraw = tick.is_multiple_of(pilot::REDRAW_TICKS);
     if redraw {
         pilot::remember_trapdoors(&mut inner);
@@ -1810,24 +1850,34 @@ fn on_tick(bot: &Client, state: &State) {
     // wait half a second); it is a component read until health is low
     let looks =
         inner.totem.swapping() || cfg.totem.health > 0 || tick.is_multiple_of(TOTEM_CHECK_TICKS);
+    // a dead bot does nothing on the death screen; the placeholder health
+    // before the first reading is no reading; armor being put on is not
+    // interrupted by a click
+    let dead = life::is_dead(bot, &inner);
+    let known = inner.autolog.health_known;
+    let settling = tick < inner.armor_next;
     if cfg.auto_totem
+        && !dead
         && !active
         && !leaving
         && looks
         && (inner.totem.swapping()
-            || cfg.totem.health == 0
-            || idle::totem_wanted(cfg.totem.health, bot.health().unwrap_or(20.0)))
+            || (!settling
+                && (cfg.totem.health == 0
+                    || (known
+                        && idle::totem_wanted(cfg.totem.health, bot.health().unwrap_or(20.0))))))
         && !state.hands.taken()
     {
         // a click in the inventory only while the bot stands idle
         let may_click = !inner.busy && act::stationary(bot);
         idle::equip_totem(bot, &mut inner.totem, tick, may_click);
     }
-    if let Some(job) = inner.next_job(active) {
+    let job = if dead { None } else { inner.next_job(active) };
+    if let Some(job) = job {
         inner.busy = true;
         inner.running_job = Some(job.clone());
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
-    } else if !inner.busy && !active && !leaving && inner.queue.is_empty() {
+    } else if !dead && !inner.busy && !active && !leaving && inner.queue.is_empty() {
         idle_tick(bot, state, &mut inner, tick);
     }
 
@@ -1857,21 +1907,19 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         // (and no weapon change) while auto-totem holds a slot for its swap.
         let scan = tick.is_multiple_of(4);
         if !inner.totem.swapping() && (scan || inner.attack.aiming()) {
-            // who may be hit is read from the tab list, only on a scanning
-            // tick and only with players as targets
-            let players = if scan && inner.auto_kill.target_players {
-                targetable_players(bot, state, inner)
-            } else {
-                HashSet::new()
-            };
-            if idle::attack_nearest(
+            // the attack state is taken out so the check can read the rest
+            let mut attack = std::mem::take(&mut inner.attack);
+            let shared: &Inner = inner;
+            let fighting = idle::attack_nearest(
                 bot,
-                &inner.auto_kill,
-                &mut inner.attack,
+                &shared.auto_kill,
+                &mut attack,
                 (tick, scan, act::stationary(bot)),
                 state.server.lock().tps(),
-                &players,
-            ) {
+                &|uuid, name| !protects(shared, &cfg, uuid, name),
+            );
+            inner.attack = attack;
+            if fighting {
                 return;
             }
         }
@@ -1897,7 +1945,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     if afk.sneak {
         let _ = bot.set_crouching(true);
     }
-    if afk.walk && act::stationary(bot) && afk_walk(bot, state, inner, &cfg.anti_afk) {
+    if afk.walk && act::stationary(bot) && afk_walk(bot, state, inner) {
         return;
     }
     if cfg.auto_armor
@@ -1908,7 +1956,9 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         && act::stationary(bot)
         && idle::equip_armor(bot)
     {
+        // nothing else clicks or takes the hotbar until it has settled
         inner.armor_next = tick + idle::ARMOR_SETTLE_TICKS;
+        return;
     }
     if cfg.auto_look.enabled && tick.is_multiple_of(10) {
         idle::look_at_player(bot, cfg.auto_look.range);
@@ -1927,10 +1977,10 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
             return;
         }
     }
-    if tick.is_multiple_of(20) {
+    if tick.is_multiple_of(20) && tick >= inner.armor_next {
         let cfg = &state.cfg().supplies;
         let now = std::time::Instant::now();
-        let need = if inner.next_eat.is_none_or(|t| now >= t) {
+        let need = if inner.autolog.health_known && inner.next_eat.is_none_or(|t| now >= t) {
             supplies::eat_need(bot, cfg)
         } else {
             supplies::Need::No
@@ -1971,35 +2021,24 @@ fn warn_no_food(state: &State, inner: &mut Inner, food: u32) {
     state.hooks.send(Hook::NoFood { food });
 }
 
-/// The players auto-kill may hit: in the tab list, and no friend, chamber
-/// owner, ignored player or one who may attach (see [`idle::targetable_players`]).
-fn targetable_players(bot: &Client, state: &State, inner: &Inner) -> HashSet<Uuid> {
-    let Ok(tab) = bot.tab_list() else {
-        return HashSet::new();
-    };
-    let cfg = state.cfg();
-    let owners: HashSet<Uuid> = inner.registry.chambers.iter().map(|c| c.owner).collect();
-    let known = autolog::Known {
-        ignore: &cfg.ignore,
-        friends: &cfg.friends,
-        allow: &inner.attach_allow,
-        chamber_owner: false,
-    };
-    // also those who may pull: whitelisted players
-    let mut out = idle::targetable_players(
-        tab.iter().map(|(u, p)| (*u, p.profile.name.as_str())),
-        &known,
-        &owners,
-    );
-    for u in &cfg.whitelist {
-        out.remove(u);
-    }
-    out
+/// Whether auto-kill must leave this player alone: a friend, one ignored,
+/// an owner or anyone who may attach or pull, one being pulled or just
+/// pulled, or whitelisted.
+fn protects(inner: &Inner, cfg: &Config, uuid: Uuid, name: &str) -> bool {
+    visual::listed(&cfg.ignore, uuid, name)
+        || visual::listed(&cfg.friends, uuid, name)
+        || cfg.whitelist.contains(&uuid)
+        || inner.attach_allow.contains(&uuid)
+        || inner.spectator_allow.contains(&uuid)
+        || owner::owners(&inner.station, cfg, &inner.attach_allow).contains(&uuid)
+        || inner.pulls(uuid)
+        || inner.visual.is_puller(uuid)
+        || inner.queue.jobs().any(|j| j.uuid == uuid)
 }
 
 /// Step from home and back, as an anti-AFK action: false if nothing is
 /// started (no home, too far from it, no safe spot).
-fn afk_walk(bot: &Client, state: &State, inner: &mut Inner, afk: &idle::AntiAfk) -> bool {
+fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
     let dimension = bot.world_name().ok().map(|w| w.to_string());
     let Some(home) = inner.home_in(dimension.as_deref()) else {
         return false;
@@ -2010,7 +2049,7 @@ fn afk_walk(bot: &Client, state: &State, inner: &mut Inner, afk: &idle::AntiAfk)
     if here.distance_to(home.center()) > idle::WALK_RADIUS + 0.5 {
         return false;
     }
-    let Some(target) = idle::walk_target(home, rand::random(), afk.safe_walk, |p| {
+    let Some(target) = idle::walk_target(home, BlockPos::from(here), rand::random(), |p| {
         idle::standable_at(bot, p)
     }) else {
         return false;
@@ -2026,9 +2065,9 @@ async fn afk_walk_task(bot: Client, state: State, home: BlockPos, target: BlockP
     let _busy = BusyGuard(state.inner.clone());
     let deadline = Instant::now() + AFK_WALK_DEADLINE;
     let walk = async {
-        let there = pull::goto_near(&bot, target, AFK_WALK_REACH, deadline).await;
+        let there = walk_straight(&bot, target, home.y, deadline).await;
         bot.wait_ticks(10).await;
-        let back = pull::goto_near(&bot, home, AFK_WALK_REACH, deadline).await;
+        let back = walk_straight(&bot, home, home.y, deadline).await;
         there && back
     };
     if walk_home_stoppable(&bot, &state, walk).await == Home::Failed {
@@ -2038,11 +2077,44 @@ async fn afk_walk_task(bot: Client, state: State, home: BlockPos, target: BlockP
     }
 }
 
+/// Stops the bot walking when dropped (the walk was cut short).
+struct StopWalk(Client);
+
+impl Drop for StopWalk {
+    fn drop(&mut self) {
+        self.0.walk(azalea::WalkDirection::None);
+    }
+}
+
+/// Walk in a straight line to the middle of `to`, which is checked flat and
+/// solid: no pathfinder, so no detour off the floor. Gives up if the bot
+/// leaves level `y` or the time is up.
+async fn walk_straight(bot: &Client, to: BlockPos, y: i32, deadline: Instant) -> bool {
+    let _stop = StopWalk(bot.clone());
+    let goal = to.center();
+    loop {
+        let Ok(pos) = bot.position() else {
+            return false;
+        };
+        if Instant::now() >= deadline || BlockPos::from(pos).y != y {
+            return false;
+        }
+        let (dx, dz) = (goal.x - pos.x, goal.z - pos.z);
+        if dx * dx + dz * dz <= AFK_WALK_NEAR * AFK_WALK_NEAR {
+            return true;
+        }
+        if let Ok(eye) = bot.eye_position() {
+            bot.look_at(azalea::Vec3::new(goal.x, eye.y, goal.z));
+        }
+        bot.walk(azalea::WalkDirection::Forward);
+        bot.wait_ticks(1).await;
+    }
+}
+
 /// The longest an anti-AFK step may take, there and back.
 const AFK_WALK_DEADLINE: Duration = Duration::from_secs(15);
-/// Eye distance to a block's middle that counts as standing on it: about
-/// half a block sideways.
-const AFK_WALK_REACH: f64 = 1.25;
+/// How near a block's middle counts as standing on it.
+const AFK_WALK_NEAR: f64 = 0.25;
 
 /// Ticks between two looks at the offhand for auto-totem (half a second).
 const TOTEM_CHECK_TICKS: u64 = 10;

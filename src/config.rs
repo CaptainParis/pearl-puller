@@ -147,6 +147,10 @@ impl Config {
             || self.api.enabled
             || self.visual_range.enabled
             || self.auto_disconnect.enabled
+            || !self.queue_warning.is_empty()
+            || !self.stalk.is_empty()
+            || !self.tasks.is_empty()
+            || self.session_limit.minutes > 0
     }
 }
 
@@ -240,7 +244,8 @@ pub fn attach_defaults() -> (Vec<String>, String) {
 
 /// Commands that hold secrets (a webhook URL, a password): always the
 /// bot's, never sent to the server, whatever `attach.commands` lists.
-pub const ALWAYS_APP_COMMANDS: [&str; 2] = ["webhook", "apiuser"];
+pub const ALWAYS_APP_COMMANDS: [&str; 6] =
+    ["webhook", "webhooks", "hook", "apiuser", "owner", "owners"];
 
 impl AttachConfig {
     /// The names the attached player's `/<name>` goes to the bot for:
@@ -576,13 +581,36 @@ impl Config {
             ("auth_cache", &config.auth_cache),
             ("chambers_file", &config.chambers_file),
         ] {
-            let inside = !path.as_os_str().is_empty()
+            let plain = |p: &std::path::Path| {
+                p.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            };
+            // tests keep their files in the temp folder
+            let temp = cfg!(test)
+                && path.starts_with(std::env::temp_dir())
                 && path
                     .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+                    .all(|c| !matches!(c, std::path::Component::ParentDir));
+            let inside = !path.as_os_str().is_empty() && (plain(path) || temp);
             if !inside {
                 eyre::bail!("{key} must be a file name inside the bot's folder, without ..");
             }
+        }
+        // the login cache is rewritten whole: it must not be one of our files
+        let same = |a: &std::path::Path, b: &std::path::Path| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        if [
+            std::path::Path::new("station.json"),
+            std::path::Path::new("config.json"),
+            &config.chambers_file,
+            &crate::station::file(&config.chambers_file),
+        ]
+        .iter()
+        .any(|own| same(&config.auth_cache, own))
+        {
+            eyre::bail!("auth_cache can't be station.json, config.json or chambers_file");
         }
         if api.enabled && api.bind.is_empty() && api.peer_bind.is_empty() {
             eyre::bail!("the API is enabled but api.bind and api.peer_bind are both empty");
@@ -1175,5 +1203,34 @@ mod tests {
         let names = c.attach.unwrap().app_commands();
         assert_eq!(names.iter().filter(|n| *n == "webhook").count(), 1);
         assert!(names.iter().any(|n| n == "apiuser") && names.iter().any(|n| n == "status"));
+    }
+
+    #[test]
+    fn the_queue_is_read_for_what_watches_it_and_the_cache_is_not_ours() {
+        assert!(!Config::parse("{}").unwrap().reads_queue());
+        for on in [
+            r#"{"queue_warning": [10]}"#,
+            r#"{"stalk": ["Steve"]}"#,
+            r#"{"session_limit": {"minutes": 60}}"#,
+            r#"{"tasks": [{"when": {"kind": "interval", "every_s": 60}, "command": "afk on"}]}"#,
+        ] {
+            assert!(Config::parse(on).unwrap().reads_queue(), "{on}");
+        }
+        for bad in [
+            r#"{"auth_cache": "station.json"}"#,
+            r#"{"auth_cache": "Station.JSON"}"#,
+            r#"{"auth_cache": "config.json"}"#,
+            r#"{"auth_cache": "chambers.json"}"#,
+            r#"{"chambers_file": "c.json", "auth_cache": "c.json"}"#,
+            r#"{"chambers_file": "d/c.json", "auth_cache": "d/station.json"}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse(r#"{"auth_cache": "login.json"}"#).is_ok());
+        let c = Config::parse(r#"{"attach": {"bind": "127.0.0.1:25570"}}"#).unwrap();
+        let names = c.attach.unwrap().app_commands();
+        for name in ["webhook", "webhooks", "hook", "apiuser", "owner", "owners"] {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
     }
 }

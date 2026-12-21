@@ -161,6 +161,10 @@ pub struct Who {
 impl Command {
     /// Whether only an owner may say it.
     pub fn owner_only(&self) -> bool {
+        // anyone may read the whitelist
+        if let Self::Whitelist(args) = self {
+            return !args.is_empty();
+        }
         matches!(
             self,
             Self::Webhook(_)
@@ -174,6 +178,42 @@ impl Command {
                 | Self::ChatHistory(_)
                 | Self::CoordObf(_)
         )
+    }
+
+    /// Why a task may not run this, if so. Tasks are never given what
+    /// moves secrets, owners, access or the bot's own life.
+    pub fn task_refusal(&self, event: bool) -> Option<&'static str> {
+        use crate::settings::task_may_set;
+        let bad_path = |p: &str| !task_may_set(p);
+        match self {
+            Self::Unknown(_) | Self::Usage(_) => Some("not a bot command"),
+            Self::Owner(_)
+            | Self::Webhook(_)
+            | Self::ApiUser(_)
+            | Self::Tasks(_)
+            | Self::Restart
+            | Self::Reset
+            | Self::Setup(_)
+            | Self::Whitelist(_)
+            | Self::Leave
+            | Self::Kick(_)
+            | Self::Swap { .. }
+            | Self::Spectate
+            | Self::Spectator(_)
+            | Self::ActionLimiter(_)
+            | Self::ChatHistory(_)
+            | Self::CoordObf(_)
+            | Self::Help
+            | Self::HelpFor(_) => Some("a task can't run that"),
+            Self::Reconnect(_) if event => Some("an event task can't reconnect: it would loop"),
+            Self::Set(p, _) | Self::Unset(p) if bad_path(p) => {
+                Some("a task can't change that setting")
+            }
+            Self::Change(p, _) | Self::ListEdit(p, ..) if bad_path(p) => {
+                Some("a task can't change that setting")
+            }
+            _ => None,
+        }
     }
 
     /// Whether a spectator who isn't an owner may say it: looking, and
@@ -1339,6 +1379,25 @@ fn confirmed(inner: &mut Inner, what: &str) -> bool {
     again
 }
 
+/// Why `player` can't be put on or taken off the whitelist, if so: not the
+/// one attached, and never an owner.
+fn whitelist_refusal(
+    owners: &[Uuid],
+    attached: Option<Uuid>,
+    player: Uuid,
+    add: bool,
+) -> Option<&'static str> {
+    if add {
+        return None;
+    }
+    if attached == Some(player) {
+        return Some("you can't take yourself off while attached");
+    }
+    owners
+        .contains(&player)
+        .then_some("an owner can't be taken off: remove them as an owner first")
+}
+
 fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
     let err = |e: &str| vec![format!("§b[pp] §c{e}")];
     let verb = args.first().map(|a| a.to_lowercase());
@@ -1365,8 +1424,9 @@ fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) ->
                 .as_ref()
                 .and_then(|h| h.attached())
                 .map(|a| a.uuid);
-            if !add && me == Some(player) {
-                return err("you can't take yourself off while attached");
+            let owners = crate::owner::owners(&inner.station, &state.cfg(), &inner.attach_allow);
+            if let Some(why) = whitelist_refusal(&owners, me, player, add) {
+                return err(why);
             }
             match crate::admin::attach_allow(state, inner, player, add) {
                 Ok(true) if add => vec![format!("§b[pp] §f{name} may join the bot")],
@@ -1855,7 +1915,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
         C::Owner(args) => crate::ops::owner(bot, state, inner, who, &args),
         C::Webhook(args) => crate::ops::webhook(&bot.username(), state, inner, &args),
         C::ApiUser(args) => crate::ops::apiuser(bot, state, inner, &args),
-        C::Tasks(args) => crate::ops::tasks(state, inner, &args),
+        C::Tasks(args) => crate::ops::tasks(state, inner, who, &args),
         C::Restart => {
             if !confirmed(inner, "restart") {
                 return vec![
@@ -1866,10 +1926,10 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
             }
             crate::ops::restart(bot, state)
         }
-        C::Reconnect(requeue) => crate::ops::reconnect(bot, state, inner, requeue),
+        C::Reconnect(requeue) => crate::ops::reconnect(bot, state, inner, who, requeue),
         C::Say(text) => crate::ops::chat(bot, state, inner, &text),
         C::Rotate(r) => crate::ops::rotate(bot, r),
-        C::RespawnNow => crate::ops::respawn(bot),
+        C::RespawnNow => crate::ops::respawn(bot, state, inner, who),
         C::Kick(player) => crate::ops::kick(state, player.as_deref()),
         C::Swap { force } => crate::guest::swap(state, inner, who, force),
         C::Spectate => crate::guest::spectate(state, inner, who),
@@ -1879,7 +1939,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
         C::ChatHistory(args) => crate::guest::history(state, inner, &args),
         C::CoordObf(args) => crate::guest::coord_obf(state, inner, &args),
         C::Tablist(page) => crate::ops::tablist(bot, page),
-        C::Inventory(op) => crate::ops::inventory(bot, state, op),
+        C::Inventory(op) => crate::ops::inventory(bot, state, inner, op),
         C::Settings(group) => settings_lines(state, inner, &group, who.owner),
         C::Get(path) => settings_lines(state, inner, &path, who.owner),
         C::Set(path, text) => change(state, inner, &path, &text, who.owner),
@@ -3045,5 +3105,60 @@ mod list_tests {
         let pilot_list = settings_lines(&state, &inner, "general", false).join("\n");
         assert!(pilot_list.contains("file"), "{pilot_list}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_an_owner_changes_the_whitelist_and_owners_stay_on_it() {
+        for said in [
+            "pp whitelist add Steve",
+            "pp whitelist rm Steve",
+            "pp wl remove Steve",
+            "pp wl del Steve",
+            "pp whitelist clear",
+            "pp whitelist add",
+        ] {
+            let c = parse(said);
+            assert!(c.owner_only(), "{said}");
+            assert!(gate(&c, who(false)).is_some(), "{said}");
+            assert!(gate(&c, who(true)).is_none(), "{said}");
+        }
+        // reading it is for anyone
+        assert!(!parse("pp whitelist").owner_only());
+        // an owner can't be taken off by anyone, nor the one attached
+        let (me, steve, other) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        assert!(whitelist_refusal(&[steve], Some(me), steve, false).is_some());
+        assert!(whitelist_refusal(&[steve], Some(me), me, false).is_some());
+        assert!(whitelist_refusal(&[steve], Some(me), other, false).is_none());
+        assert!(whitelist_refusal(&[steve], Some(me), steve, true).is_none());
+    }
+
+    #[test]
+    fn a_task_is_never_given_what_needs_an_owner_to_say_it() {
+        let ok = |c: &str| parse(c).task_refusal(false).is_none();
+        assert!(ok("pp afk on") && ok("say hi") && ok("set reach 3") && ok("respawn"));
+        for bad in [
+            "owner add x",
+            "owners rm x",
+            "webhook list",
+            "webhooks add u",
+            "hook add u",
+            "apiuser add a b",
+            "tasks add x",
+            "restart",
+            "whitelist add x",
+            "set account x",
+            "set tasks []",
+            "unset api.admin_password",
+            "set coord_obf random",
+            "coordobf random",
+            "chathistory on",
+            "actionlimiter off",
+            "spectator on",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(parse("reconnect").task_refusal(true).is_some());
+        assert!(parse("requeue").task_refusal(true).is_some());
+        assert!(parse("reconnect").task_refusal(false).is_none());
     }
 }

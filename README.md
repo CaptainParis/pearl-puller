@@ -164,8 +164,8 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp help [command]` | this list, or a command's options (`/pp help killaura`) |
 
 Settings apply at once, except `view_distance` (the next login). A pilot (anyone on
-`attach.allow`) can't change `server`, `auth`, `auth_cache`, `api.*`, `attach.*` (but
-`attach.commands` and `attach.chat_prefix`) and `chambers_file`: those are config.json's, and so
+`attach.allow`) can't change `server`, `auth`, `auth_cache`, `api.*`, `attach.*` and
+`chambers_file`: those are config.json's, and so
 are `home` (use `/pp home`) and `attach.allow` (use `/pp whitelist`). Secrets (`account`,
 `api.users`, `api.admin_password`, `api.peer_password`, `webhooks`) only show as set or unset
 and a pilot can't set them.
@@ -244,9 +244,10 @@ removed, not even by themselves.
 - `/pp tasks`: `add timed <delay> <command>` (once), `add interval <every> <command>` (10 s to
   7 d) or `add event connect|disconnect|death <command>`, `rm <n>`, `list`. Times are `90`,
   `90s`, `10m`, `2h`, `1d`. At most 16 tasks, kept in `station.json`; a task is a bot command
-  run as an owner, and can't be `restart`, `reset`, `setup`, `set`, `unset`, `tasks`, `owner`,
-  `webhook`, `apiuser`, `whitelist`, `leave`, `kick`, `swap`, `spectate`, `spectator`,
-  `actionlimiter`, `chathistory` or `coordobf`. A timed task is gone once it ran;
+  run as the owner who added it (only owners add them), for as long as they are one, and can't be
+  `restart`, `reset`, `setup`, `tasks`, `owner`, `webhook`, `apiuser`, `whitelist`, `leave`, `kick`,
+  `swap`, `spectate`, `spectator`, `actionlimiter`, `chathistory`, `coordobf` or a `set`/`unset` of
+  a locked or secret setting. A timed task is gone once it ran;
   intervals count from the start. An event task can't `reconnect`. `connect` runs when the
   bot is in the game (not in the queue).
 - `/pp say <text>`: a chat line from the bot (up to 256 characters, commands too), through the

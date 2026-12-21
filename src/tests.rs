@@ -1584,3 +1584,69 @@ fn the_queue_is_read_when_something_needs_it() {
     cfg.api.enabled = true;
     assert!(cfg.reads_queue());
 }
+
+#[test]
+fn kill_aura_leaves_alone_everyone_the_bot_protects() {
+    use crate::config::Config;
+    let id = Uuid::from_u128;
+    let cfg = Config::parse(
+        &json!({
+            "friends": ["Friend", id(2).to_string()],
+            "ignore": ["Ignored"],
+            "whitelist": [id(7).to_string()],
+            "attach": {"bind": "127.0.0.1:25570", "allow": [id(3).to_string()]},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut inner = Inner {
+        queue: Queue::new(4),
+        ..Default::default()
+    };
+    inner.attach_allow = [id(3)].into();
+    // an owner by the station file, who is on no list
+    inner.station.owners = Some(vec![id(4)]);
+    // someone just pulled
+    inner.last_done.insert(id(5), std::time::Instant::now());
+    // someone waiting for a pull
+    inner
+        .queue
+        .push(Job {
+            player: "Waiting".into(),
+            uuid: id(6),
+            trapdoor: BlockPos::new(0, 65, 0),
+            pearl_uuid: Uuid::nil(),
+            label: None,
+            hold: None,
+            from_public: false,
+        })
+        .unwrap();
+    for (uuid, name) in [
+        (id(1), "friend"),
+        (id(2), "ByUuid"),
+        (id(9), "ignored"),
+        (id(3), "Pilot"),
+        (id(4), "Owner"),
+        (id(5), "JustPulled"),
+        (id(6), "Waiting"),
+        (id(7), "Whitelisted"),
+    ] {
+        assert!(protects(&inner, &cfg, uuid, name), "{name}");
+    }
+    assert!(!protects(&inner, &cfg, id(8), "Stranger"));
+}
+
+#[test]
+fn a_microsoft_account_is_not_in_the_logs() {
+    let microsoft = Config {
+        account: "me@example.com".into(),
+        auth: AuthMode::Microsoft,
+        ..Config::default()
+    };
+    assert!(!account_label(&microsoft).contains('@'));
+    let offline = Config {
+        account: "Bot".into(),
+        ..Config::default()
+    };
+    assert_eq!(account_label(&offline), "Bot");
+}

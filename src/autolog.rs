@@ -403,19 +403,8 @@ pub async fn leave(bot: Client, state: State, attached: bool, session: u64) {
         // the notice goes out first
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    // a few rounds: changes made during a write are written too
-    for _ in 0..3 {
-        let Some(save) = claim_save(&state).await else {
-            break;
-        };
-        let result = tokio::task::spawn_blocking(move || save.write()).await;
-        let mut inner = state.inner.lock();
-        inner.saving = false;
-        if !matches!(result, Ok(Ok(()))) {
-            eprintln!("couldn't save chambers before the auto disconnect");
-            inner.registry.mark_dirty();
-            break;
-        }
+    if !flush_saves(&state).await {
+        eprintln!("couldn't save chambers before the auto disconnect");
     }
     if state.inner.lock().session_id != session {
         return;
@@ -424,6 +413,25 @@ pub async fn leave(bot: Client, state: State, attached: bool, session: u64) {
         handle.detach();
     }
     bot.disconnect();
+}
+
+/// Write the chambers that changed, waiting for a write under way. False if
+/// one failed.
+pub async fn flush_saves(state: &State) -> bool {
+    // a few rounds: changes made during a write are written too
+    for _ in 0..3 {
+        let Some(save) = claim_save(state).await else {
+            break;
+        };
+        let result = tokio::task::spawn_blocking(move || save.write()).await;
+        let mut inner = state.inner.lock();
+        inner.saving = false;
+        if !matches!(result, Ok(Ok(()))) {
+            inner.registry.mark_dirty();
+            return false;
+        }
+    }
+    true
 }
 
 /// The chambers to write now, if any: waits for a write that is running,
