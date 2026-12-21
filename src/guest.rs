@@ -37,9 +37,9 @@ const MAX_HISTORY_MESSAGES: usize = 1000;
 pub const MAX_SPECTATORS: usize = 16;
 /// How long a forced swap waits for the pilot to go.
 const SWAP_WAIT: Duration = Duration::from_secs(10);
-/// Random offsets, in chunks (16 blocks): 1 to 8 million blocks. Real
+/// Random offsets, in chunks (16 blocks): 1 to 3.5 million blocks. Real
 /// coordinates plus this must stay inside a block position's range.
-const RANDOM_CHUNKS: std::ops::RangeInclusive<i32> = 62_500..=500_000;
+const RANDOM_CHUNKS: std::ops::RangeInclusive<i32> = 62_500..=218_750;
 
 /// Whether clients may watch the bot, and whether their camera follows it.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -257,7 +257,7 @@ impl CoordObfConfig {
 }
 
 /// A random offset far from spawn: each axis a multiple of 16 between 1 and
-/// 8 million blocks out, either way.
+/// 3.5 million blocks out, either way (the library caps offsets near there).
 pub fn random_offsets(mut pick: impl FnMut(std::ops::RangeInclusive<i32>) -> i32) -> (i32, i32) {
     let mut axis = || {
         let chunks = pick(RANDOM_CHUNKS);
@@ -1269,13 +1269,13 @@ mod tests {
         let low = random_offsets(|r| if *r.end() == 1 { 0 } else { *r.start() });
         assert_eq!(low, (-1_000_000, -1_000_000));
         let high = random_offsets(|r| *r.end());
-        assert_eq!(high, (8_000_000, 8_000_000));
+        assert_eq!(high, (3_500_000, 3_500_000));
         let mut rng = rand::rng();
         for _ in 0..200 {
             let (x, z) = random_offsets(|r| rand::RngExt::random_range(&mut rng, r));
             for v in [x, z] {
                 assert_eq!(v % 16, 0);
-                assert!((1_000_000..=8_000_000).contains(&v.abs()), "{v}");
+                assert!((1_000_000..=3_500_000).contains(&v.abs()), "{v}");
             }
             assert!(CoordObf::constant(x, z).is_ok());
         }
