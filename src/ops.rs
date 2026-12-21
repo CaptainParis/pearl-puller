@@ -36,7 +36,7 @@ pub const MAX_WEBHOOKS: usize = 8;
 /// The longest line `say` sends (Minecraft's chat limit).
 const MAX_SAY: usize = 256;
 
-fn say(text: impl std::fmt::Display) -> Vec<String> {
+pub fn say(text: impl std::fmt::Display) -> Vec<String> {
     vec![format!("§b[pp] §f{text}")]
 }
 
@@ -46,6 +46,10 @@ pub fn err(text: impl std::fmt::Display) -> Vec<String> {
 
 pub fn owners_only() -> Vec<String> {
     err("only an owner may do that (/pp owner)")
+}
+
+pub fn spectators_read_only() -> Vec<String> {
+    err("spectators may only look: /pp swap takes control if you may drive")
 }
 
 // owners
@@ -126,6 +130,7 @@ pub fn owner_with(
                 return err(e);
             }
             println!("owner {} {player}", if add { "added" } else { "removed" });
+            crate::guest::sync(state, inner, Some(&cfg), &cfg);
             let mut lines = say(format!(
                 "{name} {} an owner",
                 if add { "is now" } else { "is no longer" }
@@ -562,18 +567,26 @@ pub fn respawn(bot: &Client) -> Vec<String> {
     }
 }
 
-/// `/pp kick [player]`: drop the pilot (there is one at most).
+/// `/pp kick [player]`: drop the pilot (there is one at most), or the
+/// spectator it names.
 pub fn kick(state: &State, who: Option<&str>) -> Vec<String> {
     let Some(handle) = &state.attach else {
         return err("attaching is off in the config");
     };
     let Some(pilot) = handle.attached() else {
-        return say("nobody is attached");
+        return match who.and_then(|w| crate::guest::kick_spectator(state, w)) {
+            Some(name) => say(format!("{name} dropped")),
+            None if who.is_some() => say(format!("{} isn't attached", who.unwrap_or(""))),
+            None => say("nobody is attached"),
+        };
     };
     if let Some(w) = who
         && !(pilot.name.eq_ignore_ascii_case(w) || w.parse::<Uuid>().is_ok_and(|u| u == pilot.uuid))
     {
-        return say(format!("{w} isn't attached"));
+        return match crate::guest::kick_spectator(state, w) {
+            Some(name) => say(format!("{name} dropped")),
+            None => say(format!("{w} isn't attached")),
+        };
     }
     handle.detach();
     println!("pilot dropped (asked in game)");
@@ -1061,6 +1074,7 @@ pub fn run_task(bot: &Client, state: &State, inner: &mut Inner, task: &Task) {
     let who = Who {
         uuid: None,
         owner: true,
+        spectator: false,
     };
     let lines = crate::pilot::run(bot, state, inner, &task.command, who);
     let word = task.command.split_whitespace().next().unwrap_or("");
@@ -1265,17 +1279,18 @@ mod tests {
                 Kind::ChamberForgotten => 6,
                 Kind::Attached => 7,
                 Kind::Detached => 8,
-                Kind::PlayerEntered => 9,
-                Kind::PlayerLeft => 10,
-                Kind::AutoDisconnect => 11,
-                Kind::Death => 12,
-                Kind::TotemPop => 13,
-                Kind::NoTotems => 14,
-                Kind::NoFood => 15,
-                Kind::Stalk => 16,
-                Kind::QueueWarning => 17,
-                Kind::SessionLimit => 18,
-                Kind::Test => 19,
+                Kind::Spectator => 9,
+                Kind::PlayerEntered => 10,
+                Kind::PlayerLeft => 11,
+                Kind::AutoDisconnect => 12,
+                Kind::Death => 13,
+                Kind::TotemPop => 14,
+                Kind::NoTotems => 15,
+                Kind::NoFood => 16,
+                Kind::Stalk => 17,
+                Kind::QueueWarning => 18,
+                Kind::SessionLimit => 19,
+                Kind::Test => 20,
             }
         }
         let mut seen: Vec<usize> = Kind::ALL.iter().map(|k| index(*k)).collect();
@@ -1469,10 +1484,12 @@ mod tests {
         let pilot = Who {
             uuid: Some(alex),
             owner: false,
+            spectator: false,
         };
         let owner = Who {
             uuid: Some(steve),
             owner: true,
+            spectator: false,
         };
         let run = |inner: &mut Inner, who, a: &[&str]| {
             said(owner_with(
@@ -1510,6 +1527,7 @@ mod tests {
         let last = Who {
             uuid: Some(alex),
             owner: true,
+            spectator: false,
         };
         let r = run(&mut inner, last, &["rm", "Alex"]);
         assert!(r.contains("last owner"), "{r}");

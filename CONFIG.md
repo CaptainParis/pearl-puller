@@ -8,7 +8,8 @@ A JSON file, every field optional. Nothing in it has to be edited by hand: an ow
 it all in game (see [README](README.md#owners)), and what they change is kept in `station.json`
 and wins over this file. The bot reads it again a few seconds after it changes,
 no restart needed: `server`, `account`, `auth`, `auth_cache`, `api`, `chambers_file` and
-`attach` (except `attach.commands`, `attach.chat_prefix` and `attach.allow`) keep their running
+`attach` (except `attach.commands`, `attach.chat_prefix`, `attach.allow` and
+`attach.spectator_allow`) keep their running
 values until a restart, and the log says so. A file that doesn't parse is ignored (the log
 says why) and the old config stays. Settings changed in game (`/pp set`) still win over it.
 
@@ -43,6 +44,10 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   "queue_warning": [],
   "session_limit": { "minutes": 0, "warnings_min": [10, 5, 1] },
   "tasks": [],
+  "spectators": { "enabled": true, "follow": true },
+  "action_limiter": { "enabled": false, "movement": true, "distance": null, "home": null, "min_y": null, "inventory": true, "breaking": true, "interact": true, "ender_chest": true, "use_item": true, "book_signing": true, "chat": true, "server_commands": true, "respawn": true, "items": [] },
+  "chat_history": { "enabled": false, "seconds": 300, "max": 100, "spectators": true },
+  "coord_obf": { "mode": "off", "offset_x": 0, "offset_z": 0, "owners": false },
   "auto_disconnect": { "enabled": false, "health": true, "health_below": 6, "totem_pop": false, "min_totems": 1, "unknown_player": true, "thunder": true, "while_attached": false, "reconnect": 300 },
   "visual_range": { "enabled": false, "enter": true, "leave": true, "ignore": [], "ignore_chamber_owners": true, "cooldown_s": 60 },
   "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true, "target_players": false },
@@ -364,6 +369,30 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   position went down over the last 20 minutes (`?` until it has moved). `icon`: `"head"` is
   the bot's face from its skin (Steve's face without one), `"none"`, or the path of a 64x64
   PNG.
+  `attach.spectator_allow` (UUIDs, empty by default) are the players who may only watch; the
+  ones on `allow` may watch too. `/pp spectator whitelist` changes it while the bot runs. It
+  applies at once, also when this file changes. `attach.max_spectators` (default 4, 1 to 16)
+  applies after a restart.
+- `spectators`: `enabled` (on) lets clients watch the bot and a pilot `/pp swap`; off, nobody
+  can and those watching are disconnected. `follow` (on) locks a spectator's camera to the
+  bot, off lets them fly (`/pp playercam`). Only an owner changes `enabled`.
+- `action_limiter`: what a pilot who isn't an owner may do while `enabled` (off). Owners are
+  never limited. `movement` off stops all movement; `distance` is the most blocks from `home`
+  (x and z; `null` is no limit) and `home` is `[x, z]` (`null`: the bot's home, else where the
+  bot stood when the pilot got control); `min_y` is the lowest y (`null`: no limit, between
+  -2048 and 2048). `inventory` (container clicks, dropping), `breaking`, `interact` (blocks
+  and entities), `ender_chest`, `use_item`, `book_signing`, `chat`, `server_commands` and
+  `respawn` can each be turned off. `items` are item ids (`"tnt"`, `"minecraft:ender_pearl"`,
+  at most 256) that can't be used, placed or dropped. `distance` must be over 0. Only an
+  owner changes it (`/pp actionlimiter`).
+- `chat_history`: with `enabled` the bot keeps the last `seconds` (1 to 3600, default 300) of
+  chat, at most `max` lines (1 to 1000, default 100), and sends it to a client when it attaches,
+  and to spectators too with `spectators` (on). Only an owner changes it.
+- `coord_obf` (EXPERIMENTAL): `mode` `off` or `constant`; `constant` shifts x and z by
+  `offset_x` and `offset_z`, multiples of 16 within 100 million, for pilots and spectators
+  who aren't owners, and for owners with `owners`. It reaches clients that connect after a
+  change. The offsets are never shown in chat or in `/pp settings`. See the README for what
+  it doesn't cover. Only an owner changes it (`/pp coordobf`).
 - `chat`: see [Chat](#chat).
 
 ### Changing settings while the bot runs
@@ -376,8 +405,10 @@ one. A change is accepted only if the merged config passes the checks of this fi
 - Applied at once: everything except the next two lists.
 - Next login: `view_distance`.
 - Only in this file: `server`, `auth`, `auth_cache`, `api.*`, `attach.*` except
-  `attach.commands` and `attach.chat_prefix`, `chambers_file`; `home` and `attach.allow` are set
-  with `/pp home` and `/pp whitelist`.
+  `attach.commands` and `attach.chat_prefix`, `chambers_file`; `home`, `attach.allow` and
+  `attach.spectator_allow` are set with `/pp home`, `/pp whitelist` and
+  `/pp spectator whitelist`.
+- Only an owner: `action_limiter.*`, `chat_history.*`, `coord_obf.*` and `spectators.enabled`.
 - Never shown or set: `account`, `api.users`, `api.admin_password`, `api.peer_password` and
   `webhooks` (shown as set or unset).
 

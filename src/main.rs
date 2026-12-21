@@ -11,6 +11,7 @@ mod bot_api;
 mod chat;
 mod config;
 mod detect;
+mod guest;
 mod idle;
 mod job;
 mod life;
@@ -357,6 +358,10 @@ struct Inner {
     base_name: Option<String>,
     /// Who may attach, as configured and changed by the admin.
     attach_allow: HashSet<Uuid>,
+    /// Who may only watch, as configured and changed by an owner.
+    spectator_allow: HashSet<Uuid>,
+    /// Spectators and the attach limits (see [`guest`]).
+    guests: guest::Guests,
     /// The kill aura as configured and changed by the admin.
     auto_kill: idle::AutoKill,
     /// A `/pp reset` or `/pp setup` said once, waiting to be said again.
@@ -827,6 +832,7 @@ async fn main() -> AppExit {
         base_name: station::parse_name(&cfg.base_name).ok().flatten(),
         auto_kill: cfg.auto_kill.clone(),
         attach_allow: attach_allow.clone(),
+        spectator_allow: station.spectator_allow(&cfg),
         home: station.home.as_ref().map(|h| HomeSpot {
             pos: h.pos,
             dimension: h.dimension.clone(),
@@ -897,6 +903,7 @@ async fn main() -> AppExit {
         handle.set_allow(attach_allow);
     }
     let cfg = state.cfg();
+    guest::sync(&state, &mut state.inner.lock(), None, &cfg);
     if let (Some(handle), Some(cfg)) = (&state.attach, &cfg.attach) {
         handle.set_app_commands(cfg.app_commands());
         handle.set_chat_prefix(Some(cfg.chat_prefix.clone()));

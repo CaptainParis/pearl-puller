@@ -151,6 +151,7 @@ pub fn attach_allow(
         if add { "added" } else { "removed" }
     );
     inner.attach_allow = players;
+    crate::guest::sync_allow(state, inner, &state.cfg());
     Ok(changed)
 }
 

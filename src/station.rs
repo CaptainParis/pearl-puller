@@ -31,6 +31,10 @@ pub struct Station {
     /// Who may attach to the bot (the config's `attach.allow` otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attach_allow: Option<HashSet<Uuid>>,
+    /// Who may only watch the bot (the config's `attach.spectator_allow`
+    /// otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectator_allow: Option<HashSet<Uuid>>,
     /// Who may change the locked settings, webhooks and the rest of what
     /// only an owner may do (see [`crate::owner`]). Unset: the config's
     /// first `attach.allow` entry.
@@ -125,6 +129,15 @@ impl Station {
                 .unwrap_or_default()
         })
     }
+
+    pub fn spectator_allow(&self, cfg: &Config) -> HashSet<Uuid> {
+        self.spectator_allow.clone().unwrap_or_else(|| {
+            cfg.attach
+                .as_ref()
+                .map(|a| a.spectator_allow.iter().copied().collect())
+                .unwrap_or_default()
+        })
+    }
 }
 
 /// Who may pull: the config's `whitelist` (empty: everyone, for their own
@@ -202,6 +215,28 @@ mod tests {
         let back = Station::load(&chambers).unwrap();
         assert_eq!(back, s);
         assert!(back.attach_allow(&cfg).contains(&Uuid::from_u128(2)));
+    }
+
+    #[test]
+    fn the_watch_list_is_kept_and_unset_means_the_config() {
+        let chambers = dir("watch");
+        let cfg = Config::parse(
+            &serde_json::json!({"attach": {"bind": "127.0.0.1:25570",
+                "spectator_allow": [Uuid::from_u128(7)]}})
+            .to_string(),
+        )
+        .unwrap();
+        let s = Station::load(&chambers).unwrap();
+        assert_eq!(s.spectator_allow(&cfg), HashSet::from([Uuid::from_u128(7)]));
+        assert!(s.spectator_allow(&Config::default()).is_empty());
+        let s = Station {
+            spectator_allow: Some(HashSet::new()),
+            ..Station::default()
+        };
+        s.save(&chambers).unwrap();
+        let back = Station::load(&chambers).unwrap();
+        assert_eq!(back, s);
+        assert!(back.spectator_allow(&cfg).is_empty(), "emptied on purpose");
     }
 
     #[test]

@@ -22,7 +22,7 @@ const AT_START: &[&str] = &[
     "chambers_file",
 ];
 /// Under `attach`, the keys that change live; the rest wait for a restart.
-const ATTACH_LIVE: &[&str] = &["commands", "chat_prefix", "allow"];
+const ATTACH_LIVE: &[&str] = &["commands", "chat_prefix", "allow", "spectator_allow"];
 
 pub fn start(state: State, path: PathBuf) {
     tokio::spawn(async move {
@@ -79,6 +79,9 @@ fn reload(state: &State, path: &PathBuf) {
             }
             inner.attach_allow = allow;
         }
+    }
+    if inner.station.spectator_allow.is_none() {
+        inner.spectator_allow = crate::station::Station::default().spectator_allow(&live);
     }
     for w in &live.warnings {
         println!("warning: config: {w}");
@@ -187,5 +190,25 @@ mod tests {
         let (file, waiting) = hold(&old, &new);
         assert!(file.get("attach").is_none());
         assert_eq!(waiting, ["attach"]);
+    }
+
+    #[test]
+    fn the_watch_list_applies_and_the_spectator_cap_waits() {
+        let old = json!({"attach": {"bind": "127.0.0.1:1", "max_spectators": 4}});
+        let new = json!({"attach": {"bind": "127.0.0.1:1", "max_spectators": 8,
+            "spectator_allow": ["069a79f4-44e9-4726-a5be-fca90e38aaf5"]}});
+        let (file, waiting) = hold(&old, &new);
+        assert_eq!(file["attach"]["max_spectators"], 4);
+        assert_eq!(
+            file["attach"]["spectator_allow"],
+            json!(["069a79f4-44e9-4726-a5be-fca90e38aaf5"])
+        );
+        assert_eq!(waiting, ["attach"]);
+        let (_, waiting) = hold(
+            &old,
+            &json!({"attach": {"bind": "127.0.0.1:1",
+            "max_spectators": 4, "spectator_allow": []}}),
+        );
+        assert!(waiting.is_empty());
     }
 }

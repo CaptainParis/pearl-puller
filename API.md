@@ -181,6 +181,7 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
 | `chamber_forgotten` | `owner`, `trapdoor`, `label`, `why` (`forget`, `trapdoor_gone`, `pearl_gone`, `mixed_owners`) |
 | `attached` | `player`, `uuid` |
 | `detached` | |
+| `spectator` | `player`, `uuid`, `joined` (`true` when it started watching the bot, `false` when it stopped) |
 | `player_entered` | `player`, `uuid`, `position` (only with `coords`); needs `visual_range.enabled` |
 | `player_left` | `player`, `uuid` |
 | `auto_disconnect` | `reason` (`health`, `totem_pop`, `unknown_player`, `thunder`), `message`, `reconnect_s` (seconds until it rejoins, null if it stays offline); never has coordinates |

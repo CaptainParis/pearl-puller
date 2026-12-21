@@ -93,6 +93,7 @@ seeing a reconnect, and hand it back by disconnecting.
 - `bind` must be loopback or a private address unless `"allow_public_bind": true`.
 - `client_auth` is `online` (checked with Mojang's session server, no offline fallback) or
   `offline` (loopback binds only). Bad settings refuse to start.
+- `spectator_allow`, `max_spectators`: see [Spectators](#spectators).
 - `refresh`: `on` makes the bot lower and restore its view distance once per attach so the
   client gets complete chunks. The server sees those two settings changes. `off` sends
   nothing extra.
@@ -141,7 +142,14 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp unset <path>` | back to config.json's value |
 | `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
 | `/pp reset` | forget every chamber (say it twice); they are kept in `chambers.json.bak-<time>` first, and pearls must be thrown again |
-| `/pp leave` | disconnect and give the bot back |
+| `/pp leave` | disconnect and give the bot back (a spectator: stop watching) |
+| `/pp swap [force]` | a pilot becomes a spectator and the bot resumes; a spectator who may drive takes control when nobody has it. `force` (owners) drops the pilot first. `spectate` and `detach` are the pilot's half |
+| `/pp playercam [on\|off]` | spectators' camera follows the bot's view (`spectators.follow`), or flies free; no argument toggles |
+| `/pp spectator [list]` | who is watching, and whether spectating is on |
+| `/pp spectator on\|off`, `whitelist [add\|rm <name>]`, `kick <name>` | owners: allow spectating at all; the list of players who may only watch (pilots may too); disconnect a spectator. `spec` works too |
+| `/pp actionlimiter [on\|off\|movement\|inventory\|breaking\|interact\|enderchest\|useitem\|booksigning\|chat\|servercommands\|respawn on\|off\|distance <n>\|off\|home here\|bot\|<x> <z>\|miny <y>\|off\|items list\|add\|rm <item>\|clear]` | owners: what a pilot who isn't an owner may do (`al` works too). Owners are never limited |
+| `/pp chathistory [on\|off\|seconds <n>\|max <n>\|spectators on\|off]` | owners: the bot keeps the chat it sees and sends it to a client that joins |
+| `/pp coordobf [off\|constant <x> <z>\|random\|owners on\|off]` | owners, experimental: shift the x and z a client sees (below) |
 | `/pp reconnect` | disconnect and rejoin in a moment; chambers are kept. `requeue` is the same (there is no queue skip: the bot goes to the back of the line) |
 | `/pp respawn` | respawn now if the bot is dead (`respawn on\|off\|delay <ms>` is still `autorespawn`) |
 | `/pp rotate <yaw> <pitch>`, `rotate yaw <y>`, `rotate pitch <p>` | look in a direction |
@@ -152,7 +160,7 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp queuewarning [list\|add <n>\|rm <n>]` | `queue_warning`: you and the webhook event `queue_warning` are told when the queue position drops to or below one of these |
 | `/pp sessionlimit [<minutes>\|off\|warn add\|rm <minutes>]` | `session_limit`: the server's session time limit, as you tell it, and the minutes before its end to warn at (webhook event `session_limit`). `sessiontimelimit` works too |
 | `/pp owner [list\|add <name>\|rm <name>]` | who the owners are; owners change them |
-| `/pp webhook ...`, `/pp apiuser ...`, `/pp tasks ...`, `/pp say <text>`, `/pp kick [player]`, `/pp restart` | owners only (below) |
+| `/pp webhook ...`, `/pp apiuser ...`, `/pp tasks ...`, `/pp say <text>`, `/pp kick [player]`, `/pp restart` | owners only (below); `kick` also drops a spectator |
 | `/pp help [command]` | this list, or a command's options (`/pp help killaura`) |
 
 Settings apply at once, except `view_distance` (the next login). A pilot (anyone on
@@ -161,6 +169,50 @@ Settings apply at once, except `view_distance` (the next login). A pilot (anyone
 are `home` (use `/pp home`) and `attach.allow` (use `/pp whitelist`). Secrets (`account`,
 `api.users`, `api.admin_password`, `api.peer_password`, `webhooks`) only show as set or unset
 and a pilot can't set them.
+
+### Spectators
+
+A client on `attach.allow` (or `attach.spectator_allow`, players who may only watch) can watch
+the bot instead of driving it. A spectator has a view of its own in spectator mode, follows
+the bot's camera (`/pp playercam`), and nothing it sends reaches the server. Spectators
+join while someone has control, or with nobody in control (the bot goes on with its work),
+and a pilot gives up control with `/pp swap` and keeps watching. At most
+`attach.max_spectators` (4, 1 to 16; applies after a restart) watch at once.
+`attach.spectator_allow` is the first list; `/pp spectator whitelist` changes it while the
+bot runs and it is then kept in `station.json` (`spectator_allow`). `spectators.enabled`
+(`/pp spectator on|off`) switches spectating for everyone; off, a pilot can't `swap` and the
+spectators are disconnected.
+
+A spectator who isn't an owner may only look: `status`, `chambers`, `pulls`, `vr list`,
+`tablist`, `inv`, `help`, `settings`, `get`, `spectator list`, and `swap` and `leave` for
+themselves. Everything else is refused. An owner has every command wherever they are. Commands
+are checked against who sent them, not who is in control. Replies go to everyone attached.
+The webhook event `spectator` says when one joined or left.
+
+### Action limiter, chat history and coordinate offsets
+
+All three are owner-only settings (`/pp set` too) and apply to the running attach at once.
+
+- Action limiter (`action_limiter`, off by default): while on, every pilot who isn't an owner is
+  held to it: no moving, or not farther than `distance` blocks from `home` (the bot's home, or
+  `home here`/`<x> <z>`) or below `min_y`; no inventory clicks or dropping, block breaking,
+  use of blocks and entities, ender chests, using the held item, signing books, chat, server
+  commands, respawning; and the items in `items` can't be used, placed or dropped. A refused
+  action is not sent to the server and the pilot is told. The bot's own commands always work.
+  Owners are never limited, and it is checked again whenever the owners change.
+- Chat history (`chat_history`, off by default): the bot keeps the last `seconds` (up to 3600)
+  of chat, at most `max` (up to 1000) lines, and sends it to a client that attaches and, with
+  `spectators`, to those who start watching.
+- Coordinate offsets (`coord_obf`, EXPERIMENTAL, off): `mode` `constant` shifts x and z by
+  `offset_x`/`offset_z` (multiples of 16) in what a client is sent, and shifts what it sends
+  back. `/pp coordobf random` picks an offset a few million blocks out and keeps it. It
+  applies to pilots and spectators who aren't owners (`owners` on includes owners) and only to
+  clients that connect after the change. Offsets are never said in chat or shown in settings.
+  Not covered: item components with coordinates (lodestone compasses), text with coordinates
+  (chat, titles, death messages), what the client types (`/tp 100 64 100`), the nether's
+  scaling, and biomes; see the
+  [azalea-attach README](https://github.com/CaptainParis/dripleaf/tree/main/azalea-attach#coordinate-obfuscation-experimental)
+  for the packet list. Don't rely on it to hide a base.
 
 ### Owners
 
@@ -193,7 +245,8 @@ removed, not even by themselves.
   7 d) or `add event connect|disconnect|death <command>`, `rm <n>`, `list`. Times are `90`,
   `90s`, `10m`, `2h`, `1d`. At most 16 tasks, kept in `station.json`; a task is a bot command
   run as an owner, and can't be `restart`, `reset`, `setup`, `set`, `unset`, `tasks`, `owner`,
-  `webhook`, `apiuser`, `whitelist`, `leave` or `kick`. A timed task is gone once it ran;
+  `webhook`, `apiuser`, `whitelist`, `leave`, `kick`, `swap`, `spectate`, `spectator`,
+  `actionlimiter`, `chathistory` or `coordobf`. A timed task is gone once it ran;
   intervals count from the start. An event task can't `reconnect`. `connect` runs when the
   bot is in the game (not in the queue).
 - `/pp say <text>`: a chat line from the bot (up to 256 characters, commands too), through the

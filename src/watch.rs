@@ -328,6 +328,15 @@ const NOT_IN_TASKS: &[&str] = &[
     "leave",
     "disconnect",
     "kick",
+    "swap",
+    "spectate",
+    "detach",
+    "spectator",
+    "spec",
+    "actionlimiter",
+    "al",
+    "chathistory",
+    "coordobf",
     "help",
     "?",
 ];
@@ -694,6 +703,10 @@ mod tests {
             "webhook list",
             "apiuser add a b",
             "leave",
+            "swap",
+            "spectator off",
+            "actionlimiter off",
+            "coordobf random",
         ] {
             assert!(ok(every.clone(), bad).is_err(), "{bad:?}");
         }

@@ -78,8 +78,25 @@ pub enum Command {
     ListEdit(&'static str, ListOp, String),
     /// A command said wrong: how to say it.
     Usage(&'static str),
-    /// Disconnect.
+    /// Disconnect (a spectator: stop watching).
     Leave,
+    /// A pilot watches and the bot resumes; a spectator on the pilots' list
+    /// takes control (`force`: an owner drops the pilot first).
+    Swap {
+        force: bool,
+    },
+    /// A pilot watches and the bot resumes.
+    Spectate,
+    /// Spectators' camera follows the bot (`on`, `off`, or toggled).
+    Playercam(Option<bool>),
+    /// `list`, `on|off`, `kick <name>`, `whitelist [add|rm <name>]`.
+    Spectator(Vec<String>),
+    /// Owners: what a pilot who isn't an owner may do.
+    ActionLimiter(Vec<String>),
+    /// Owners: chat sent to a client that joins.
+    ChatHistory(Vec<String>),
+    /// Owners, experimental: shift the coordinates clients see.
+    CoordObf(Vec<String>),
     /// Who owns the bot: `list`, `add <name>`, `rm <name>`.
     Owner(Vec<String>),
     /// Owners: `list`, `add <url> ...`, `rm <n>`, `<n> <field> <value>`,
@@ -132,12 +149,13 @@ pub enum Inv {
     Swap(usize, usize),
 }
 
-/// Who says a command: the attached player (none for a task) and whether
-/// they own the bot.
+/// Who says a command: the player (none for a task), whether they own the
+/// bot and whether they watch instead of drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Who {
     pub uuid: Option<Uuid>,
     pub owner: bool,
+    pub spectator: bool,
 }
 
 impl Command {
@@ -152,7 +170,37 @@ impl Command {
                 | Self::Kick(_)
                 | Self::Tasks(_)
                 | Self::Inventory(Inv::Drop(_))
+                | Self::ActionLimiter(_)
+                | Self::ChatHistory(_)
+                | Self::CoordObf(_)
         )
+    }
+
+    /// Whether a spectator who isn't an owner may say it: looking, and
+    /// giving up the view.
+    pub fn spectator_ok(&self) -> bool {
+        match self {
+            Self::Help
+            | Self::HelpFor(_)
+            | Self::Status
+            | Self::Chambers
+            | Self::Pulls
+            | Self::VrList
+            | Self::Tablist(_)
+            | Self::Inventory(Inv::Show)
+            | Self::Settings(_)
+            | Self::Get(_)
+            | Self::Usage(_)
+            | Self::Unknown(_)
+            | Self::Leave
+            | Self::Spectate
+            | Self::Swap { .. } => true,
+            Self::Spectator(args) => matches!(
+                args.first().map(|a| a.to_lowercase()).as_deref(),
+                None | Some("list")
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -210,6 +258,14 @@ pub const NAMES: &[&str] = &[
     "queuewarning",
     "sessionlimit",
     "tasks",
+    "swap",
+    "spectate",
+    "detach",
+    "playercam",
+    "spectator",
+    "actionlimiter",
+    "chathistory",
+    "coordobf",
 ];
 
 /// Whether `word` is one of the bot's command words (what
@@ -623,6 +679,35 @@ pub fn help_for(word: &str) -> Option<&'static [&'static str]> {
             "§7add event connect|disconnect|death <command>",
             "§7times: 90, 90s, 10m, 2h, 1d; at most 16 tasks",
         ],
+        "swap" => &[
+            "§b/pp swap §7a pilot watches and the bot resumes;",
+            "§7a spectator who may drive takes control",
+            "§7swap force (owners): drop the pilot, take control",
+            "§7spectate and detach: the same for a pilot",
+        ],
+        "playercam" => &["§b/pp playercam §7[on|off]: spectators follow the bot's view"],
+        "spectator" | "spec" => &[
+            "§b/pp spectator §7[list] | on|off (owners)",
+            "§7kick <name> | whitelist [add|rm <name>] (owners)",
+            "§7the whitelist is who may only watch; pilots may too",
+        ],
+        "actionlimiter" | "al" => &[
+            "§b/pp actionlimiter §7[on|off] (owners; owners are never limited)",
+            "§7movement|inventory|breaking|interact|enderchest on|off",
+            "§7useitem|booksigning|chat|servercommands|respawn on|off",
+            "§7distance <blocks>|off | home here|bot|<x> <z> | miny <y>|off",
+            "§7items list | add|rm <item> | clear",
+        ],
+        "chathistory" => &[
+            "§b/pp chathistory §7[on|off] (owners)",
+            "§7seconds <n> (up to 3600) | max <n> (up to 1000)",
+            "§7spectators on|off",
+        ],
+        "coordobf" => &[
+            "§b/pp coordobf §7(owners, EXPERIMENTAL) off | random",
+            "§7constant <x> <z> (multiples of 16) | owners on|off",
+            "§7only clients that connect afterwards; see the README",
+        ],
         "stalk" => &["§b/pp stalk §7[list] | add|rm <name|uuid>: join/leave alerts"],
         "ignore" => &["§b/pp ignore §7[list] | add|rm <name|uuid>"],
         "queuewarning" | "qw" => &["§b/pp queuewarning §7[list] | add|rm <position>"],
@@ -683,6 +768,24 @@ pub fn parse(command: &str) -> Command {
             _ => None,
         }),
         "leave" | "disconnect" => Command::Leave,
+        "swap" => match l.as_slice() {
+            [] => Command::Swap { force: false },
+            ["force"] => Command::Swap { force: true },
+            _ => Command::Usage("swap [force]"),
+        },
+        "spectate" | "detach" if args.is_empty() => Command::Spectate,
+        "spectate" | "detach" => Command::Usage("spectate"),
+        "playercam" => match l.as_slice() {
+            [] => Command::Playercam(None),
+            [w] => onoff(w).map_or(Command::Usage("playercam [on|off]"), |v| {
+                Command::Playercam(Some(v == "true"))
+            }),
+            _ => Command::Usage("playercam [on|off]"),
+        },
+        "spectator" | "spec" => Command::Spectator(owned(&args)),
+        "actionlimiter" | "al" => Command::ActionLimiter(owned(&args)),
+        "chathistory" => Command::ChatHistory(owned(&args)),
+        "coordobf" => Command::CoordObf(owned(&args)),
         "base" | "name" => Command::Base(args.join(" ")),
         // nothing after these: "/pp reset no" must not count as a reset
         "home" if args.is_empty() => Command::Home,
@@ -795,8 +898,12 @@ pub const HELP: &[&str] = &[
     "§b/pp ignore|stalk [list|add|rm name]",
     "§b/pp queuewarning [add|rm pos]",
     "§b/pp sessionlimit [min|off|warn ...]",
+    "§b/pp swap [force] §7- watch, or take control",
+    "§b/pp spectator [list|on|off|kick|whitelist]",
+    "§b/pp playercam [on|off] §7- spectators follow",
     "§b/pp owner [list|add|rm name]",
     "§7owners: webhook apiuser tasks say kick restart",
+    "§7owners: actionlimiter chathistory coordobf",
     "§b/pp help <command> §7- its options",
     "§7also /<command> or !<command> without pp",
 ];
@@ -1052,47 +1159,52 @@ pub fn remember_trapdoors(inner: &mut Inner) {
     }
 }
 
-/// The connected person's `/pp` commands and overlay, while they drive the
-/// bot. Commands are answered at every call, the overlay only when
-/// `redraw`.
+/// The connected people's `/pp` commands and the pilot's overlay. Commands
+/// are answered at every call, the overlay only when `redraw`.
 pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
     let Some(handle) = &state.attach else {
         return;
     };
+    crate::guest::watch(state, inner);
     let info = handle.attached();
-    let Some(a) = info.as_ref().filter(|a| a.phase == AttachPhase::Human) else {
-        if info.is_none() {
-            inner.overlay.clear();
-            inner.confirm = None;
-        }
-        return;
-    };
-    if inner.overlay.attach_since != Some(a.since) {
+    let human = info.as_ref().filter(|a| a.phase == AttachPhase::Human);
+    if info.is_none() {
+        inner.overlay.clear();
+        inner.confirm = None;
+    }
+    if let Some(a) = human
+        && inner.overlay.attach_since != Some(a.since)
+    {
         inner.overlay.new_pilot(a.since);
         // the last pilot's half-said reset isn't this one's
         inner.confirm = None;
         claim_owner(state, inner, a.uuid);
         handle.notice("§b[pp] §7/pp help");
     }
-    for command in handle.take_commands() {
-        if parse(&command) == Command::Leave {
-            handle.detach();
-            return;
+    for c in handle.take_app_commands() {
+        if parse(&c.text) == Command::Leave {
+            if c.spectator {
+                handle.detach_spectator(c.uuid);
+            } else {
+                handle.detach();
+            }
+            continue;
         }
         let who = Who {
-            uuid: Some(a.uuid),
+            uuid: Some(c.uuid),
             owner: crate::owner::is_owner(
                 &inner.station,
                 &state.cfg(),
                 &inner.attach_allow,
-                a.uuid,
+                c.uuid,
             ),
+            spectator: c.spectator,
         };
-        for line in answer(bot, state, inner, &command, who) {
+        for line in answer(bot, state, inner, &c.text, who) {
             handle.notice(line);
         }
     }
-    if !redraw {
+    if !redraw || human.is_none() {
         return;
     }
     let marks = marks(bot, state, inner);
@@ -1111,7 +1223,11 @@ fn claim_owner(state: &State, inner: &mut Inner, pilot: Uuid) {
     let mut next = inner.station.clone();
     next.owners = Some(owners);
     match crate::admin::commit(state, inner, next) {
-        Ok(()) => println!("owner stored: {pilot}"),
+        Ok(()) => {
+            println!("owner stored: {pilot}");
+            let cfg = state.cfg();
+            crate::guest::sync(state, inner, Some(&cfg), &cfg);
+        }
         Err(e) => eprintln!("can't store the owner: {e}"),
     }
 }
@@ -1378,6 +1494,11 @@ fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<
         who.sort();
         crate::settings::show(&serde_json::json!(who))
     });
+    let watch = inner.station.spectator_allow.is_some().then(|| {
+        let mut who: Vec<String> = inner.spectator_allow.iter().map(Uuid::to_string).collect();
+        who.sort();
+        crate::settings::show(&serde_json::json!(who))
+    });
     let mut lines: Vec<String> = list
         .iter()
         .take(LIST_LINES)
@@ -1393,6 +1514,11 @@ fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<
                 && let Some(allow) = &allow
             {
                 return format!("§7attach.allow §f{allow} §8/pp whitelist");
+            }
+            if e.path == "attach.spectator_allow"
+                && let Some(watch) = &watch
+            {
+                return format!("§7attach.spectator_allow §f{watch} §8/pp spectator whitelist");
             }
             if e.group {
                 return format!("§b{} §7({}) /pp settings {}", e.path, e.value, e.path);
@@ -1492,6 +1618,9 @@ fn list_edit_lines(
 /// The answer to one `/pp` command, as chat lines.
 /// The refusal, if only an owner may say `command` and `who` is no owner.
 fn gate(command: &Command, who: Who) -> Option<Vec<String>> {
+    if who.spectator && !who.owner && !command.spectator_ok() {
+        return Some(crate::ops::spectators_read_only());
+    }
     (command.owner_only() && !who.owner).then(crate::ops::owners_only)
 }
 
@@ -1742,6 +1871,13 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
         C::Rotate(r) => crate::ops::rotate(bot, r),
         C::RespawnNow => crate::ops::respawn(bot),
         C::Kick(player) => crate::ops::kick(state, player.as_deref()),
+        C::Swap { force } => crate::guest::swap(state, inner, who, force),
+        C::Spectate => crate::guest::spectate(state, inner, who),
+        C::Playercam(on) => crate::guest::playercam(state, inner, on),
+        C::Spectator(args) => crate::guest::spectator(bot, state, inner, who, &args),
+        C::ActionLimiter(args) => crate::guest::limiter(bot, state, inner, &args),
+        C::ChatHistory(args) => crate::guest::history(state, inner, &args),
+        C::CoordObf(args) => crate::guest::coord_obf(state, inner, &args),
         C::Tablist(page) => crate::ops::tablist(bot, page),
         C::Inventory(op) => crate::ops::inventory(bot, state, op),
         C::Settings(group) => settings_lines(state, inner, &group, who.owner),
@@ -1775,7 +1911,10 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
         C::Usage(usage) => vec![format!("§b[pp] §cuse §b/pp {usage}")],
         C::Leave => {
             if let Some(handle) = &state.attach {
-                handle.detach();
+                match who.uuid {
+                    Some(u) if who.spectator => handle.detach_spectator(u),
+                    _ => handle.detach(),
+                };
             }
             Vec::new()
         }
@@ -1869,8 +2008,7 @@ mod tests {
         assert_eq!(parse("pp pulls"), Command::Pulls);
         assert_eq!(parse("pp leave"), Command::Leave);
         assert_eq!(parse("pp fly"), Command::Unknown("fly".into()));
-        // spectating and handing over aren't offered here
-        assert_eq!(parse("pp detach"), Command::Unknown("detach".into()));
+        assert_eq!(parse("pp detach"), Command::Spectate);
         assert_eq!(parse("pp control"), Command::Unknown("control".into()));
         assert!(HELP.iter().all(|l| l.len() < 60), "one short line each");
     }
@@ -2644,6 +2782,7 @@ mod list_tests {
         Who {
             uuid: Some(Uuid::from_u128(1)),
             owner,
+            spectator: false,
         }
     }
 
@@ -2692,6 +2831,161 @@ mod list_tests {
             assert!(!c.owner_only(), "{said}");
             assert!(gate(&c, who(false)).is_none(), "{said}");
         }
+    }
+
+    fn watcher(owner: bool) -> Who {
+        Who {
+            uuid: Some(Uuid::from_u128(2)),
+            owner,
+            spectator: true,
+        }
+    }
+
+    #[test]
+    fn the_spectator_commands_parse() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse("pp swap"), Command::Swap { force: false });
+        assert_eq!(parse("swap FORCE"), Command::Swap { force: true });
+        assert!(matches!(parse("pp swap now"), Command::Usage(_)));
+        assert_eq!(parse("pp spectate"), Command::Spectate);
+        assert_eq!(parse("pp detach"), Command::Spectate);
+        assert!(matches!(parse("pp spectate now"), Command::Usage(_)));
+        assert_eq!(parse("pp playercam"), Command::Playercam(None));
+        assert_eq!(parse("pp playercam off"), Command::Playercam(Some(false)));
+        assert!(matches!(parse("pp playercam maybe"), Command::Usage(_)));
+        assert_eq!(parse("pp spec"), Command::Spectator(a(&[])));
+        assert_eq!(
+            parse("pp spectator whitelist add Steve"),
+            Command::Spectator(a(&["whitelist", "add", "Steve"]))
+        );
+        assert_eq!(
+            parse("pp al movement off"),
+            Command::ActionLimiter(a(&["movement", "off"]))
+        );
+        assert_eq!(
+            parse("pp actionlimiter items add TNT"),
+            Command::ActionLimiter(a(&["items", "add", "TNT"]))
+        );
+        assert_eq!(parse("pp chathistory on"), Command::ChatHistory(a(&["on"])));
+        assert_eq!(
+            parse("pp coordobf constant 160 -320"),
+            Command::CoordObf(a(&["constant", "160", "-320"]))
+        );
+        for name in [
+            "swap",
+            "spectate",
+            "detach",
+            "playercam",
+            "spectator",
+            "actionlimiter",
+            "chathistory",
+            "coordobf",
+        ] {
+            assert!(is_command(name), "{name}");
+            assert!(NAMES.contains(&name), "{name}");
+        }
+        for name in [
+            "swap",
+            "playercam",
+            "spectator",
+            "actionlimiter",
+            "chathistory",
+            "coordobf",
+        ] {
+            assert!(
+                help_for(name).is_some_and(|h| h.iter().all(|l| l.len() < 80)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_new_owner_commands_refuse_a_pilot() {
+        for said in [
+            "pp actionlimiter",
+            "pp al on",
+            "pp chathistory",
+            "pp coordobf random",
+        ] {
+            let c = parse(said);
+            assert!(c.owner_only(), "{said}");
+            assert!(
+                gate(&c, who(false)).unwrap_or_else(|| panic!("{said}"))[0]
+                    .contains("only an owner")
+            );
+            assert!(gate(&c, who(true)).is_none(), "{said}");
+        }
+        // a pilot swaps, flips the camera and looks at the spectators
+        for said in [
+            "pp swap",
+            "pp spectate",
+            "pp playercam",
+            "pp spectator",
+            "pp spectator list",
+        ] {
+            assert!(gate(&parse(said), who(false)).is_none(), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_spectator_looks_and_an_owner_spectator_does_everything() {
+        for said in [
+            "pp status",
+            "pp chambers",
+            "pp pulls",
+            "pp vr list",
+            "pp tablist",
+            "pp inv",
+            "pp help",
+            "pp help swap",
+            "pp settings",
+            "pp settings supplies",
+            "pp get reach",
+            "pp swap",
+            "pp swap force",
+            "pp spectate",
+            "pp spectator",
+            "pp spectator list",
+            "pp leave",
+            "pp nonsense",
+        ] {
+            assert!(gate(&parse(said), watcher(false)).is_none(), "{said}");
+        }
+        for said in [
+            "pp set reach 3",
+            "pp esp",
+            "pp say hi",
+            "pp kick",
+            "pp home",
+            "pp reset",
+            "pp inv hold 2",
+            "pp rotate 1 2",
+            "pp reconnect",
+            "pp playercam",
+            "pp spectator on",
+            "pp spectator kick Steve",
+            "pp whitelist add x",
+            "pp friend add x",
+            "pp actionlimiter",
+            "pp coordobf off",
+            "pp owner add x",
+            "pp killaura on",
+        ] {
+            let refused = gate(&parse(said), watcher(false)).unwrap_or_else(|| panic!("{said}"));
+            assert!(refused[0].contains("only look"), "{said}");
+            assert!(gate(&parse(said), watcher(true)).is_none(), "{said}");
+        }
+        // an owner who watches is an owner
+        for said in [
+            "pp set reach 3",
+            "pp actionlimiter on",
+            "pp say hi",
+            "pp playercam",
+        ] {
+            assert!(gate(&parse(said), watcher(true)).is_none(), "{said}");
+        }
+        // and the owner-only ones stay owners', whoever says them
+        assert!(gate(&parse("pp say hi"), who(false)).is_some());
     }
 
     #[test]

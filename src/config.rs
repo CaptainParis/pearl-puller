@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::{
     autolog::AutoDisconnect,
     chat::ChatConfig,
+    guest::{ActionLimiter, ChatHistory, CoordObfConfig, Spectators},
     idle::{AntiAfk, AutoKill, AutoLook, TotemOptions},
     life::{AutoReconnect, AutoRespawn},
     supplies::SuppliesConfig,
@@ -110,6 +111,14 @@ pub struct Config {
     pub tasks: Vec<Task>,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
+    /// Who may watch the bot through the attach (see [`crate::guest`]).
+    pub spectators: Spectators,
+    /// What a pilot who isn't an owner may do. Owners are never limited.
+    pub action_limiter: ActionLimiter,
+    /// Chat sent to a client that joins.
+    pub chat_history: ChatHistory,
+    /// Experimental: shift the coordinates a client sees.
+    pub coord_obf: CoordObfConfig,
     /// The view distance the bot asks the server for, in chunks (2 to 32).
     /// Small by default: the bot only needs the chunks around its chambers,
     /// and every chunk it is sent costs memory and CPU.
@@ -175,6 +184,13 @@ pub struct AttachConfig {
     /// account. Empty lets nobody in.
     #[serde(default)]
     pub allow: Vec<Uuid>,
+    /// Who may only watch (the pilots may too). `/pp spectator whitelist`
+    /// changes it while the bot runs.
+    #[serde(default)]
+    pub spectator_allow: Vec<Uuid>,
+    /// Spectators at once (1 to 16). Read at startup.
+    #[serde(default = "default_max_spectators")]
+    pub max_spectators: usize,
     #[serde(default)]
     pub allow_public_bind: bool,
     /// Command names the attached player may type without `/pp`: `/status`
@@ -192,6 +208,10 @@ pub struct AttachConfig {
     /// What a client's server list shows for the listener.
     #[serde(default)]
     pub server_list: crate::server_list::ServerListConfig,
+}
+
+fn default_max_spectators() -> usize {
+    4
 }
 
 fn default_commands() -> Vec<String> {
@@ -257,6 +277,8 @@ impl AttachConfig {
         AttachPlugin::new(self.bind)
             .client_auth(self.client_auth)
             .allow(self.allow.iter().copied())
+            .spectator_allow(self.spectator_allow.iter().copied())
+            .max_spectators(self.max_spectators)
             .allow_public_bind(self.allow_public_bind)
             .refresh(refresh)
     }
@@ -355,6 +377,10 @@ impl Default for Config {
             notify: Notify::default(),
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
+            spectators: Spectators::default(),
+            action_limiter: ActionLimiter::default(),
+            chat_history: ChatHistory::default(),
+            coord_obf: CoordObfConfig::default(),
             visual_range: VisualRange::default(),
             auto_disconnect: AutoDisconnect::default(),
             friends: Vec::new(),
@@ -588,11 +614,20 @@ impl Config {
                 .check(icon_file)
                 .map_err(|e| eyre::eyre!(e))?;
             attach.check_commands().map_err(|e| eyre::eyre!(e))?;
+            if !(1..=crate::guest::MAX_SPECTATORS).contains(&attach.max_spectators) {
+                eyre::bail!(
+                    "attach.max_spectators must be 1 to {}",
+                    crate::guest::MAX_SPECTATORS
+                );
+            }
             if matches!(attach.refresh, RefreshMode::On) && config.view_distance <= 2 {
                 eyre::bail!("attach.refresh = \"on\" requires view_distance > 2");
             }
         }
         config.chat.check().map_err(|e| eyre::eyre!(e))?;
+        config.action_limiter.check().map_err(|e| eyre::eyre!(e))?;
+        config.chat_history.check().map_err(|e| eyre::eyre!(e))?;
+        config.coord_obf.check().map_err(|e| eyre::eyre!(e))?;
         config
             .visual_range
             .check(MAX_SECONDS)

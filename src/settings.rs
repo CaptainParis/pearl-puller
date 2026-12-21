@@ -59,6 +59,15 @@ pub const WEBHOOKS: &str = "webhooks";
 /// Secrets an owner may set (and never sees again).
 const OWNER_SECRET: &[&str] = &["account", "api.admin_password", "api.peer_password"];
 const LOGIN: &[&str] = &["view_distance"];
+/// Live settings only an owner may change.
+const OWNER_ONLY: &[&str] = &[
+    "action_limiter",
+    "chat_history",
+    "coord_obf",
+    "spectators.enabled",
+];
+/// Never said in chat: spectators read what the bot says.
+const HIDDEN: &[&str] = &["coord_obf", "coord_obf.offset_x", "coord_obf.offset_z"];
 
 fn under(path: &str, rule: &str) -> bool {
     path == rule || path.strip_prefix(rule).is_some_and(|r| r.starts_with('.'))
@@ -268,6 +277,8 @@ fn attach_stub() -> Value {
         "bind": null,
         "client_auth": "online",
         "allow": [],
+        "spectator_allow": [],
+        "max_spectators": 4,
         "allow_public_bind": false,
         "commands": defaults.0,
         "chat_prefix": defaults.1,
@@ -479,7 +490,9 @@ fn mask(v: &Value) -> &'static str {
 }
 
 fn shown(path: &str, v: &Value) -> String {
-    if kind_of(path, false) == Kind::Secret {
+    if HIDDEN.contains(&path) {
+        "hidden".to_owned()
+    } else if kind_of(path, false) == Kind::Secret {
         mask(v).to_owned()
     } else {
         show(v)
@@ -524,6 +537,9 @@ fn blocked(path: &str, unset: bool, owner: bool) -> Option<String> {
             return match path {
                 "home" => Some("home is set with /pp home".to_owned()),
                 "attach.allow" => Some("attach.allow is set with /pp whitelist".to_owned()),
+                "attach.spectator_allow" => {
+                    Some("attach.spectator_allow is set with /pp spectator whitelist".to_owned())
+                }
                 "chambers_file" => Some("chambers_file can only be set in config.json".to_owned()),
                 _ if owner => mixed(path).then(|| {
                     format!("{path} is a group of different settings: set them one by one")
@@ -532,6 +548,9 @@ fn blocked(path: &str, unset: bool, owner: bool) -> Option<String> {
             };
         }
         _ => {}
+    }
+    if !owner && OWNER_ONLY.iter().any(|r| under(path, r)) {
+        return Some(format!("{path} can only be changed by an owner"));
     }
     mixed(path).then(|| format!("{path} is a group of different settings: set them one by one"))
 }
@@ -831,6 +850,7 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
         handle.set_app_commands(attach.app_commands());
         handle.set_chat_prefix(Some(attach.chat_prefix.clone()));
     }
+    crate::guest::sync(state, inner, Some(&*old), &live);
     state.cfg.set(live);
 }
 

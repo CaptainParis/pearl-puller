@@ -45,6 +45,7 @@ pub enum Kind {
     ChamberForgotten,
     Attached,
     Detached,
+    Spectator,
     PlayerEntered,
     PlayerLeft,
     AutoDisconnect,
@@ -61,7 +62,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 21] = [
         Kind::Connected,
         Kind::Disconnected,
         Kind::PullQueued,
@@ -71,6 +72,7 @@ impl Kind {
         Kind::ChamberForgotten,
         Kind::Attached,
         Kind::Detached,
+        Kind::Spectator,
         Kind::PlayerEntered,
         Kind::PlayerLeft,
         Kind::AutoDisconnect,
@@ -291,6 +293,12 @@ pub enum Event {
         uuid: Uuid,
     },
     Detached,
+    /// A client started or stopped watching the bot.
+    Spectator {
+        player: String,
+        uuid: Uuid,
+        joined: bool,
+    },
     PlayerEntered {
         player: String,
         uuid: Uuid,
@@ -358,6 +366,7 @@ impl Event {
             Self::ChamberForgotten { .. } => Kind::ChamberForgotten,
             Self::Attached { .. } => Kind::Attached,
             Self::Detached => Kind::Detached,
+            Self::Spectator { .. } => Kind::Spectator,
             Self::PlayerEntered { .. } => Kind::PlayerEntered,
             Self::PlayerLeft { .. } => Kind::PlayerLeft,
             Self::AutoDisconnect { .. } => Kind::AutoDisconnect,
@@ -477,6 +486,15 @@ impl fmt::Display for Text<'_> {
             }
             Event::Attached { player, .. } => write!(f, "{player} attached to the bot"),
             Event::Detached => write!(f, "the attached client left"),
+            Event::Spectator { player, joined, .. } => write!(
+                f,
+                "{player} {} the bot",
+                if *joined {
+                    "is watching"
+                } else {
+                    "stopped watching"
+                }
+            ),
             Event::PlayerEntered {
                 player, position, ..
             } => write!(f, "{player} entered visual range{}", at(position)),
@@ -768,6 +786,33 @@ mod tests {
         assert!(v.get("trapdoor").is_none());
         let d = e.body(Format::Discord, 0, false);
         assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
+    }
+
+    #[test]
+    fn a_spectator_event_names_who_came_or_went() {
+        let e = Event::Spectator {
+            player: "Notch".into(),
+            uuid: Uuid::from_u128(1),
+            joined: true,
+        };
+        assert_eq!(e.kind(), Kind::Spectator);
+        let v = e.body(Format::Json, 5, false);
+        assert_eq!(v["event"], "spectator");
+        assert_eq!(
+            (v["player"].as_str(), v["joined"].as_bool()),
+            (Some("Notch"), Some(true))
+        );
+        assert_eq!(Kind::parse("spectator"), Some(Kind::Spectator));
+        let gone = Event::Spectator {
+            player: "Notch".into(),
+            uuid: Uuid::from_u128(1),
+            joined: false,
+        };
+        let d = gone.body(Format::Discord, 0, false);
+        assert!(
+            d["content"].as_str().unwrap().contains("stopped watching"),
+            "{d}"
+        );
     }
 
     #[test]
