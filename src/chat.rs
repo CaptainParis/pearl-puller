@@ -185,7 +185,7 @@ impl Default for Commands {
         let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect();
         Self {
             pull: words(&["pull", "load", "pearl", "tp", "teleport", "warp", "home"]),
-            label: words(&["label", "name", "set"]),
+            label: words(&["base", "label", "name", "set"]),
             forget: words(&["forget"]),
         }
     }

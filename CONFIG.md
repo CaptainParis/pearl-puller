@@ -57,7 +57,7 @@ A JSON file, every field optional:
     },
     "commands": {
       "pull": ["pull", "load", "pearl", "tp", "teleport", "warp", "home"],
-      "label": ["label", "name", "set"],
+      "label": ["base", "label", "name", "set"],
       "forget": ["forget"]
     },
     "messages": {

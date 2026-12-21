@@ -836,6 +836,10 @@ mod tests {
         );
         assert_eq!(parse("label", &Commands::default(), true), None);
         assert_eq!(
+            parse("base hogwarts", &Commands::default(), true),
+            Some(Command::Label("hogwarts".into()))
+        );
+        assert_eq!(
             parse("forget", &Commands::default(), true),
             Some(Command::Forget(None))
         );

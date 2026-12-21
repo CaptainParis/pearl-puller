@@ -15,15 +15,15 @@ Whisper the bot (`/msg`):
 
 - `pull` pulls your nearest chamber (`load`, `pearl`, `tp`, `teleport`, `warp` and `home`
   work too). The bot whispers `on my way, 2 pearls left` (or `on my way (base), 2 pearls left`).
-- `pull <label>` pulls your nearest chamber with that label. A word that names none of
+- `pull <base>` pulls your nearest chamber with that base name. A word that names none of
   your chambers pulls the nearest one (see `chat.unknown_label`).
-- `label <name>` names your newest chamber (`name` and `set` work too). A name is 1 to 32
+- `base <name>` names your newest chamber (`label`, `name` and `set` work too). A name is 1 to 32
   letters, digits, `-` or `_`.
-- `forget [label]` drops your nearest chamber (with that label).
+- `forget [base]` drops your nearest chamber (with that base name).
 
 Commands work only on your own chambers in the world the bot is in. Public chat commands
 are off by default, because nickname plugins can make anyone look like anyone there; see
-[Chat](CONFIG.md#chat) to turn them on. In public chat only `pull <label>` and `pull <base name>`
+[Chat](CONFIG.md#chat) to turn them on. In public chat only `pull <base>` and the bot's base name
 work; a bare `pull` there is ignored. With a base name set (say `hogwarts`),
 `load hogwarts` pulls your nearest chamber at that bot, no label needed.
 
