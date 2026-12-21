@@ -1885,15 +1885,7 @@ fn on_tick(bot: &Client, state: &State) {
     if let Some(save) = save {
         // the write syncs to disk: not on the event task
         let inner = state.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = save.write();
-            let mut inner = inner.lock();
-            inner.saving = false;
-            if let Err(e) = result {
-                eprintln!("couldn't save chambers: {e}");
-                inner.registry.mark_dirty();
-            }
-        });
+        tokio::task::spawn_blocking(move || run_save(&inner, || save.write()));
     }
 }
 
@@ -2857,6 +2849,38 @@ fn start_api(bot: &Client, state: &State) {
                 wait = (wait * 2).min(Duration::from_secs(60));
             }
         });
+    }
+}
+
+/// Ends a chambers write: clears `saving` and, unless the write finished,
+/// marks the chambers dirty again, even if the write panicked.
+struct SaveGuard<'a> {
+    inner: &'a Mutex<Inner>,
+    done: bool,
+}
+
+impl Drop for SaveGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.saving = false;
+        if !self.done {
+            inner.registry.mark_dirty();
+        }
+    }
+}
+
+/// Run a chambers write; true if it worked.
+fn run_save(inner: &Mutex<Inner>, write: impl FnOnce() -> std::io::Result<()>) -> bool {
+    let mut guard = SaveGuard { inner, done: false };
+    match write() {
+        Ok(()) => {
+            guard.done = true;
+            true
+        }
+        Err(e) => {
+            eprintln!("couldn't save chambers: {e}");
+            false
+        }
     }
 }
 

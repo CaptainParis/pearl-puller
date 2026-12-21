@@ -1650,3 +1650,21 @@ fn a_microsoft_account_is_not_in_the_logs() {
     };
     assert_eq!(account_label(&offline), "Bot");
 }
+
+#[test]
+fn a_panicking_save_still_ends_the_write() {
+    let inner = Mutex::new(Inner::default());
+    inner.lock().saving = true;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_save(&inner, || panic!("disk"))
+    }));
+    assert!(r.is_err());
+    assert!(!inner.lock().saving);
+    assert!(inner.lock().registry.take_save().unwrap().is_some(), "dirty again");
+    inner.lock().saving = true;
+    assert!(run_save(&inner, || Ok(())));
+    assert!(!inner.lock().saving);
+    inner.lock().saving = true;
+    assert!(!run_save(&inner, || Err(std::io::Error::other("x"))));
+    assert!(!inner.lock().saving);
+}
