@@ -4,7 +4,11 @@ Config file and chat settings for [pearl_puller](README.md).
 
 ## Config file
 
-A JSON file, every field optional:
+A JSON file, every field optional. The bot reads it again a few seconds after it changes,
+no restart needed: `server`, `account`, `auth`, `auth_cache`, `api`, `chambers_file` and
+`attach` (except `attach.commands`, `attach.chat_prefix` and `attach.allow`) keep their running
+values until a restart, and the log says so. A file that doesn't parse is ignored (the log
+says why) and the old config stays. Settings changed in game (`/pp set`) still win over it.
 
 ```json
 {
@@ -212,7 +216,7 @@ A JSON file, every field optional:
 
   Before leaving it saves the chambers, tells the attached player, logs a line and sends
   the webhook event `auto_disconnect` (reason and message, never coordinates). `reconnect`
-  is `"never"` (stay offline until the bot is restarted) or the seconds to wait before
+  is `"never"` (stay offline until `POST /connect` or a restart) or the seconds to wait before
   rejoining (1 to 86400, default 300). An autolog that follows another within an hour
   of being back online doubles the wait each time (up to 6 hours, or the set wait if
   longer); an hour online without one starts it over. Shortcut: `/pp autolog` (`ad`).

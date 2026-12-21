@@ -364,7 +364,10 @@ mod tests {
             saturation: 5.0,
         });
         assert!(relevant(&health, Want::default()));
-        assert!(relevant(&game_event(EventType::StopRaining), Want::default()));
+        assert!(relevant(
+            &game_event(EventType::StopRaining),
+            Want::default()
+        ));
         assert!(!relevant(&rain(), Want::default()));
     }
 

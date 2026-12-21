@@ -627,7 +627,7 @@ pub fn set(
     path: &str,
     text: &str,
 ) -> Result<(String, String, Kind), String> {
-    let change = plan_set(&state.base, &inner.station.settings, path, text)?;
+    let change = plan_set(&state.base(), &inner.station.settings, path, text)?;
     let (path, shown, kind) = (change.path.clone(), change.shown.clone(), change.kind);
     commit(state, inner, change).map_err(str::to_owned)?;
     println!("setting {path} = {shown}");
@@ -636,7 +636,7 @@ pub fn set(
 
 /// Set a setting to a JSON value.
 pub fn set_value(state: &State, inner: &mut Inner, path: &str, value: Value) -> Result<(), String> {
-    let change = plan_value(&state.base, &inner.station.settings, path, value)?;
+    let change = plan_value(&state.base(), &inner.station.settings, path, value)?;
     commit(state, inner, change).map_err(str::to_owned)
 }
 
@@ -646,7 +646,7 @@ pub fn unset(
     inner: &mut Inner,
     path: &str,
 ) -> Result<(String, Option<Kind>), String> {
-    let Some(change) = plan_unset(&state.base, &inner.station.settings, path)? else {
+    let Some(change) = plan_unset(&state.base(), &inner.station.settings, path)? else {
         return Ok((resolve(path)?, None));
     };
     let (path, kind) = (change.path.clone(), change.kind);
@@ -1335,7 +1335,7 @@ mod tests {
         let cfg = check(&b, &Map::new()).unwrap();
         let state = State {
             cfg: crate::config::Live::new(cfg),
-            base: Arc::new(b),
+            base: Arc::new(parking_lot::RwLock::new(Arc::new(b))),
             ..Default::default()
         };
         (state, Inner::default(), dir)

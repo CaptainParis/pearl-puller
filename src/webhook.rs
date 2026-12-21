@@ -321,8 +321,9 @@ type Hook = (WebhookConfig, mpsc::Sender<(Event, u64)>);
 /// The senders, one per configured URL. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Webhooks {
-    // shared: the bot's state is cloned for every event it handles
-    hooks: std::sync::Arc<[Hook]>,
+    // shared: the bot's state is cloned for every event it handles; swapped
+    // whole when config.json changes
+    hooks: std::sync::Arc<parking_lot::RwLock<std::sync::Arc<[Hook]>>>,
 }
 
 impl Webhooks {
@@ -330,8 +331,20 @@ impl Webhooks {
     /// are no URLs: then nothing is started, and no HTTP client (with its
     /// TLS root certificates) is built at all.
     pub fn start(configs: &[WebhookConfig]) -> Self {
+        let hooks = Self::default();
+        hooks.reload(configs);
+        hooks
+    }
+
+    /// Use `configs` from now on. The old senders are dropped, so their
+    /// tasks end once they have sent what they hold.
+    pub fn reload(&self, configs: &[WebhookConfig]) {
+        *self.hooks.write() = Self::spawn(configs);
+    }
+
+    fn spawn(configs: &[WebhookConfig]) -> std::sync::Arc<[Hook]> {
         if configs.is_empty() {
-            return Self::default();
+            return std::sync::Arc::new([]);
         }
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
@@ -347,9 +360,7 @@ impl Webhooks {
                 (cfg.clone(), tx)
             })
             .collect::<Vec<_>>();
-        Self {
-            hooks: hooks.into(),
-        }
+        hooks.into()
     }
 
     /// Queue `event` for every webhook that wants it. Never blocks.
@@ -357,7 +368,8 @@ impl Webhooks {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        for (i, (cfg, tx)) in self.hooks.iter().enumerate() {
+        let hooks = self.hooks.read().clone();
+        for (i, (cfg, tx)) in hooks.iter().enumerate() {
             if cfg.wants(event.kind()) && tx.try_send((event.clone(), time)).is_err() {
                 println!(
                     "webhook {i}: queue full, dropped a {:?} event",
@@ -651,7 +663,7 @@ mod tests {
     #[test]
     fn no_webhooks_start_nothing() {
         let hooks = Webhooks::start(&[]);
-        assert!(hooks.hooks.is_empty());
+        assert!(hooks.hooks.read().is_empty());
         hooks.send(Event::Detached);
     }
 

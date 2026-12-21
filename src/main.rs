@@ -18,6 +18,7 @@ mod packets;
 mod pilot;
 mod pull;
 mod registry;
+mod reload;
 mod request;
 mod server_list;
 mod settings;
@@ -579,13 +580,17 @@ impl Inner {
     }
 }
 
+/// The config file given on the command line, watched for changes.
+static CONFIG_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[derive(Clone, Component, Default)]
 struct State {
     /// The running config: settings commands swap it (see [`settings`]).
     /// Read it with `cfg()`; don't keep it across an await.
     cfg: config::Live,
     /// config.json and the settings at startup, to check changes against.
-    base: Arc<settings::Base>,
+    /// Swapped when config.json changes; read it with `base()`.
+    base: Arc<parking_lot::RwLock<Arc<settings::Base>>>,
     inner: Arc<Mutex<Inner>>,
     server: Arc<Mutex<pull::ServerView>>,
     /// The attach listener, if `attach` is configured.
@@ -612,6 +617,10 @@ impl State {
     /// The config now: a cheap handle, no lock held.
     fn cfg(&self) -> Arc<Config> {
         self.cfg.get()
+    }
+
+    fn base(&self) -> Arc<settings::Base> {
+        self.base.read().clone()
     }
 }
 
@@ -704,6 +713,9 @@ async fn main() -> AppExit {
         eprintln!("usage: pearl_puller [config.json] [--check | --login]");
         std::process::exit(2);
     };
+    if let Some(path) = &args.config {
+        let _ = CONFIG_PATH.set(path.clone());
+    }
     let file_cfg = Config::load(args.config.as_deref()).unwrap_or_else(|e| {
         eprintln!("bad config: {e}");
         std::process::exit(1);
@@ -837,7 +849,7 @@ async fn main() -> AppExit {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         hooks: Webhooks::start(&cfg.webhooks),
         cfg: config::Live::new(cfg),
-        base,
+        base: Arc::new(parking_lot::RwLock::new(base)),
         inner: Arc::new(Mutex::new(inner)),
         server: view,
         hands: Default::default(),
@@ -951,6 +963,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             start_packets(&bot, &state);
             start_api(&bot, &state);
             start_shutdown(&bot, &state);
+            if let Some(path) = CONFIG_PATH.get() {
+                reload::start(state.clone(), path.into());
+            }
             apply_view_distance(&bot, state.cfg().view_distance);
         }
         Event::Login => {

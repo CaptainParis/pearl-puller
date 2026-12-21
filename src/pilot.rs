@@ -867,7 +867,7 @@ const LIST_LINES: usize = 24;
 fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
     use crate::settings::{Kind, entries, groups, tree};
     let over = &inner.station.settings;
-    let tree = tree(&state.base, over, &state.cfg());
+    let tree = tree(&state.base(), over, &state.cfg());
     if path.trim().is_empty() {
         let list: Vec<String> = groups(&tree)
             .iter()
@@ -879,7 +879,7 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
             "§7* is changed from config.json".to_owned(),
         ];
     }
-    let list = match entries(&tree, over, &state.base.boot, path) {
+    let list = match entries(&tree, over, &state.base().boot, path) {
         Ok(l) => l,
         Err(e) => return vec![format!("§b[pp] §c{e}")],
     };
@@ -1155,9 +1155,9 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
         C::Unset(path) => match crate::settings::unset(state, inner, &path) {
             Ok((path, Some(kind))) => {
                 let now = crate::settings::entries(
-                    &crate::settings::tree(&state.base, &inner.station.settings, &state.cfg()),
+                    &crate::settings::tree(&state.base(), &inner.station.settings, &state.cfg()),
                     &inner.station.settings,
-                    &state.base.boot,
+                    &state.base().boot,
                     &path,
                 );
                 let value = now

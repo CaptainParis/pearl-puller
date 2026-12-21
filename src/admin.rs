@@ -103,7 +103,7 @@ pub fn setup(
     }
     let home = here(bot)?;
     let change = crate::settings::plan_value(
-        &state.base,
+        &state.base(),
         &inner.station.settings,
         "base_name",
         serde_json::Value::String(name),
