@@ -1653,10 +1653,13 @@ fn a_microsoft_account_is_not_in_the_logs() {
 
 #[test]
 fn a_panicking_save_still_ends_the_write() {
-    let inner = Mutex::new(Inner::default());
-    inner.lock().saving = true;
+    let inner = Arc::new(Mutex::new(Inner::default()));
+    let guard = |inner: &Arc<Mutex<Inner>>| {
+        inner.lock().saving = true;
+        SaveGuard::new(inner.clone())
+    };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_save(&inner, || panic!("disk"))
+        run_save(guard(&inner), || panic!("disk"))
     }));
     assert!(r.is_err());
     assert!(!inner.lock().saving);
@@ -1664,12 +1667,27 @@ fn a_panicking_save_still_ends_the_write() {
         inner.lock().registry.take_save().unwrap().is_some(),
         "dirty again"
     );
-    inner.lock().saving = true;
-    assert!(run_save(&inner, || Ok(())));
+    assert!(run_save(guard(&inner), || Ok(())));
     assert!(!inner.lock().saving);
-    inner.lock().saving = true;
-    assert!(!run_save(&inner, || Err(std::io::Error::other("x"))));
+    assert!(!run_save(guard(&inner), || Err(std::io::Error::other("x"))));
     assert!(!inner.lock().saving);
+}
+
+/// A panic between taking the save and writing it, with the state locked
+/// (as in `on_tick`), ends the write without a deadlock.
+#[test]
+fn a_panic_before_the_write_ends_the_save() {
+    let inner = Arc::new(Mutex::new(Inner::default()));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _save: Option<SaveGuard>;
+        let mut locked = inner.lock();
+        locked.saving = true;
+        _save = Some(SaveGuard::new(inner.clone()));
+        panic!("tick");
+    }));
+    assert!(r.is_err());
+    assert!(!inner.lock().saving);
+    assert!(inner.lock().registry.take_save().unwrap().is_some());
 }
 
 #[test]
@@ -1749,4 +1767,36 @@ fn only_some_settings_read_the_queue_in_the_game() {
     assert!(reads(r#"{"queue_warning": [10]}"#));
     assert!(reads(r#"{"stalk": ["Steve"]}"#));
     assert!(reads(r#"{"session_limit": {"minutes": 60}}"#));
+}
+
+#[test]
+fn needs_sign_in_is_never_retried_and_login_never_retries() {
+    use azalea::auth::AuthError;
+    let needs = eyre::Report::new(AuthError::NeedsSignIn);
+    assert_eq!(sign_in_failure(&needs), Failure::Permanent);
+    assert_eq!(sign_in_retry(&needs, false), None);
+    let busy = eyre::eyre!("HTTP 429: slow");
+    assert_eq!(sign_in_retry(&busy, false), Some(Failure::RateLimited));
+    assert_eq!(sign_in_retry(&busy, true), None);
+    assert_eq!(sign_in_retry(&needs, true), None);
+}
+
+#[tokio::test]
+async fn the_pre_start_sleeps_end_on_sigterm() {
+    assert!(!sleep_or_stop(Duration::from_millis(10)).await);
+    let sleeper = tokio::spawn(sleep_or_stop(Duration::from_secs(600)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = std::process::id().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(5), sleeper)
+        .await
+        .expect("woke up")
+        .unwrap();
+    assert!(stopped);
 }

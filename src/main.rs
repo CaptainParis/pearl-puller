@@ -753,6 +753,9 @@ async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
                 cache_file: Some(cfg.auth_cache.clone()),
                 client_id: Some(azalea::auth::sisu::JAVA_CLIENT_ID.to_owned()),
                 force_refresh: force,
+                // only `--login` may ask for a sign-in on a web page: a
+                // bot that runs by itself fails instead of waiting for one
+                non_interactive: !force,
                 ..Default::default()
             };
             Account::microsoft_with_opts(&cfg.account, opts).await?
@@ -774,6 +777,41 @@ fn sign_in_failure(e: &eyre::Report) -> Failure {
         Some(e) => e.failure(),
         None if e.to_string().contains("HTTP 429") => Failure::RateLimited,
         None => Failure::Permanent,
+    }
+}
+
+/// Whether a failed sign-in is tried again after `Some(kind)`, or ends the
+/// program (`None`). `--login` is run by a person: it never retries.
+fn sign_in_retry(e: &eyre::Report, login: bool) -> Option<Failure> {
+    match sign_in_failure(e) {
+        _ if login => None,
+        Failure::Permanent => None,
+        kind => Some(kind),
+    }
+}
+
+/// Resolves on SIGTERM or ctrl-c.
+async fn stop_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .inspect_err(|e| eprintln!("can't watch for SIGTERM: {e}"))
+        .ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            match term.as_mut() {
+                Some(t) => { t.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
+    }
+}
+
+/// Sleeps for `d`; true if SIGTERM or ctrl-c came first. Before the bot
+/// starts nothing else handles them, and as PID 1 they would be ignored.
+async fn sleep_or_stop(d: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => false,
+        _ = stop_signal() => true,
     }
 }
 
@@ -859,7 +897,9 @@ async fn main() -> AppExit {
                 "the sign-in needs Microsoft: waiting {:.1} s so the bots don't all ask at once",
                 delay.as_secs_f32()
             );
-            tokio::time::sleep(delay).await;
+            if sleep_or_stop(delay).await {
+                std::process::exit(0);
+            }
         }
     }
     let mut wait = SIGN_IN_WAIT;
@@ -868,8 +908,12 @@ async fn main() -> AppExit {
             Ok(account) => break account,
             // exiting would make systemd or the panel sign in again in seconds and keep the
             // limit going; the Microsoft sign-in is already cached, so a retry doesn't ask again
-            Err(e) => match sign_in_failure(&e) {
-                Failure::Permanent => {
+            Err(e) => match sign_in_retry(&e, args.login) {
+                None if args.login => {
+                    eprintln!("can't log in as {}: {e}", account_label(&cfg));
+                    std::process::exit(1);
+                }
+                None => {
                     eprintln!(
                         "can't log in as {}: {e}\nretrying won't help: sign in again with \
                          `--login`, or check that the account owns Minecraft",
@@ -877,7 +921,7 @@ async fn main() -> AppExit {
                     );
                     std::process::exit(1);
                 }
-                kind => {
+                Some(kind) => {
                     eprintln!(
                         "can't log in as {}: {}({e}); trying again in {} min",
                         account_label(&cfg),
@@ -888,7 +932,9 @@ async fn main() -> AppExit {
                         },
                         wait.as_secs() / 60
                     );
-                    tokio::time::sleep(wait).await;
+                    if sleep_or_stop(wait).await {
+                        std::process::exit(0);
+                    }
                     wait = (wait * 2).min(SIGN_IN_WAIT_MAX);
                 }
             },
@@ -1031,18 +1077,7 @@ const SHUTDOWN_TELL: Duration = Duration::from_secs(5);
 fn start_shutdown(bot: &Client, state: &State) {
     let (bot, state) = (bot.clone(), state.clone());
     tokio::spawn(async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .inspect_err(|e| eprintln!("can't watch for SIGTERM: {e}"))
-            .ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                match term.as_mut() {
-                    Some(t) => { t.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-        }
+        stop_signal().await;
         shutdown(bot, state, 0).await;
     });
 }
@@ -1688,6 +1723,7 @@ fn watch_tick(bot: &Client, state: &State, inner: &mut Inner) {
         inner.game_since,
         now,
         cfg.reads_queue_in_game(),
+        inner.session.had_queue(),
     ));
     let (queue, online) = match phase {
         server_list::Phase::Queue { position, .. } => (Some(position), None),
@@ -1768,6 +1804,10 @@ fn notify_pilot(state: &State, line: &str) {
 }
 
 fn on_tick(bot: &Client, state: &State) {
+    // written after the lock is let go: the API waits on it meanwhile. Declared
+    // before the lock so that, if this panics, the lock is let go before the
+    // guard takes it.
+    let mut save: Option<(registry::Save, SaveGuard)> = None;
     let mut inner = state.inner.lock();
     inner.tick += 1;
     let tick = inner.tick;
@@ -1777,9 +1817,6 @@ fn on_tick(bot: &Client, state: &State) {
     for (id, pearl_uuid) in inner.tracker.take_settled(tick) {
         settle(bot, state, &mut inner, id, pearl_uuid);
     }
-    // written after the lock is let go: the API waits on it meanwhile
-    let mut save = None;
-
     if tick.is_multiple_of(20) {
         // armed pulls and standbys that ran out in line end now, not when
         // the bot gets to them
@@ -1890,11 +1927,14 @@ fn on_tick(bot: &Client, state: &State) {
         }
         // one write at a time: a slow one isn't overtaken by the next
         if !inner.saving {
-            save = inner.registry.take_save().unwrap_or_else(|e| {
+            let taken = inner.registry.take_save().unwrap_or_else(|e| {
                 eprintln!("couldn't save chambers: {e}");
                 None
             });
-            inner.saving = save.is_some();
+            if let Some(taken) = taken {
+                inner.saving = true;
+                save = Some((taken, SaveGuard::new(state.inner.clone())));
+            }
         }
     }
 
@@ -1976,10 +2016,9 @@ fn on_tick(bot: &Client, state: &State) {
     }
 
     drop(inner);
-    if let Some(save) = save {
+    if let Some((save, guard)) = save {
         // the write syncs to disk: not on the event task
-        let inner = state.inner.clone();
-        tokio::task::spawn_blocking(move || run_save(&inner, || save.write()));
+        tokio::task::spawn_blocking(move || run_save(guard, || save.write()));
     }
 }
 
@@ -2948,12 +2987,21 @@ fn start_api(bot: &Client, state: &State) {
 
 /// Ends a chambers write: clears `saving` and, unless the write finished,
 /// marks the chambers dirty again, even if the write panicked.
-struct SaveGuard<'a> {
-    inner: &'a Mutex<Inner>,
+///
+/// Made as soon as `saving` is set, and owning the state, so nothing between
+/// that and the write can leave `saving` set.
+struct SaveGuard {
+    inner: Arc<Mutex<Inner>>,
     done: bool,
 }
 
-impl Drop for SaveGuard<'_> {
+impl SaveGuard {
+    fn new(inner: Arc<Mutex<Inner>>) -> Self {
+        Self { inner, done: false }
+    }
+}
+
+impl Drop for SaveGuard {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
         inner.saving = false;
@@ -2964,8 +3012,7 @@ impl Drop for SaveGuard<'_> {
 }
 
 /// Run a chambers write; true if it worked.
-fn run_save(inner: &Mutex<Inner>, write: impl FnOnce() -> std::io::Result<()>) -> bool {
-    let mut guard = SaveGuard { inner, done: false };
+fn run_save(mut guard: SaveGuard, write: impl FnOnce() -> std::io::Result<()>) -> bool {
     match write() {
         Ok(()) => {
             guard.done = true;

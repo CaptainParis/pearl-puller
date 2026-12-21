@@ -143,12 +143,18 @@ pub const TEXTS_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Whether the queue texts are held back: the bot has been in the game
 /// (online, in no queue) since `in_game_since` for [`TEXTS_GRACE`], and
 /// nothing configured (`needed_in_game`) reads the queue in the game.
+///
+/// Never on a server that has queued the bot (`queued_before`): there a
+/// queue may come back without a new login (its texts going stale looks like
+/// the game), and dropped texts would never end it.
 pub fn texts_quiet(
     in_game_since: Option<std::time::Instant>,
     now: std::time::Instant,
     needed_in_game: bool,
+    queued_before: bool,
 ) -> bool {
     !needed_in_game
+        && !queued_before
         && in_game_since.is_some_and(|t| now.saturating_duration_since(t) >= TEXTS_GRACE)
 }
 
@@ -288,6 +294,15 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
         pops: tap.events.pops.load(Ordering::SeqCst),
     };
     for event in packets.read() {
+        // a new world may be a queue lobby: its first texts are wanted, so
+        // the gate opens here and not when the packet is handled later
+        if matches!(
+            &*event.packet,
+            ClientboundGamePacket::Login(_) | ClientboundGamePacket::Respawn(_)
+        ) {
+            tap.texts.set_quiet(false);
+            want.texts = tap.texts.get();
+        }
         if relevant(&event.packet, want) {
             if let ClientboundGamePacket::AddEntity(p) = &*event.packet {
                 match p.entity_type {
@@ -365,6 +380,29 @@ mod tests {
         Packet::into_variant(ClientboundSetActionBarText {
             text: "Position in queue: 5".into(),
         })
+    }
+
+    fn respawn() -> ClientboundGamePacket {
+        use azalea::{
+            core::game_type::{GameMode, OptionalGameType},
+            protocol::packets::{common::CommonPlayerSpawnInfo, game::ClientboundRespawn},
+            registry::{DataRegistry, data::DimensionKind, identifier::Identifier},
+        };
+        ClientboundGamePacket::Respawn(Box::new(ClientboundRespawn {
+            common: CommonPlayerSpawnInfo {
+                dimension_type: DimensionKind::new_raw(0),
+                dimension: Identifier::new("minecraft:overworld"),
+                seed: 7,
+                game_type: GameMode::Survival,
+                previous_game_type: OptionalGameType(None),
+                is_debug: false,
+                is_flat: false,
+                last_death_location: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            },
+            data_to_keep: 0,
+        }))
     }
 
     fn keep_alive() -> ClientboundGamePacket {
@@ -581,6 +619,19 @@ mod tests {
         texts.set_quiet(false);
         send(&mut app, vec![action_bar()]);
         assert!(rx.try_recv().is_ok());
+        // a login or respawn opens the gate for the texts right behind it, in
+        // the same frame
+        texts.set_quiet(true);
+        send(&mut app, vec![respawn(), action_bar()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::Respawn(_))
+        ));
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::SetActionBarText(_))
+        ));
+        assert!(texts.get());
         texts.set(false);
 
         // thunder always passes, pops only when the autolog wants them
@@ -627,12 +678,16 @@ mod tests {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
         let after = |s| t0 + Duration::from_secs(s);
-        assert!(!texts_quiet(None, after(999), false), "not in the game");
-        assert!(!texts_quiet(Some(t0), after(29), false), "the grace");
-        assert!(texts_quiet(Some(t0), after(30), false));
+        assert!(!texts_quiet(None, after(999), false, false), "not in game");
+        assert!(!texts_quiet(Some(t0), after(29), false, false), "the grace");
+        assert!(texts_quiet(Some(t0), after(30), false, false));
         assert!(
-            !texts_quiet(Some(t0), after(999), true),
+            !texts_quiet(Some(t0), after(999), true, false),
             "something reads it"
+        );
+        assert!(
+            !texts_quiet(Some(t0), after(999), false, true),
+            "the server queues"
         );
     }
 }
