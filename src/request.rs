@@ -348,6 +348,11 @@ impl Queue {
         self.jobs.is_empty()
     }
 
+    /// The waiting jobs, next first.
+    pub fn jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter()
+    }
+
     pub fn len(&self) -> usize {
         self.jobs.len()
     }
@@ -908,6 +913,7 @@ mod tests {
             owner: me,
             pearl_uuid: Uuid::from_u128(100),
             label: None,
+            owner_name: None,
             seen_at: 0,
             dimension: None,
             removed_at: None,
@@ -983,6 +989,7 @@ mod tests {
             owner: other,
             pearl_uuid: Uuid::from_u128(200),
             label: Some("base".into()),
+            owner_name: None,
             seen_at: 0,
             dimension: None,
             removed_at: None,

@@ -13,6 +13,7 @@ mod idle;
 mod job;
 mod messages;
 mod packets;
+mod pilot;
 mod pull;
 mod registry;
 mod request;
@@ -25,7 +26,7 @@ mod tests;
 mod webhook;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -270,6 +271,11 @@ struct Inner {
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
     /// Each player's last failure, until a pull works.
     last_failure: HashMap<Uuid, pull::Reason>,
+    /// What the attached client's overlay shows (see [`pilot`]).
+    overlay: pilot::Overlay,
+    /// Every chamber trapdoor seen this run (with its dimension), so the
+    /// overlay can show the ones emptied before the attach.
+    known_trapdoors: HashSet<(String, BlockPos)>,
     /// When each player's last pull ended, for [`PULL_LOCKOUT`].
     last_done: HashMap<Uuid, std::time::Instant>,
     /// The last job's player, outcome and Unix time (the admin's status).
@@ -626,6 +632,9 @@ async fn main() -> AppExit {
         pearls,
         packets: Arc::new(Mutex::new(Some(packets))),
     };
+    if let Some(handle) = &state.attach {
+        handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
+    }
     if let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) {
         let offline = server_list::Phase::Offline;
         // the player name, never `cfg.account`: with a Microsoft login that
@@ -701,6 +710,12 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             let wait = state.inner.lock().backoff.down(std::time::Instant::now());
             println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
             set_reconnect_delay(&bot, wait);
+        }
+        Event::AddPlayer(info) | Event::UpdatePlayer(info) => {
+            let mut inner = state.inner.lock();
+            inner
+                .registry
+                .set_owner_name(info.profile.uuid, &info.profile.name);
         }
         Event::Tick => on_tick(&bot, &state),
         Event::Chat(chat) => {
@@ -875,6 +890,8 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         inner.registry.clear_removals();
         state.pearls.set_live(false);
         inner.world_since = tick;
+        // the client dropped every entity with the old world
+        inner.overlay.new_view();
     }
     match packet {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
@@ -1083,6 +1100,11 @@ fn on_tick(bot: &Client, state: &State) {
             state.hooks.send(Hook::Detached);
         }
     }
+    let redraw = tick.is_multiple_of(pilot::REDRAW_TICKS);
+    if redraw {
+        pilot::remember_trapdoors(&mut inner);
+    }
+    pilot::tick(bot, state, &mut inner, redraw);
     if let Some(msg) = inner.outbox.release(active, tick) {
         bot.chat(msg);
     }
@@ -1339,18 +1361,19 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             inner.tracker.ignore(id);
         }
         Some(owner) => {
+            let owner_name = pull::name_of(bot, owner);
             let new = inner.registry.upsert(Chamber {
                 pos,
                 trapdoor,
                 owner,
                 pearl_uuid,
                 label: None,
+                owner_name: owner_name.clone(),
                 seen_at: unix_now(),
                 dimension: dimension.clone(),
                 removed_at: None,
             });
             if new {
-                let owner_name = pull::name_of(bot, owner);
                 let allowed = whitelisted(&state.cfg.whitelist, owner);
                 println!(
                     "a pearl of {} ({owner}, pearl {pearl_uuid}) is saved at {trapdoor}{}",

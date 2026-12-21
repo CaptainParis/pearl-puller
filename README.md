@@ -102,6 +102,28 @@ While someone is attached the bot starts no pulls: queued ones wait, a running o
 with `attached`, and new requests get `busy`. Whisper replies from that time are sent after
 the detach. `POST /detach` (any API user) disconnects the attached client.
 
+### While you're attached
+
+Commands starting with `/pp` are answered by the bot in your chat and never reach the
+server (a typo like `/ppp` does go to the server).
+
+| command | |
+|---|---|
+| `/pp status` | time online, queue position, pulls done and failed, who's waiting, chambers, pearls, food, health |
+| `/pp chambers` | every chamber: owner (the name saved with it), label, trapdoor, how old the pearl is |
+| `/pp pulls` | who's waiting for a pull (pulls run when you leave) |
+| `/pp esp [on\|off]` | the overlay (below) |
+| `/pp leave` | disconnect and give the bot back |
+| `/pp help` | this list |
+
+The overlay is on when you attach and only your client sees it. Every chamber of the
+bot's world glows in its owner's colour with a label above it (owner, chamber label); a
+chamber whose pearl is gone shows grey "empty". The spot the bot stands on glows green and the
+supply barrel yellow, outlines only. Outlines and labels show through walls. At most 256
+chambers are drawn (the nearest). They are client-side display entities the server never
+hears of, gone when you detach, and drawn again after a respawn or a dimension change.
+Chambers remember their owner's name, so labels still show it when the owner is offline.
+
 ## Releases
 
 Releases tagged `pearl-puller-v*` ship Linux binaries (`pearl_puller-ARCH-linux.tar.gz`

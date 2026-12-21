@@ -34,6 +34,10 @@ pub struct Chamber {
     pub owner: Uuid,
     pub pearl_uuid: Uuid,
     pub label: Option<String>,
+    /// The owner's name when last seen in the tab list (for the overlay and
+    /// `/pp chambers`; they may be offline later).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
     /// Unix seconds when this pearl was first registered here.
     pub seen_at: u64,
     /// The dimension it's in, like `minecraft:overworld`. `None` (older
@@ -149,6 +153,16 @@ impl Registry {
         self.dirty = true;
     }
 
+    /// Remember `owner`'s name on their chambers (seen in the tab list).
+    pub fn set_owner_name(&mut self, owner: Uuid, name: &str) {
+        for c in self.chambers.iter_mut().filter(|c| c.owner == owner) {
+            if c.owner_name.as_deref() != Some(name) {
+                c.owner_name = Some(name.to_owned());
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Add or refresh the chamber at `c.trapdoor`. A chamber that keeps its
     /// owner keeps its label. Only real changes mark the file dirty. True if
     /// a pearl was saved: the chamber is new or holds a new pearl.
@@ -173,6 +187,10 @@ impl Registry {
             .find(|old| old.is_at(c.trapdoor, Some(&dimension)))
         {
             Some(old) if old.owner == c.owner && old.pearl_uuid == c.pearl_uuid => {
+                if c.owner_name.is_some() && old.owner_name != c.owner_name {
+                    old.owner_name = c.owner_name;
+                    self.dirty = true;
+                }
                 if old.pos != c.pos {
                     old.pos = c.pos;
                     self.dirty = true;
@@ -544,6 +562,7 @@ mod tests {
             owner: Uuid::from_u128(owner),
             pearl_uuid: Uuid::from_u128(pearl),
             label: None,
+            owner_name: None,
             seen_at: x as u64,
             dimension: None,
             removed_at: None,
@@ -1006,6 +1025,28 @@ mod tests {
     }
 
     #[test]
+    fn owner_names_are_remembered_and_saved() {
+        let mut r = registry("owner_names");
+        r.upsert(chamber(1, 7, 1));
+        r.upsert(chamber(2, 8, 2));
+        r.save_if_dirty().unwrap();
+        r.set_owner_name(Uuid::from_u128(7), "8th");
+        assert_eq!(r.chambers[0].owner_name.as_deref(), Some("8th"));
+        assert_eq!(r.chambers[1].owner_name, None);
+        assert!(r.dirty);
+        r.save_if_dirty().unwrap();
+        r.set_owner_name(Uuid::from_u128(7), "8th");
+        assert!(!r.dirty, "the same name is no change");
+        // the same pearl seen again with a name: remembered
+        let mut c = chamber(2, 8, 2);
+        c.owner_name = Some("nine".into());
+        assert!(!r.upsert(c));
+        assert!(r.dirty);
+        let loaded = Registry::load(r.path.clone()).unwrap();
+        assert_eq!(loaded.chambers[0].owner_name.as_deref(), Some("8th"));
+    }
+
+    #[test]
     fn old_files_load_and_get_a_dimension() {
         let mut r = registry("old_file");
         let old = r#"[{"pos":[0,64,0],"trapdoor":[0,65,0],"owner":"00000000-0000-0000-0000-000000000001",
@@ -1015,6 +1056,8 @@ mod tests {
         assert_eq!(r.chambers[0].dimension, None);
         let bytes = serde_json::to_string(&r.chambers).unwrap();
         assert!(!bytes.contains("dimension"), "none isn't written");
+        assert_eq!(r.chambers[0].owner_name, None);
+        assert!(!bytes.contains("owner_name"), "none isn't written");
         // seen again from the overworld: stamped
         let mut c = chamber(0, 1, 100);
         c.dimension = Some(DEFAULT_DIMENSION.into());
@@ -1175,6 +1218,7 @@ mod tests {
             owner: Uuid::from_u128(1),
             pearl_uuid: Uuid::nil(),
             label: Some("base".into()),
+            owner_name: None,
             seen_at: 0,
             dimension: None,
             removed_at: None,

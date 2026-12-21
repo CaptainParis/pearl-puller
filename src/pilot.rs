@@ -1,0 +1,664 @@
+//! For the person attached to the bot: `/pp` commands (answered in their
+//! chat, never sent to the server) and an overlay that only their client
+//! sees: a glowing outline and a floating label on every chamber (whose it
+//! is, its label, how old the pearl is), where the bot stands, and the
+//! resupply barrel.
+
+use std::hash::{Hash, Hasher};
+
+use azalea::{
+    BlockPos, Client, FormattedText, Vec3,
+    block::BlockState,
+    core::{delta::QuantizedVelocity, entity_id::MinecraftEntityId, position::Vec3f32},
+    entity::{EntityDataItem, EntityDataValue, EntityMetadataItems},
+    protocol::packets::game::{
+        ClientboundAddEntity, ClientboundGamePacket, ClientboundRemoveEntities,
+        ClientboundSetEntityData,
+    },
+    registry::builtin::{BlockKind, EntityKind},
+};
+use azalea_attach::AttachPhase;
+use uuid::Uuid;
+
+use crate::detect::is_pull_trapdoor;
+use crate::pull::Outcome;
+use crate::{Inner, State, server_list, supplies, unix_now};
+
+/// The command word: `/pp status`.
+pub const PREFIX: &str = "pp";
+
+/// Overlay entity ids: far above anything a server hands out.
+const FIRST_ID: i32 = 0x7EAD_0000;
+
+/// Chamber marks shown at most (the nearest). Each is four packets and the
+/// attach queue keeps 4096.
+pub const MAX_MARKS: usize = 256;
+
+/// Ticks between two redraws of the overlay.
+pub const REDRAW_TICKS: u64 = 10;
+
+/// Trapdoors remembered for the empty marks, at most.
+pub const KNOWN_TRAPDOORS_CAP: usize = 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Status,
+    Chambers,
+    Pulls,
+    Esp(Option<bool>),
+    /// Disconnect.
+    Leave,
+    Unknown(String),
+}
+
+/// `pp status` -> `Status`.
+pub fn parse(command: &str) -> Command {
+    let mut words = command.split_whitespace().skip(1);
+    let word = words.next().unwrap_or("help").to_lowercase();
+    match word.as_str() {
+        "help" | "?" => Command::Help,
+        "status" | "s" => Command::Status,
+        "chambers" | "c" | "list" => Command::Chambers,
+        "pulls" | "queue" | "q" => Command::Pulls,
+        "esp" | "overlay" => Command::Esp(match words.next().map(str::to_lowercase).as_deref() {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        }),
+        "leave" | "disconnect" => Command::Leave,
+        _ => Command::Unknown(word),
+    }
+}
+
+pub const HELP: &[&str] = &[
+    "§b/pp status §7- bot status",
+    "§b/pp chambers §7- list chambers",
+    "§b/pp pulls §7- pull queue",
+    "§b/pp esp [on|off] §7- outlines",
+    "§b/pp leave §7- disconnect",
+];
+
+/// A thing to highlight.
+#[derive(Clone, Debug, Hash, PartialEq)]
+pub struct Mark {
+    pub pos: BlockPos,
+    /// What the outline is drawn from (the block that's there).
+    pub block: BlockState,
+    /// The floating label (`§` colours); empty for none.
+    pub label: String,
+    /// The outline's colour, `0xRRGGBB`.
+    pub color: i32,
+    /// Outline a thin pad on the floor instead of the whole block.
+    pub pad: bool,
+}
+
+/// A stable colour per player, from their UUID.
+pub fn owner_color(owner: Uuid) -> i32 {
+    const COLORS: [i32; 8] = [
+        0x55FFFF, 0xFF55FF, 0xFFAA00, 0x55FF55, 0x5555FF, 0xFF5555, 0xFFFF55, 0xAAAAFF,
+    ];
+    COLORS[(owner.as_u128() % COLORS.len() as u128) as usize]
+}
+
+/// What the overlay shows to the current pilot.
+#[derive(Debug, Default)]
+pub struct Overlay {
+    /// The attach it was built for (the attach's start time).
+    pub attach_since: Option<u64>,
+    pub enabled: bool,
+    ids: Vec<i32>,
+    shown: Option<u64>,
+}
+
+impl Overlay {
+    /// A new pilot: nothing shown yet, overlay on.
+    pub fn new_pilot(&mut self, since: u64) {
+        *self = Self {
+            attach_since: Some(since),
+            enabled: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The pilot's client got a new world (a respawn or a dimension
+    /// change): nothing of the overlay is shown any more; on or off stays.
+    pub fn new_view(&mut self) {
+        self.ids.clear();
+        self.shown = None;
+    }
+
+    /// The packets that bring the pilot's view up to date with `marks`
+    /// (nothing if it's already showing them).
+    pub fn update(&mut self, marks: &[Mark]) -> Vec<ClientboundGamePacket> {
+        let want = self.enabled.then(|| {
+            let mut h = std::hash::DefaultHasher::new();
+            marks.hash(&mut h);
+            h.finish()
+        });
+        if want == self.shown {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if !self.ids.is_empty() {
+            out.push(ClientboundGamePacket::RemoveEntities(
+                ClientboundRemoveEntities {
+                    entity_ids: self.ids.drain(..).map(MinecraftEntityId).collect(),
+                },
+            ));
+        }
+        if want.is_some() {
+            let mut next = FIRST_ID;
+            for m in marks {
+                out.extend(outline_packets(next, m));
+                self.ids.push(next);
+                next += 1;
+                if !m.label.is_empty() {
+                    out.extend(label_packets(next, m));
+                    self.ids.push(next);
+                    next += 1;
+                }
+            }
+        }
+        self.shown = want;
+        out
+    }
+}
+
+fn add(id: i32, kind: EntityKind, position: Vec3) -> ClientboundGamePacket {
+    ClientboundGamePacket::AddEntity(ClientboundAddEntity {
+        id: MinecraftEntityId(id),
+        uuid: Uuid::from_u128(0x7EAD_0000_0000_0000_0000_0000_0000_0000 | id as u128),
+        entity_type: kind,
+        position,
+        x_rot: 0,
+        y_rot: 0,
+        y_head_rot: 0,
+        data: 0,
+        movement: QuantizedVelocity::default(),
+    })
+}
+
+fn data(id: i32, items: Vec<(u8, EntityDataValue)>) -> ClientboundGamePacket {
+    ClientboundGamePacket::SetEntityData(ClientboundSetEntityData {
+        id: MinecraftEntityId(id),
+        packed_items: EntityMetadataItems(
+            items
+                .into_iter()
+                .map(|(index, value)| EntityDataItem { index, value })
+                .collect(),
+        ),
+    })
+}
+
+// 1.21.4 metadata indexes
+const FLAGS: u8 = 0; // entity flags; 0x40 glowing
+const TRANSLATION: u8 = 11;
+const SCALE: u8 = 12;
+const BILLBOARD: u8 = 15;
+const BRIGHTNESS: u8 = 16;
+const VIEW_RANGE: u8 = 17;
+const GLOW_COLOR: u8 = 22;
+const BLOCK_STATE: u8 = 23;
+const TEXT: u8 = 23;
+const BACKGROUND: u8 = 25;
+const TEXT_STYLE: u8 = 27; // 0x02 see through
+
+fn v(x: f32, y: f32, z: f32) -> EntityDataValue {
+    EntityDataValue::Vector3(Vec3f32 { x, y, z })
+}
+
+/// A glowing copy of the block (the outline shows through walls).
+fn outline_packets(id: i32, m: &Mark) -> [ClientboundGamePacket; 2] {
+    let p = m.pos;
+    let (translation, scale) = if m.pad {
+        (v(0.2, 0.0, 0.2), v(0.6, 0.05, 0.6))
+    } else {
+        (v(-0.01, -0.01, -0.01), v(1.02, 1.02, 1.02))
+    };
+    [
+        add(
+            id,
+            EntityKind::BlockDisplay,
+            Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+        ),
+        data(
+            id,
+            vec![
+                (FLAGS, EntityDataValue::Byte(0x40)),
+                (TRANSLATION, translation),
+                (SCALE, scale),
+                (BRIGHTNESS, EntityDataValue::Int(15 << 4 | 15 << 20)),
+                (VIEW_RANGE, EntityDataValue::Float(4.0)),
+                (GLOW_COLOR, EntityDataValue::Int(m.color)),
+                (BLOCK_STATE, EntityDataValue::BlockState(m.block)),
+            ],
+        ),
+    ]
+}
+
+/// A label above the block, facing the viewer, readable through walls.
+fn label_packets(id: i32, m: &Mark) -> [ClientboundGamePacket; 2] {
+    let p = m.pos;
+    let lift = if m.pad { 0.6 } else { 1.4 };
+    [
+        add(
+            id,
+            EntityKind::TextDisplay,
+            Vec3::new(
+                f64::from(p.x) + 0.5,
+                f64::from(p.y) + lift,
+                f64::from(p.z) + 0.5,
+            ),
+        ),
+        data(
+            id,
+            vec![
+                (BILLBOARD, EntityDataValue::Byte(3)),
+                (BRIGHTNESS, EntityDataValue::Int(15 << 4 | 15 << 20)),
+                (VIEW_RANGE, EntityDataValue::Float(2.0)),
+                (
+                    TEXT,
+                    EntityDataValue::FormattedText(Box::new(FormattedText::from(m.label.as_str()))),
+                ),
+                (BACKGROUND, EntityDataValue::Int(0x60_00_00_00)),
+                (TEXT_STYLE, EntityDataValue::Byte(0x02)),
+            ],
+        ),
+    ]
+}
+
+/// `3m`, `2h`, `5d`: how long ago, roughly.
+pub fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => "<1m".to_owned(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+/// The chamber's label line: its owner and its label if it has one.
+fn chamber_text(owner: &str, label: Option<&str>) -> String {
+    match label {
+        Some(l) => format!("§b{owner} §7{l}"),
+        None => format!("§b{owner}"),
+    }
+}
+
+/// A player's name if they're in the tab list, else the start of their
+/// UUID.
+fn tab_or_short(bot: &Client, uuid: Uuid) -> String {
+    crate::pull::name_of(bot, uuid).unwrap_or_else(|| uuid.to_string()[..8].to_owned())
+}
+
+/// A chamber's owner: the name remembered with it, else the tab list's.
+fn owner_name(bot: &Client, c: &crate::registry::Chamber) -> String {
+    c.owner_name
+        .clone()
+        .unwrap_or_else(|| tab_or_short(bot, c.owner))
+}
+
+/// Every chamber trapdoor seen this run (and its dimension), so the overlay
+/// can show the ones emptied before the attach. Called from the tick.
+pub fn remember_trapdoors(inner: &mut Inner) {
+    if inner.known_trapdoors.len() >= KNOWN_TRAPDOORS_CAP {
+        return;
+    }
+    let Inner {
+        known_trapdoors,
+        registry,
+        ..
+    } = inner;
+    for c in &registry.chambers {
+        let key = (c.dimension().to_owned(), c.trapdoor);
+        if !known_trapdoors.contains(&key) {
+            known_trapdoors.insert(key);
+        }
+    }
+}
+
+/// The connected person's `/pp` commands and overlay, while they drive the
+/// bot. Commands are answered at every call, the overlay only when
+/// `redraw`.
+pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
+    let Some(handle) = &state.attach else {
+        return;
+    };
+    let info = handle.attached();
+    let Some(a) = info.as_ref().filter(|a| a.phase == AttachPhase::Human) else {
+        if info.is_none() {
+            inner.overlay.clear();
+        }
+        return;
+    };
+    if inner.overlay.attach_since != Some(a.since) {
+        inner.overlay.new_pilot(a.since);
+        handle.notice("§b[pp] §7/pp help");
+    }
+    for command in handle.take_commands() {
+        for line in answer(bot, state, inner, &command) {
+            handle.notice(line);
+        }
+    }
+    if !redraw {
+        return;
+    }
+    let marks = marks(bot, state, inner);
+    for packet in inner.overlay.update(&marks) {
+        handle.send_to_client([packet]);
+    }
+}
+
+/// What the overlay marks in the bot's current world.
+fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    let dim = dimension.as_deref();
+    let world = bot.world().ok();
+    let block_at = |pos: BlockPos| {
+        world
+            .as_ref()
+            .and_then(|w| w.read().get_block_state(pos))
+            .unwrap_or_default()
+    };
+    let mut marks: Vec<Mark> = inner
+        .registry
+        .chambers
+        .iter()
+        .filter(|c| c.in_dimension(dim))
+        .map(|c| Mark {
+            pos: c.trapdoor,
+            block: block_at(c.trapdoor),
+            label: chamber_text(&owner_name(bot, c), c.label.as_deref()),
+            color: owner_color(c.owner),
+            pad: false,
+        })
+        .collect();
+    // chambers whose pearl is gone: still a trapdoor, nobody's
+    for (d, pos) in &inner.known_trapdoors {
+        if dim.is_some_and(|dim| dim != d) {
+            continue;
+        }
+        let block = block_at(*pos);
+        if !inner
+            .registry
+            .chambers
+            .iter()
+            .any(|c| c.is_at(*pos, Some(d)))
+            && is_pull_trapdoor(BlockKind::from(block))
+        {
+            marks.push(Mark {
+                pos: *pos,
+                block,
+                label: "§7empty".to_owned(),
+                color: 0xAAAAAA,
+                pad: false,
+            });
+        }
+    }
+    if marks.len() > MAX_MARKS
+        && let Ok(me) = bot.position()
+    {
+        let far = |m: &Mark| me.distance_squared_to(m.pos.center()) as i64;
+        marks.select_nth_unstable_by_key(MAX_MARKS, far);
+        marks.truncate(MAX_MARKS);
+    }
+    marks.sort_by_key(|m| (m.pos.x, m.pos.y, m.pos.z));
+    if let Some(home) = inner
+        .home
+        .as_ref()
+        .filter(|h| dim.is_none_or(|d| h.dimension == d))
+    {
+        marks.push(Mark {
+            pos: home.pos,
+            block: BlockState::from(BlockKind::LimeStainedGlass),
+            label: String::new(),
+            color: 0x55FF55,
+            pad: true,
+        });
+    }
+    if let Some(barrel) = state.cfg.supplies.barrel {
+        marks.push(Mark {
+            pos: barrel,
+            block: block_at(barrel),
+            label: String::new(),
+            color: 0xFFFF55,
+            pad: false,
+        });
+    }
+    marks
+}
+
+/// The answer to one `/pp` command, as chat lines.
+fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<String> {
+    use Command as C;
+    let now = unix_now();
+    let ago = |t: u64| ago(now.saturating_sub(t));
+    match parse(command) {
+        C::Help => HELP.iter().map(|l| (*l).to_owned()).collect(),
+        C::Status => {
+            let online = inner.online_since.map_or_else(|| "offline".to_owned(), ago);
+            let mut lines = vec![format!("§b[pp] §f{} §7online §f{online}", bot.username())];
+            if let server_list::Phase::Queue { position, eta, .. } =
+                inner.session.phase(std::time::Instant::now())
+            {
+                let eta = eta.map_or_else(|| "?".to_owned(), server_list::short);
+                lines.push(format!("§7queue §e{position} §7ETA §f{eta}"));
+            }
+            let last = inner.last_pull.as_ref().map_or_else(
+                || "none yet".to_owned(),
+                |(player, outcome, t)| {
+                    let word = if *outcome == Outcome::Pulled {
+                        "§apulled§f"
+                    } else {
+                        "§cfailed§f"
+                    };
+                    format!("{player} {word} {} ago", ago(*t))
+                },
+            );
+            lines.push(format!(
+                "§7pulls §f{} done §7/ §f{} failed §7· waiting §f{} §7· last: §f{last}",
+                inner.pulls.0,
+                inner.pulls.1,
+                inner.queue.len()
+            ));
+            let (pearls, food) = supplies::counts(bot);
+            lines.push(format!(
+                "§7chambers §f{} §7· pearls §f{pearls} §7· food §f{food} §7· health §f{}",
+                inner.registry.chambers.len(),
+                bot.health()
+                    .map_or_else(|_| "?".to_owned(), |h| format!("{h:.0}"))
+            ));
+            lines
+        }
+        C::Chambers => {
+            let mut chambers: Vec<_> = inner
+                .registry
+                .chambers
+                .iter()
+                .map(|c| (owner_name(bot, c), c))
+                .collect();
+            if chambers.is_empty() {
+                return vec!["§b[pp] §fno chambers yet".to_owned()];
+            }
+            chambers.sort_by_key(|(name, c)| (name.clone(), c.seen_at));
+            let mut lines = vec![format!("§b[pp] §f{} chambers:", chambers.len())];
+            for (name, c) in chambers.iter().take(20) {
+                lines.push(format!(
+                    "§b{name} §f{} §7at §f{} §7· {} ago",
+                    c.label.as_deref().unwrap_or("-"),
+                    c.trapdoor,
+                    ago(c.seen_at)
+                ));
+            }
+            if chambers.len() > 20 {
+                lines.push(format!("§7... and {} more", chambers.len() - 20));
+            }
+            lines
+        }
+        C::Pulls => {
+            if inner.queue.is_empty() {
+                return vec!["§b[pp] §fqueue empty".to_owned()];
+            }
+            let mut lines = vec!["§b[pp] §fqueue (runs when you leave):".to_owned()];
+            for (i, job) in inner.queue.jobs().enumerate() {
+                lines.push(format!(
+                    "§f{}. §b{} §7at §f{}",
+                    i + 1,
+                    job.player,
+                    job.trapdoor
+                ));
+            }
+            lines
+        }
+        C::Esp(on) => {
+            inner.overlay.enabled = on.unwrap_or(!inner.overlay.enabled);
+            vec![format!(
+                "§b[pp] §foverlay {}",
+                if inner.overlay.enabled {
+                    "§aon"
+                } else {
+                    "§coff"
+                }
+            )]
+        }
+        C::Leave => {
+            if let Some(handle) = &state.attach {
+                // said before the detach, or the pilot never sees it
+                handle.notice("§b[pp] §fdisconnecting");
+                handle.detach();
+            }
+            Vec::new()
+        }
+        C::Unknown(word) => vec![format!("§b[pp] §cunknown command {word}§f, try §b/pp help")],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use azalea::protocol::packets::ProtocolPacket;
+
+    use super::*;
+
+    #[test]
+    fn commands() {
+        assert_eq!(parse("pp"), Command::Help);
+        assert_eq!(parse("pp help"), Command::Help);
+        assert_eq!(parse("pp status"), Command::Status);
+        assert_eq!(parse("pp STATUS"), Command::Status);
+        assert_eq!(parse("pp esp off"), Command::Esp(Some(false)));
+        assert_eq!(parse("pp esp ON"), Command::Esp(Some(true)));
+        assert_eq!(parse("pp esp"), Command::Esp(None));
+        assert_eq!(parse("pp c"), Command::Chambers);
+        assert_eq!(parse("pp pulls"), Command::Pulls);
+        assert_eq!(parse("pp leave"), Command::Leave);
+        assert_eq!(parse("pp fly"), Command::Unknown("fly".into()));
+        // spectating and handing over aren't offered here
+        assert_eq!(parse("pp detach"), Command::Unknown("detach".into()));
+        assert_eq!(parse("pp control"), Command::Unknown("control".into()));
+        assert!(HELP.iter().all(|l| l.len() < 60), "one short line each");
+    }
+
+    fn mark(x: i32) -> Mark {
+        Mark {
+            pos: BlockPos::new(x, -50, 0),
+            block: BlockState::default(),
+            label: "§b8th".into(),
+            color: 0x55FFFF,
+            pad: false,
+        }
+    }
+
+    /// A new world shows the overlay again, still on or off as it was.
+    #[test]
+    fn a_new_view_shows_the_overlay_again() {
+        let mut o = Overlay::default();
+        o.new_pilot(1);
+        assert_eq!(o.update(&[mark(8)]).len(), 4);
+        o.new_view();
+        let again = o.update(&[mark(8)]);
+        assert_eq!(again.len(), 4, "no removal of the old world's ids");
+        assert!(o.enabled);
+        o.enabled = false;
+        o.new_view();
+        assert!(o.update(&[mark(8)]).is_empty(), "off stays off");
+    }
+
+    #[test]
+    fn overlay_sends_only_changes() {
+        let mut o = Overlay::default();
+        o.new_pilot(1);
+        let first = o.update(&[mark(8), mark(11)]);
+        // two marks: outline + label each, add + data each
+        assert_eq!(first.len(), 8);
+        assert!(o.update(&[mark(8), mark(11)]).is_empty(), "unchanged");
+        let changed = o.update(&[mark(8)]);
+        assert!(
+            matches!(&changed[0], ClientboundGamePacket::RemoveEntities(r) if r.entity_ids.len() == 4)
+        );
+        assert_eq!(changed.len(), 1 + 4);
+        o.enabled = false;
+        let off = o.update(&[mark(8)]);
+        assert_eq!(off.len(), 1, "only the removal");
+        assert!(o.update(&[mark(8)]).is_empty());
+        // no label: the outline only
+        let mut bare = mark(9);
+        bare.label.clear();
+        o.enabled = true;
+        assert_eq!(o.update(&[bare]).len(), 2);
+        // every packet encodes
+        for p in first {
+            let mut buf = Vec::new();
+            p.write(&mut buf).unwrap();
+            assert!(!buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn marks_are_glowing_displays_with_the_ids_the_overlay_owns() {
+        let mut o = Overlay::default();
+        o.new_pilot(1);
+        let packets = o.update(&[mark(8)]);
+        let [
+            ClientboundGamePacket::AddEntity(outline),
+            ClientboundGamePacket::SetEntityData(outline_data),
+            ClientboundGamePacket::AddEntity(label),
+            ClientboundGamePacket::SetEntityData(_),
+        ] = &packets[..]
+        else {
+            panic!("{packets:?}")
+        };
+        assert_eq!(outline.entity_type, EntityKind::BlockDisplay);
+        assert_eq!(label.entity_type, EntityKind::TextDisplay);
+        assert_eq!(outline.id.0, FIRST_ID);
+        assert_eq!(label.id.0, FIRST_ID + 1);
+        assert_eq!(
+            outline.position,
+            Vec3::new(8., -50., 0.),
+            "at the block's corner"
+        );
+        let glowing = outline_data
+            .packed_items
+            .0
+            .iter()
+            .any(|i| i.index == FLAGS && i.value == EntityDataValue::Byte(0x40));
+        assert!(glowing);
+    }
+
+    #[test]
+    fn texts_colors_and_ages() {
+        assert_eq!(chamber_text("8th", None), "§b8th");
+        assert_eq!(chamber_text("8th", Some("base")), "§b8th §7base");
+        assert_eq!(
+            owner_color(Uuid::from_u128(1)),
+            owner_color(Uuid::from_u128(1))
+        );
+        assert_eq!(ago(30), "<1m");
+        assert_eq!(ago(7200), "2h");
+        assert_eq!(ago(3 * 86400), "3d");
+    }
+}
