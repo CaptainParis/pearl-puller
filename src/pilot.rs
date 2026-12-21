@@ -96,7 +96,7 @@ pub const HELP: &[&str] = &[
     "§b/pp name [name|off] §7- base name for load",
     "§b/pp home §7- set home where the bot stands",
     "§b/pp whitelist [add|rm name] §7- who may join",
-    "§b/pp killaura [on|off|range n|mobs ids]",
+    "§b/pp killaura [on|off|range|mobs|tps]",
     "§b/pp setup <name> §7- new station",
     "§b/pp reset §7- forget all chambers",
     "§b/pp leave §7- disconnect",
@@ -578,6 +578,9 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 bot.health()
                     .map_or_else(|_| "?".to_owned(), |h| format!("{h:.0}"))
             ));
+            if let Some(tps) = state.server.lock().tps() {
+                lines.push(format!("§7server §f{tps:.1} TPS"));
+            }
             lines
         }
         C::Chambers => {
@@ -696,10 +699,16 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             } else {
                 k.mobs.join(",")
             };
+            let tps = state
+                .server
+                .lock()
+                .tps()
+                .map_or_else(|| "?".to_owned(), |t| format!("{t:.1}"));
             vec![format!(
-                "§b[pp] §fkill aura {} §7range §f{} §7mobs §f{mobs}",
+                "§b[pp] §fkill aura {} §7range §f{} §7mobs §f{mobs} §7tps-adapt §f{} §7(server {tps} TPS)",
                 if k.enabled { "§aon" } else { "§coff" },
-                k.range
+                k.range,
+                if k.tps_adapt { "on" } else { "off" }
             )]
         }
         C::Killaura(args) => match crate::admin::killaura(state, inner, &args) {

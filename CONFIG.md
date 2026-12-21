@@ -26,7 +26,7 @@ A JSON file, every field optional:
   "anti_afk": { "enabled": true, "every_s": 60 },
   "auto_look": { "enabled": true, "range": 12.0 },
   "auto_totem": true,
-  "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true },
+  "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true },
   "supplies": {
     "barrel": [104, 64, -20],
     "keep_pearls": 16,
@@ -168,7 +168,10 @@ A JSON file, every field optional:
     `"zombified_piglin"`, plus `"hostile"` for every hostile mob except endermen and
     zombified piglins. Empty means `["hostile"]`. An unknown id stops the bot at startup.
     Players and non-living entities are never attacked. With `skip_named` (on by default)
-    mobs with a name tag are left alone. For a gold farm, set `home` to the kill spot, give
+    mobs with a name tag are left alone. With `tps_adapt` (on by default) the bot waits out
+    the cooldown at the server's speed, measured from the server's clock: at 10 TPS a sword
+    hit comes every 1.4 s instead of 0.6 s, so every hit is a full one on a lagging server.
+    For a gold farm, set `home` to the kill spot, give
     the bot a sword and food, and keep `auto_totem` on:
 
     ```json

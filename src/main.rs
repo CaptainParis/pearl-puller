@@ -1205,6 +1205,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
                 &inner.auto_kill,
                 &mut inner.attack,
                 (tick, scan, act::stationary(bot)),
+                state.server.lock().tps(),
             )
         {
             return;

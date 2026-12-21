@@ -388,12 +388,17 @@ pub struct Watch {
 
 /// What the server last told us, filled in from packets by the event
 /// handler and read by the running job.
+/// `SetTime`s kept for the TPS estimate: about 10 s of them.
+const TPS_SAMPLES: usize = 11;
+
 #[derive(Default)]
 pub struct ServerView {
     /// Bumped whenever our world goes away (login, respawn, dimension
     /// change, disconnect); a job that sees it change fails.
     pub generation: u64,
     pub game_time: Option<u64>,
+    /// Recent `SetTime`s (server tick, when it came), for [`Self::tps`].
+    time_samples: std::collections::VecDeque<(u64, std::time::Instant)>,
     pub last_ack: Option<u32>,
     pub watch: Option<Watch>,
     watching: Arc<AtomicBool>,
@@ -420,8 +425,31 @@ impl ServerView {
     pub fn reset(&mut self) {
         self.generation += 1;
         self.game_time = None;
+        self.time_samples.clear();
         self.last_ack = None;
         self.clear_watch();
+    }
+
+    fn time_sample(&mut self, game_time: u64, at: std::time::Instant) {
+        if self
+            .time_samples
+            .back()
+            .is_some_and(|&(t, _)| game_time <= t)
+        {
+            return;
+        }
+        if self.time_samples.len() >= TPS_SAMPLES {
+            self.time_samples.pop_front();
+        }
+        self.time_samples.push_back((game_time, at));
+    }
+
+    /// The server's ticks a second over the last few `SetTime`s (sent once a
+    /// second of server time), 1 to 20; `None` until 3 s of them came.
+    pub fn tps(&self) -> Option<f64> {
+        let (&(t0, a0), &(t1, a1)) = (self.time_samples.front()?, self.time_samples.back()?);
+        let secs = a1.duration_since(a0).as_secs_f64();
+        (secs >= 3.0).then(|| ((t1 - t0) as f64 / secs).clamp(1.0, 20.0))
     }
 
     /// Returns true if the packet replaced our world.
@@ -432,7 +460,10 @@ impl ServerView {
                 self.reset();
                 return true;
             }
-            ClientboundGamePacket::SetTime(p) => self.game_time = Some(p.game_time),
+            ClientboundGamePacket::SetTime(p) => {
+                self.game_time = Some(p.game_time);
+                self.time_sample(p.game_time, std::time::Instant::now());
+            }
             ClientboundGamePacket::BlockChangedAck(p) => {
                 self.last_ack = Some(self.last_ack.map_or(p.seq, |a| a.max(p.seq)));
             }
@@ -1181,6 +1212,22 @@ mod tests {
         assert_eq!(w.step(false, Some(1020)), Arrival::Wait);
         assert_eq!(w.step(false, Some(1040)), Arrival::Wait);
         assert_eq!(w.step(true, Some(1059)), Arrival::Here);
+    }
+
+    #[test]
+    fn tps_comes_from_set_time_over_wall_time() {
+        let mut s = ServerView::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(s.tps(), None);
+        for i in 0..5u64 {
+            // 20 server ticks every 2 s: 10 TPS
+            s.time_sample(1000 + i * 20, t0 + Duration::from_secs(i * 2));
+        }
+        assert!((s.tps().unwrap() - 10.0).abs() < 1e-9);
+        s.time_sample(1000, t0 + Duration::from_secs(20));
+        assert_eq!(s.time_samples.len(), 5, "time never goes back");
+        s.reset();
+        assert_eq!(s.tps(), None);
     }
 
     #[test]

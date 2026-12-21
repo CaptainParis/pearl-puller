@@ -87,6 +87,7 @@ pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(),
     {
         ["on"] => next.killaura = Some(true),
         ["off"] => next.killaura = Some(false),
+        ["tps", on @ ("on" | "off")] => next.killaura_tps = Some(*on == "on"),
         ["range", r] => {
             next.killaura_range = Some(r.parse().map_err(|_| "range is a number of blocks")?);
         }
@@ -99,7 +100,7 @@ pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(),
                     .collect(),
             );
         }
-        _ => return Err("use on, off, range <blocks> or mobs <id,...>".into()),
+        _ => return Err("use on, off, range <blocks>, mobs <id,...> or tps on|off".into()),
     }
     // checked before it is kept: a bad range or mob id changes nothing
     let mut k = state.cfg.auto_kill.clone();
@@ -108,6 +109,7 @@ pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(),
     if let Some(m) = &next.killaura_mobs {
         k.mobs.clone_from(m);
     }
+    k.tps_adapt = next.killaura_tps.unwrap_or(k.tps_adapt);
     k.check()?;
     inner.station = next;
     save_station(state, inner).map_err(str::to_owned)?;

@@ -33,6 +33,8 @@ pub struct Station {
     pub killaura_range: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killaura_mobs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killaura_tps: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +93,9 @@ impl Station {
         }
         if let Some(m) = &self.killaura_mobs {
             k.mobs.clone_from(m);
+        }
+        if let Some(t) = self.killaura_tps {
+            k.tps_adapt = t;
         }
         if let Err(e) = k.check() {
             eprintln!("station.json kill aura: {e}; using the config's");

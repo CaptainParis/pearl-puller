@@ -92,6 +92,10 @@ pub struct AutoKill {
     pub mobs: Vec<String>,
     /// Leave mobs with a name tag alone (pets, a farm's named mobs).
     pub skip_named: bool,
+    /// Wait for the server's own cooldown, not just the bot's: on a lagging
+    /// server (2b2t at 10 TPS) the bot's 20 ticks a second run ahead, and a
+    /// hit the bot thinks is charged lands weak.
+    pub tps_adapt: bool,
     /// Parsed from `mobs` by [`AutoKill::check`]. Nothing until then, so a
     /// config that skipped the check attacks nothing rather than every
     /// hostile mob.
@@ -106,6 +110,7 @@ impl Default for AutoKill {
             range: 3.5,
             mobs: Vec::new(),
             skip_named: true,
+            tps_adapt: true,
             targets: Targets::default(),
         }
     }
@@ -390,6 +395,8 @@ pub struct Attack {
     /// left alone: the bot would else turn to it again and again, and
     /// never get to eat or restock.
     blocked: Option<(Entity, u64)>,
+    /// When the bot last hit.
+    last_hit: Option<std::time::Instant>,
 }
 
 impl Attack {
@@ -398,6 +405,29 @@ impl Attack {
     pub fn aiming(&self) -> bool {
         self.aimed.is_some()
     }
+}
+
+/// Whether a hit now is a full one on the server too. The bot's cooldown
+/// counts its own ticks, 20 a second; the server's counts server ticks, so
+/// at `tps` under 20 it needs the cooldown's ticks at the server's rate.
+fn charged(bot: &Client, kill: &AutoKill, attack: &Attack, tps: Option<f64>) -> bool {
+    if bot.has_attack_cooldown() {
+        return false;
+    }
+    let (true, Some(tps), Some(last)) = (kill.tps_adapt, tps, attack.last_hit) else {
+        return true;
+    };
+    let delay = bot
+        .component::<azalea::entity::Attributes>()
+        .map(|a| azalea::attack::get_attack_strength_delay(&a))
+        .unwrap_or(0.0);
+    last.elapsed().as_secs_f64() >= server_cooldown_s(delay, tps)
+}
+
+/// Seconds the server needs for a cooldown of `delay` ticks at `tps`,
+/// with a tick to spare (the estimate lags a change in TPS).
+pub fn server_cooldown_s(delay: f32, tps: f64) -> f64 {
+    (f64::from(delay) + 1.0) / tps.clamp(1.0, 20.0)
 }
 
 /// The mob's box, if it is still there and alive.
@@ -498,6 +528,7 @@ pub fn attack_nearest(
     kill: &AutoKill,
     attack: &mut Attack,
     (tick, scan, may_click): (u64, bool, bool),
+    tps: Option<f64>,
 ) -> bool {
     let Ok(eye) = bot.eye_position() else {
         attack.aimed = None;
@@ -508,7 +539,7 @@ pub fn attack_nearest(
         attack.aimed = Some((target, tick));
     };
     let Some((target, aimed_at)) = attack.aimed else {
-        if !scan || bot.has_attack_cooldown() {
+        if !scan || !charged(bot, kill, attack, tps) {
             return false;
         }
         let target = nearest_target(bot, kill, eye, attack.blocked, tick);
@@ -525,7 +556,7 @@ pub fn attack_nearest(
         attack.aimed = None;
         return false;
     };
-    if tick < aimed_at + act::AIM_TICKS as u64 || bot.has_attack_cooldown() {
+    if tick < aimed_at + act::AIM_TICKS as u64 || !charged(bot, kill, attack, tps) {
         return true;
     }
     let view = bot.direction().map(view_vector);
@@ -535,6 +566,7 @@ pub fn attack_nearest(
     match hit {
         Some(point) if clear_line(bot, eye, point) => {
             bot.attack(target);
+            attack.last_hit = Some(std::time::Instant::now());
             attack.aimed = None;
         }
         // behind a block: leave it for a while
@@ -552,6 +584,21 @@ pub fn attack_nearest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cooldown_follows_the_servers_tps() {
+        // a sword: 12.5 ticks
+        assert!((server_cooldown_s(12.5, 20.0) - 0.675).abs() < 1e-9);
+        assert!((server_cooldown_s(12.5, 10.0) - 1.35).abs() < 1e-9);
+        assert!(
+            (server_cooldown_s(12.5, 0.1) - 13.5).abs() < 1e-9,
+            "at least 1 TPS"
+        );
+        assert!(
+            (server_cooldown_s(12.5, 40.0) - 0.675).abs() < 1e-9,
+            "at most 20"
+        );
+    }
 
     #[test]
     fn best_weapon_ranks_kind_then_hotbar() {
