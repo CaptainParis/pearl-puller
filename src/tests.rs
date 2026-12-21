@@ -1660,11 +1660,74 @@ fn a_panicking_save_still_ends_the_write() {
     }));
     assert!(r.is_err());
     assert!(!inner.lock().saving);
-    assert!(inner.lock().registry.take_save().unwrap().is_some(), "dirty again");
+    assert!(
+        inner.lock().registry.take_save().unwrap().is_some(),
+        "dirty again"
+    );
     inner.lock().saving = true;
     assert!(run_save(&inner, || Ok(())));
     assert!(!inner.lock().saving);
     inner.lock().saving = true;
     assert!(!run_save(&inner, || Err(std::io::Error::other("x"))));
     assert!(!inner.lock().saving);
+}
+
+#[test]
+fn sign_in_failures_retry_unless_the_auth_is_bad() {
+    use azalea::auth::{AuthError, http::BadResponse};
+    use azalea::auth::{GetProfileError, MinecraftAuthError};
+    let profile = |status| {
+        eyre::Report::new(AuthError::GetMinecraftProfile(GetProfileError::Response(
+            BadResponse::Status {
+                status,
+                body: String::new(),
+            },
+        )))
+    };
+    assert_eq!(sign_in_failure(&profile(429)), Failure::RateLimited);
+    assert_eq!(sign_in_failure(&profile(503)), Failure::Transient);
+    assert_eq!(sign_in_failure(&profile(404)), Failure::Permanent);
+    let owns = eyre::Report::new(AuthError::DoesNotOwnGame);
+    assert_eq!(sign_in_failure(&owns), Failure::Permanent);
+    let revoked =
+        AuthError::RefreshMicrosoftAuthToken(azalea::auth::RefreshMicrosoftAuthTokenError::OAuth {
+            status: 400,
+            error: "invalid_grant".into(),
+            body: String::new(),
+        });
+    assert_eq!(
+        sign_in_failure(&eyre::Report::new(revoked)),
+        Failure::Permanent
+    );
+    let unauthorized = AuthError::GetMinecraftAuthToken(MinecraftAuthError::Status {
+        status: 401,
+        body: String::new(),
+    });
+    assert_eq!(
+        sign_in_failure(&eyre::Report::new(unauthorized)),
+        Failure::Permanent
+    );
+    assert_eq!(
+        sign_in_failure(&eyre::eyre!("HTTP 429: slow")),
+        Failure::RateLimited
+    );
+    assert_eq!(
+        sign_in_failure(&eyre::eyre!("disk full")),
+        Failure::Permanent
+    );
+}
+
+#[test]
+fn the_start_delay_is_fixed_per_account_and_spread() {
+    let names: Vec<String> = (0..8).map(|i| format!("bot{i}@example.com")).collect();
+    let delays: Vec<_> = names.iter().map(|n| start_delay(n)).collect();
+    assert!(delays.iter().all(|d| *d < Duration::from_secs(30)));
+    assert_eq!(
+        delays,
+        names.iter().map(|n| start_delay(n)).collect::<Vec<_>>()
+    );
+    let mut sorted = delays.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 8, "{delays:?}");
 }

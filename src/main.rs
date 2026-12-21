@@ -757,6 +757,32 @@ async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
     })
 }
 
+/// The first wait before a sign-in is tried again, doubled up to
+/// [`SIGN_IN_WAIT_MAX`].
+const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+const SIGN_IN_WAIT_MAX: Duration = Duration::from_secs(3600);
+
+use azalea::auth::AuthFailure as Failure;
+
+/// How a failed sign-in is handled. Anything that isn't an auth error
+/// (the cache file, say) is permanent, except an old-style 429 text.
+fn sign_in_failure(e: &eyre::Report) -> Failure {
+    match e.downcast_ref::<azalea::auth::AuthError>() {
+        Some(e) => e.failure(),
+        None if e.to_string().contains("HTTP 429") => Failure::RateLimited,
+        None => Failure::Permanent,
+    }
+}
+
+/// The wait before a network sign-in, 0 to 30 s, from a hash of the account:
+/// the same every start, but different between the bots of one machine.
+fn start_delay(account: &str) -> Duration {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(account.as_bytes());
+    let n = u64::from_be_bytes(h[..8].try_into().expect("8 bytes"));
+    Duration::from_millis(n % 30_000)
+}
+
 /// The account for logs: a Microsoft account is an email, kept out of them.
 fn account_label(cfg: &Config) -> &str {
     if cfg.auth == AuthMode::Microsoft {
@@ -821,25 +847,48 @@ async fn main() -> AppExit {
         println!("config ok");
         std::process::exit(0);
     }
-    let mut wait = Duration::from_secs(300);
+    if cfg.auth == AuthMode::Microsoft && !args.login {
+        // a sign-in over the network only; a cached one needs none
+        let cache = &cfg.auth_cache;
+        if azalea::auth::cache::needs_sign_in(cache, &cfg.account).await {
+            let delay = start_delay(&cfg.account);
+            println!(
+                "the sign-in needs Microsoft: waiting {:.1} s so the bots don't all ask at once",
+                delay.as_secs_f32()
+            );
+            tokio::time::sleep(delay).await;
+        }
+    }
+    let mut wait = SIGN_IN_WAIT;
     let account = loop {
         match account(&cfg, args.login).await {
             Ok(account) => break account,
             // exiting would make systemd or the panel sign in again in seconds and keep the
             // limit going; the Microsoft sign-in is already cached, so a retry doesn't ask again
-            Err(e) if e.to_string().contains("HTTP 429") => {
-                eprintln!(
-                    "can't log in as {}: too many sign-ins from this address ({e}); trying again in {} min",
-                    account_label(&cfg),
-                    wait.as_secs() / 60
-                );
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(Duration::from_secs(3600));
-            }
-            Err(e) => {
-                eprintln!("can't log in as {}: {e}", account_label(&cfg));
-                std::process::exit(1);
-            }
+            Err(e) => match sign_in_failure(&e) {
+                Failure::Permanent => {
+                    eprintln!(
+                        "can't log in as {}: {e}\nretrying won't help: sign in again with \
+                         `--login`, or check that the account owns Minecraft",
+                        account_label(&cfg)
+                    );
+                    std::process::exit(1);
+                }
+                kind => {
+                    eprintln!(
+                        "can't log in as {}: {}({e}); trying again in {} min",
+                        account_label(&cfg),
+                        if kind == Failure::RateLimited {
+                            "too many sign-ins from this address "
+                        } else {
+                            "network or server trouble "
+                        },
+                        wait.as_secs() / 60
+                    );
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(SIGN_IN_WAIT_MAX);
+                }
+            },
         }
     };
     if args.login {
