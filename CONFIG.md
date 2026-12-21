@@ -231,8 +231,8 @@ with a warning at startup.
   pearls). Use it only where public chat isn't signed and names can't be changed.
 - `strict` (default `false`): words after `word [label]` are ignored, by whisper and in
   public, so players can add random text to get past a repeated-message filter:
-  `load crew xk3j9` pulls with the label `crew`, as Pearl+ does. In public chat `load it up`
-  is a pull too. `true` takes only commands that are exactly `word [label]`.
+  `load crew xk3j9` pulls with the label `crew`, as Pearl+ does. `true` takes only commands
+  that are exactly `word [label]`.
 - `unknown_label`: what `load <word>` does when the word names none of your chambers.
   `"nearest"` (default) pulls your nearest. `"refuse"` answers with `messages.unknown_chamber`
   and pulls nothing, like Pearl+ with an unassigned keyword; then a pull needs a label you

@@ -416,10 +416,10 @@ impl api::Backend for BotApi {
         println!("console: {text}");
         let attached = attach_active(&self.bot, &self.state);
         let mut inner = self.state.inner.lock();
-        let (tick, dropped) = (inner.tick, inner.outbox.dropped());
+        let tick = inner.tick;
         match inner.outbox.send(attached, tick, text.to_owned()) {
             Some(line) => self.bot.chat(line),
-            None if inner.outbox.dropped() > dropped => {
+            None if inner.outbox.new_dropped() => {
                 return Err("too much chat is waiting to go out");
             }
             None => {}

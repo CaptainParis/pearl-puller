@@ -68,7 +68,7 @@ A `reason` is always a stable key (a failed pull, a refusal or an error) and `me
 the same in words. Refusal keys: `not_online`, `no_chamber`, `other_world`,
 `already_queued`, `queue_full`, `too_many_holds`, `too_soon`, `hold_limit`, `busy`. Request
 errors: `bad_request`, `bad_label`, `bad_name`, `bad_text`, `slow_down`, `not_whitelisted`,
-`admin_cannot_pull`, `nothing_to_cancel`, `not_attached`, `attach_off`, `bot_offline`,
+`admin_cannot_pull`, `nothing_to_cancel`, `not_attached`, `attach_off`, `bot_offline`, `chat_full`,
 `job_dropped`, `timeout`. A failed pull is `409`.
 
 Players and peers never get coordinates. Chambers are labels only. Only the admin login sees

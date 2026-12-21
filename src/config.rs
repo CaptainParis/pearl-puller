@@ -250,7 +250,7 @@ fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
     if let Some(chat) = root.get_mut("chat").and_then(Value::as_object_mut)
         && let Some(on) = chat.remove("reply_public")
     {
-        warnings.push("\"chat.reply_public\" is now \"chat.reply_to\": \"public\"".to_owned());
+        warnings.push("\"chat.reply_public\" is no longer used: replies go by whisper".to_owned());
         if on == Value::Bool(true) {
             chat.entry("reply_to")
                 .or_insert(Value::String("public".to_owned()));

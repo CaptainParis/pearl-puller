@@ -56,16 +56,25 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     if outcome == Outcome::Failed(pull::Reason::PearlMissing) {
         log_missing_pearl(&bot, &job);
     }
-    let arrived = outcome != Outcome::Pulled || wait_arrival(&bot, job.uuid, job.trapdoor).await;
+    let dimension = bot.world_name().ok().map(|w| w.to_string());
+    let arrived = outcome != Outcome::Pulled
+        || pull::before_attach(
+            wait_arrival(&bot, job.uuid, job.trapdoor),
+            attach_started(bot.clone(), state.clone()),
+        )
+        .await
+        .unwrap_or(true);
     if !arrived {
         println!("{} wasn't seen arriving at {}", job.player, job.trapdoor);
     }
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
-        finish(&bot, &state, &mut inner, attached, &job, outcome, arrived);
-        inner.last_done.retain(|_, t| t.elapsed() < PULL_LOCKOUT);
-        inner.last_done.insert(job.uuid, std::time::Instant::now());
+        finish(&bot, &state, &mut inner, attached, &job, (outcome, arrived), dimension.as_deref());
+        if outcome == Outcome::Pulled {
+            inner.last_done.retain(|_, t| t.elapsed() < PULL_LOCKOUT);
+            inner.last_done.insert(job.uuid, std::time::Instant::now());
+        }
         // the job is over for the player (the walk home isn't theirs): a new
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
@@ -115,8 +124,9 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
 /// How long the owner has to show up at the chamber after their pearl went.
 const ARRIVAL_WAIT_TICKS: u32 = 240;
 
-/// Whether the owner shows up next to the chamber at `trapdoor` (within 3
-/// blocks across and 4 up or down) within [`ARRIVAL_WAIT_TICKS`].
+/// Whether the owner shows up near the chamber at `trapdoor` (within 6
+/// blocks) within [`ARRIVAL_WAIT_TICKS`]. False at once if the bot goes
+/// offline.
 async fn wait_arrival(bot: &Client, owner: uuid::Uuid, trapdoor: BlockPos) -> bool {
     let (cx, cy, cz) = (
         f64::from(trapdoor.x) + 0.5,
@@ -125,10 +135,13 @@ async fn wait_arrival(bot: &Client, owner: uuid::Uuid, trapdoor: BlockPos) -> bo
     );
     for _ in 0..ARRIVAL_WAIT_TICKS {
         if let Some(p) = bot.entity_by_uuid(owner).and_then(|e| e.position().ok())
-            && (p.x - cx).hypot(p.z - cz) <= 3.0
-            && (p.y - cy).abs() <= 4.0
+            && (p.x - cx).hypot(p.z - cz) <= 6.0
+            && (p.y - cy).abs() <= 6.0
         {
             return true;
+        }
+        if !bot.logged_in() {
+            return false;
         }
         bot.wait_ticks(1).await;
     }
@@ -149,8 +162,8 @@ pub(super) fn finish(
     inner: &mut Inner,
     attached: bool,
     job: &Job,
-    outcome: Outcome,
-    arrived: bool,
+    (outcome, arrived): (Outcome, bool),
+    dimension: Option<&str>,
 ) {
     let public_reply = arrived && finish_goes_public(job, outcome);
     let text = if outcome == Outcome::Pulled && !arrived {
@@ -179,7 +192,8 @@ pub(super) fn finish(
     }
     let public = &state.cfg.chat.messages.pulled_public;
     if outcome == Outcome::Pulled && arrived && !public.is_empty() {
-        let text = messages::fill(public, &[("player", &job.player)]);
+        let player = pull::name_of(bot, job.uuid).unwrap_or_else(|| job.player.clone());
+        let text = messages::fill(public, &[("player", &player)]);
         let delay = state.cfg.chat.messages.public_after_pull_delay_s;
         if delay > 0.0 {
             let (bot, state, session) = (bot.clone(), state.clone(), inner.online_since);
@@ -196,8 +210,7 @@ pub(super) fn finish(
             announce(bot, inner, attached, &text);
         }
     }
-    let dimension = bot.world_name().ok().map(|w| w.to_string());
-    conclude(&state.hooks, inner, job, outcome, dimension.as_deref());
+    conclude(&state.hooks, inner, job, outcome, dimension);
 }
 
 /// The part of [`finish`] that needs nothing from the bot (so it also ends

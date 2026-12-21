@@ -321,7 +321,7 @@ pub async fn restock(
     let take = plan_take(
         &contents,
         (have_pearls, want_pearls),
-        (have_food, cfg.keep_food),
+        (have_food, if cfg.eat_below > 0 { cfg.keep_food } else { 0 }),
     );
     for slot in take {
         handle.shift_click(slot);

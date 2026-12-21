@@ -460,6 +460,8 @@ pub struct Outbox {
     /// The tick each line was queued, its priority, and the line.
     held: VecDeque<(u64, u8, String)>,
     dropped: u64,
+    /// The last line given to `send` was dropped.
+    new_dropped: bool,
     /// The tick the last line went out.
     last_sent: Option<u64>,
 }
@@ -490,6 +492,10 @@ impl Outbox {
 
     /// [`Self::send`] with a priority for when the queue is full.
     pub fn send_prio(&mut self, attached: bool, tick: u64, line: String, prio: u8) -> Option<String> {
+        self.new_dropped = false;
+        let before = self.held.len();
+        self.held.retain(|(at, _, _)| tick.saturating_sub(*at) <= OUTBOX_TTL);
+        self.dropped += (before - self.held.len()) as u64;
         if !attached && self.held.is_empty() && self.due(tick) {
             self.last_sent = Some(tick);
             return Some(line);
@@ -501,7 +507,10 @@ impl Outbox {
                 Some(i) if self.held[i].1 <= prio => {
                     self.held.remove(i);
                 }
-                _ => return None,
+                _ => {
+                    self.new_dropped = true;
+                    return None;
+                }
             }
         }
         self.held.push_back((tick, prio, line));
@@ -531,6 +540,11 @@ impl Outbox {
 
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Whether the last line given to `send` was dropped.
+    pub fn new_dropped(&self) -> bool {
+        self.new_dropped
     }
 }
 
@@ -587,6 +601,17 @@ mod tests {
         assert_eq!(out.len(), OUTBOX_CAP);
         assert_eq!(out[0], "m0");
         assert!(out.iter().all(|l| l == "m0" || l.starts_with('o')), "{out:?}");
+    }
+
+    #[test]
+    fn a_full_queue_of_stale_lines_takes_a_new_one() {
+        let mut o = Outbox::default();
+        for i in 0..OUTBOX_CAP {
+            o.send_prio(true, 0, format!("o{i}"), PRIO_OUTCOME);
+        }
+        assert_eq!(o.send_prio(true, OUTBOX_TTL + 1, "ack".into(), PRIO_ACK), None);
+        assert!(!o.new_dropped(), "the stale ones went, not the new line");
+        assert_eq!(o.release(false, OUTBOX_TTL + 2), Some("ack".to_owned()));
     }
 
     #[test]

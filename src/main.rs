@@ -346,10 +346,10 @@ fn tell_prio(
         return;
     }
     let line = inner.chat.line(player, text, public);
-    let (tick, dropped) = (inner.tick, inner.outbox.dropped());
+    let tick = inner.tick;
     match inner.outbox.send_prio(attached, tick, line, prio) {
         Some(msg) => bot.chat(msg),
-        None if inner.outbox.dropped() > dropped => {
+        None if inner.outbox.new_dropped() => {
             println!("too many replies waiting to go out: dropped one to {player}");
         }
         None => {}
@@ -686,6 +686,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                     reason: reason.map(|r| r.to_string()),
                 });
                 inner.tracker.clear();
+                inner.registry.clear_removals();
                 state.pearls.set_live(false);
                 inner.online_since = None;
                 inner.session.disconnected();
@@ -788,11 +789,14 @@ fn request_icon(bot: &Client, state: &State, last_try: bool) -> bool {
     match cfg.server_list.icon.as_str() {
         "none" => {}
         "head" => {
+            // the UUID first: reading it under the tab list's guard would
+            // take the ECS lock twice
+            let my_uuid = bot.uuid();
             let textures = bot
                 .component::<azalea::local_player::TabList>()
                 .ok()
                 .and_then(|t| {
-                    let me = t.get(&bot.uuid())?;
+                    let me = t.get(&my_uuid)?;
                     Some(me.profile.properties.map.get("textures")?.value.clone())
                 });
             if textures.is_none() && !last_try {
@@ -868,6 +872,7 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     let tick = inner.tick;
     if new_world {
         inner.tracker.clear();
+        inner.registry.clear_removals();
         state.pearls.set_live(false);
         inner.world_since = tick;
     }
@@ -972,7 +977,8 @@ fn on_tick(bot: &Client, state: &State) {
                 let standby = job.hold.as_ref().is_some_and(|h| h.get().standby);
                 let outcome = Outcome::Failed(pull::Reason::ran_out(standby));
                 println!("pull for {}: {outcome:?} (queued)", job.player);
-                finish(bot, state, &mut inner, attached, &job, outcome, true);
+                let dimension = bot.world_name().ok().map(|w| w.to_string());
+                finish(bot, state, &mut inner, attached, &job, (outcome, true), dimension.as_deref());
             }
         }
         update_server_list(bot, state, &mut inner);
@@ -1318,6 +1324,19 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                     messages::fill(&state.cfg.chat.messages.limit_reached, &[("limit", &limit)]);
                 tell(bot, inner, attach_active(bot, state), &name, &text, false);
             }
+        }
+        Some(owner)
+            if inner
+                .registry
+                .chambers
+                .iter()
+                .find(|c| c.is_at(trapdoor, dim))
+                .is_some_and(|c| c.owner != owner && pull::name_of(bot, c.owner).is_none()) =>
+        {
+            // the chamber's owner is offline, so their pearl isn't loaded:
+            // it is still theirs, and a pull would take both pearls
+            println!("a pearl of {owner} landed in an offline player's chamber at {trapdoor}: not saved");
+            inner.tracker.ignore(id);
         }
         Some(owner) => {
             let new = inner.registry.upsert(Chamber {

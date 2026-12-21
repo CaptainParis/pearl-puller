@@ -166,11 +166,11 @@ impl Registry {
             }
             self.dirty = true;
         }
-        let dimension = c.dimension.clone();
+        let dimension = c.dimension().to_owned();
         match self
             .chambers
             .iter_mut()
-            .find(|old| old.is_at(c.trapdoor, dimension.as_deref()))
+            .find(|old| old.is_at(c.trapdoor, Some(&dimension)))
         {
             Some(old) if old.owner == c.owner && old.pearl_uuid == c.pearl_uuid => {
                 if old.pos != c.pos {
@@ -263,7 +263,7 @@ impl Registry {
         if self
             .chambers
             .iter()
-            .any(|o| o.pearl_uuid == pearl || o.is_at(c.trapdoor, c.dimension.as_deref()))
+            .any(|o| o.pearl_uuid == pearl || o.is_at(c.trapdoor, Some(c.dimension())))
         {
             return None;
         }
@@ -271,6 +271,14 @@ impl Registry {
         self.dirty = true;
         self.chambers.push(c);
         self.chambers.last()
+    }
+
+    /// Forget removals not confirmed yet: the bot left that world, so it
+    /// can't tell any more whether those pearls went.
+    pub fn clear_removals(&mut self) {
+        for c in &mut self.chambers {
+            c.removed_at = None;
+        }
     }
 
     /// The pearl is back in view, so an unconfirmed removal was not the end.
@@ -318,7 +326,9 @@ impl Registry {
             let confirmed = c.removed_at.filter(|t| tick >= t + REMOVAL_CONFIRM_TICKS);
             let broken = trapdoor_ok(c.trapdoor) == Some(false);
             if broken || (confirmed.is_some() && owner_online(c.owner)) {
-                if !broken {
+                if broken {
+                    c.removed_at = None;
+                } else {
                     remember_label(used, c);
                     keep_gone(gone, c);
                 }
@@ -558,6 +568,28 @@ mod tests {
         let path = dir.join("chambers.json");
         let _ = fs::remove_file(&path);
         Registry::load(path).unwrap()
+    }
+
+    #[test]
+    fn a_legacy_chamber_is_in_the_overworld_only() {
+        let mut r = registry("legacy_dim");
+        let mut nether = chamber(0, 1, 100);
+        nether.dimension = Some("minecraft:the_nether".to_owned());
+        r.upsert(nether);
+        // the same coordinates in the overworld, saved before dimensions
+        assert!(r.upsert(chamber(0, 2, 200)));
+        assert_eq!(r.chambers.len(), 2);
+    }
+
+    #[test]
+    fn leaving_the_world_forgets_unconfirmed_removals() {
+        let mut r = registry("clear_removals");
+        let mut c = chamber(0, 1, 100);
+        c.removed_at = Some(5);
+        r.chambers.push(c);
+        r.clear_removals();
+        assert!(r.chambers[0].removed_at.is_none());
+        assert!(r.sweep_ow(1000, |_| Some(true), |_| true).is_empty());
     }
 
     #[test]

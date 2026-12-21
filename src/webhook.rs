@@ -413,7 +413,7 @@ fn retry_after(res: &reqwest::Response) -> Option<Duration> {
         .ok()?
         .parse()
         .ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 #[cfg(test)]

@@ -42,7 +42,8 @@ the rest.
    from the spawn packet and never guesses the owner. A pearl whose thrower it can't see
    within about 2 seconds is never pullable.
 3. After about 5 seconds the chamber is registered to you and the bot whispers
-   `pearl saved`. A trapdoor with pearls from more than one person is ignored.
+   `pearl saved`. A trapdoor with pearls from more than one person is ignored, and a pearl
+   thrown into someone else's chamber while they're offline isn't saved.
 
 Chambers are saved to `chambers.json`. A chamber is forgotten once it is pulled, or when
 its trapdoor or pearl is gone; [CONFIG.md](CONFIG.md) has the exact rules under
