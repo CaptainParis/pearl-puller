@@ -390,7 +390,7 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   chat, at most `max` lines (1 to 1000, default 100), and sends it to a client when it attaches,
   and to spectators too with `spectators` (on). Only an owner changes it.
 - `coord_obf` (EXPERIMENTAL): `mode` `off` or `constant`; `constant` shifts x and z by
-  `offset_x` and `offset_z`, multiples of 16 within 100 million, for pilots and spectators
+  `offset_x` and `offset_z`, multiples of 16 within 3,554,416 blocks, for pilots and spectators
   who aren't owners, and for owners with `owners`. It reaches clients that connect after a
   change. The offsets are never shown in chat or in `/pp settings`. See the README for what
   it doesn't cover. Only an owner changes it (`/pp coordobf`).
