@@ -8,6 +8,9 @@ use crate::{
     request::{Deny, Refusal},
 };
 
+/// How long after a pearl went the owner is reminded once more.
+pub const PEARL_GONE_REMINDER: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Messages {
@@ -34,6 +37,10 @@ pub struct Messages {
     pub other_world: String,
     /// Answer to `forget`. `{label}` (empty if it had none). Never coordinates.
     pub forgot: String,
+    /// A chamber's pearl went without a pull (whispered when it is seen,
+    /// and once more after [`PEARL_GONE_REMINDER`] if no new pearl came).
+    /// `{label}`.
+    pub pearl_gone: String,
     /// `forget` named a chamber the player doesn't have.
     pub unknown_chamber: String,
     pub not_online: String,
@@ -98,6 +105,7 @@ impl Default for Messages {
             bad_label: s("a name is 1 to 32 letters, digits, - or _"),
             other_world: s("your pearls are in another world"),
             forgot: s("forgot chamber {label}"),
+            pearl_gone: s("your pearl ({label}) is gone, throw a new one"),
             unknown_chamber: s("you have no pearl by that name"),
             not_online: s("you must be online"),
             busy: s("busy"),
@@ -165,7 +173,7 @@ impl Messages {
     /// Every template the bot may say, with its config key (the two unused
     /// ones too: they are checked like the rest).
     pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let own: [(&'static str, &str); 22] = [
+        let own: [(&'static str, &str); 23] = [
             ("saved", &self.saved),
             ("limit_reached", &self.limit_reached),
             ("on_my_way", &self.on_my_way),
@@ -178,6 +186,7 @@ impl Messages {
             ("bad_label", &self.bad_label),
             ("other_world", &self.other_world),
             ("forgot", &self.forgot),
+            ("pearl_gone", &self.pearl_gone),
             ("unknown_chamber", &self.unknown_chamber),
             ("not_online", &self.not_online),
             ("busy", &self.busy),
@@ -236,6 +245,11 @@ impl Messages {
     /// `forgot chamber ` with a space at the end).
     pub fn forgot(&self, label: Option<&str>) -> String {
         Self::fill_label(&self.forgot, label, &[("pos", &"")])
+    }
+
+    /// `pearl_gone` with the chamber's label, or without the parens.
+    pub fn pearl_gone(&self, label: Option<&str>) -> String {
+        Self::fill_label(&self.pearl_gone, label, &[])
     }
 
     /// The end of a `pull` answer: pearls left after this one.
@@ -347,6 +361,8 @@ mod tests {
         let mut m = Messages::default();
         assert_eq!(m.forgot(Some("base")), "forgot chamber base");
         assert_eq!(m.forgot(None), "forgot chamber", "no space at the end");
+        assert_eq!(m.pearl_gone(Some("base")), "your pearl (base) is gone, throw a new one");
+        assert_eq!(m.pearl_gone(None), "your pearl is gone, throw a new one");
         m.forgot = s("forgot {label} at {pos} for good");
         assert_eq!(m.forgot(Some("x")), "forgot x at  for good");
         assert_eq!(m.forgot(None), "forgot at for good");
@@ -362,7 +378,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len());
-        assert_eq!(keys.len(), 22 + 1 + 12);
+        assert_eq!(keys.len(), 23 + 1 + 12);
         assert!(
             m.all()
                 .any(|(k, t)| k == "reasons.stuck" && t == m.reasons.stuck)

@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use super::{
     BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, PULL_LOCKOUT, State, announce, attach_active, attach_started,
-    job_queued, record_outcome, tell, unix_now,
+    job_queued, record_outcome, tell_prio, unix_now,
 };
 use crate::pull::Outcome;
 use crate::request::Job;
@@ -169,7 +169,13 @@ pub(super) fn finish(
     if outcome != Outcome::Failed(pull::Reason::Cancelled)
         && let Some(name) = pull::name_of(bot, job.uuid)
     {
-        tell(bot, inner, attached, &name, &text, public_reply);
+        tell_prio(
+            bot,
+            inner,
+            attached,
+            (&name, &text, public_reply),
+            crate::request::PRIO_OUTCOME,
+        );
     }
     let public = &state.cfg.chat.messages.pulled_public;
     if outcome == Outcome::Pulled && arrived && !public.is_empty() {

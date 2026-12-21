@@ -452,12 +452,13 @@ impl Replies {
 /// person drives, so a "busy" or a late "failed: bot is being controlled"
 /// would be lost. Those are held and sent after the detach.
 ///
-/// Up to [`OUTBOX_CAP`] lines wait, for at most [`OUTBOX_TTL`] ticks; a new
-/// line beyond the cap drops the oldest (dropped lines are counted).
+/// Up to [`OUTBOX_CAP`] lines wait, for at most [`OUTBOX_TTL`] ticks. A new
+/// line beyond the cap drops the oldest of the least important ones, or
+/// itself if every waiting line matters more (dropped lines are counted).
 #[derive(Default)]
 pub struct Outbox {
-    /// The tick each line was queued, and the line.
-    held: VecDeque<(u64, String)>,
+    /// The tick each line was queued, its priority, and the line.
+    held: VecDeque<(u64, u8, String)>,
     dropped: u64,
     /// The tick the last line went out.
     last_sent: Option<u64>,
@@ -468,6 +469,10 @@ pub const OUTBOX_CAP: usize = 8;
 pub const OUTBOX_GAP: u64 = 20;
 /// A held line older than this (2 min) is stale and dropped.
 pub const OUTBOX_TTL: u64 = 2400;
+/// Priorities: acks and answers, other lines, how a pull ended.
+pub const PRIO_ACK: u8 = 0;
+pub const PRIO_NORMAL: u8 = 1;
+pub const PRIO_OUTCOME: u8 = 2;
 
 impl Outbox {
     fn due(&self, tick: u64) -> bool {
@@ -480,15 +485,26 @@ impl Outbox {
     /// wait to go out first, or less than [`OUTBOX_GAP`] ticks after the
     /// last line (it is held then, and comes out of [`Self::release`]).
     pub fn send(&mut self, attached: bool, tick: u64, line: String) -> Option<String> {
+        self.send_prio(attached, tick, line, PRIO_NORMAL)
+    }
+
+    /// [`Self::send`] with a priority for when the queue is full.
+    pub fn send_prio(&mut self, attached: bool, tick: u64, line: String, prio: u8) -> Option<String> {
         if !attached && self.held.is_empty() && self.due(tick) {
             self.last_sent = Some(tick);
             return Some(line);
         }
         if self.held.len() >= OUTBOX_CAP {
-            self.held.pop_front();
             self.dropped += 1;
+            let least = (0..self.held.len()).min_by_key(|&i| (self.held[i].1, i));
+            match least {
+                Some(i) if self.held[i].1 <= prio => {
+                    self.held.remove(i);
+                }
+                _ => return None,
+            }
         }
-        self.held.push_back((tick, line));
+        self.held.push_back((tick, prio, line));
         None
     }
 
@@ -497,7 +513,7 @@ impl Outbox {
         if attached || !self.due(tick) {
             return None;
         }
-        while let Some((at, line)) = self.held.pop_front() {
+        while let Some((at, _, line)) = self.held.pop_front() {
             if tick.saturating_sub(at) <= OUTBOX_TTL {
                 self.last_sent = Some(tick);
                 return Some(line);
@@ -548,6 +564,29 @@ mod tests {
             .collect();
         assert_eq!(out, want);
         assert_eq!(o.send(false, 9000, "b".into()), Some("b".to_owned()));
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_outcomes() {
+        let mut o = Outbox::default();
+        for i in 0..OUTBOX_CAP {
+            let prio = if i == 0 { PRIO_OUTCOME } else { PRIO_ACK };
+            assert_eq!(o.send_prio(true, 0, format!("m{i}"), prio), None);
+        }
+        // an ack drops the oldest ack, never the outcome
+        assert_eq!(o.send_prio(true, 0, "ack".into(), PRIO_ACK), None);
+        // fill the rest with outcomes: then an ack is the one dropped
+        for i in 0..OUTBOX_CAP - 1 {
+            o.send_prio(true, 0, format!("o{i}"), PRIO_OUTCOME);
+        }
+        assert_eq!(o.send_prio(true, 0, "late ack".into(), PRIO_ACK), None);
+        let mut out = Vec::new();
+        for t in 1..OUTBOX_GAP * 20 {
+            out.extend(o.release(false, t * OUTBOX_GAP));
+        }
+        assert_eq!(out.len(), OUTBOX_CAP);
+        assert_eq!(out[0], "m0");
+        assert!(out.iter().all(|l| l == "m0" || l.starts_with('o')), "{out:?}");
     }
 
     #[test]

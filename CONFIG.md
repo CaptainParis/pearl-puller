@@ -251,7 +251,9 @@ with a warning at startup.
 - Every line the bot says is one chat line: `whisper_format`, `public_format`, the
   `anti_spam` settings and all `messages` can't contain a line break or `§` (servers kick
   for both). The bot sends at most one line a second, whoever it is for; lines that come
-  faster wait their turn (up to 8 for at most 2 minutes; past 8, the oldest is dropped).
+  faster wait their turn (up to 8 for at most 2 minutes). Past 8, the oldest of the least
+  important lines is dropped: how a pull ended beats other lines, which beat acks like
+  `on my way` or `pearl saved`.
 - A pull by chat within 10 seconds after your last one ended is ignored, so a line sent
   twice doesn't pull a second chamber.
 - `anti_spam` (on by default): appends a random tag to every line the bot sends, so a server's
@@ -279,6 +281,7 @@ with a warning at startup.
   | `other_world` | your pearls are in another world | |
   | `bad_label` | a name is 1 to 32 letters, digits, - or _ | |
   | `forgot` | forgot chamber {label} | `{label}` |
+  | `pearl_gone` | your pearl ({label}) is gone, throw a new one (whispered when a chamber's pearl goes without a pull, and again 5 min later if no new pearl is saved there; `""` turns it off) | `{label}` |
   | `unknown_chamber` | you have no pearl by that name (`forget`, and `load` with `unknown_label: "refuse"`) | |
   | `not_online` | you must be online | |
   | `busy` | busy | |

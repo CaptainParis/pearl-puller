@@ -331,12 +331,23 @@ fn announce(bot: &Client, inner: &mut Inner, attached: bool, text: &str) {
 /// if a person is attached (the bot's own chat doesn't reach the server
 /// meanwhile). An empty `text` sends nothing.
 fn tell(bot: &Client, inner: &mut Inner, attached: bool, player: &str, text: &str, public: bool) {
+    tell_prio(bot, inner, attached, (player, text, public), request::PRIO_ACK);
+}
+
+/// [`tell`] with an outbox priority.
+fn tell_prio(
+    bot: &Client,
+    inner: &mut Inner,
+    attached: bool,
+    (player, text, public): (&str, &str, bool),
+    prio: u8,
+) {
     if text.is_empty() {
         return;
     }
     let line = inner.chat.line(player, text, public);
     let (tick, dropped) = (inner.tick, inner.outbox.dropped());
-    match inner.outbox.send(attached, tick, line) {
+    match inner.outbox.send_prio(attached, tick, line, prio) {
         Some(msg) => bot.chat(msg),
         None if inner.outbox.dropped() > dropped => {
             println!("too many replies waiting to go out: dropped one to {player}");
@@ -1032,6 +1043,9 @@ fn on_tick(bot: &Client, state: &State) {
                 "forgot chamber at {} (owner {}, pearl {}, why {why})",
                 c.trapdoor, c.owner, c.pearl_uuid
             );
+            if why == "pearl_gone" && whitelisted(&state.cfg.whitelist, c.owner) {
+                remind_pearl_gone(bot, state, &mut inner, &c);
+            }
             state.hooks.send(Hook::ChamberForgotten {
                 owner: c.owner,
                 trapdoor: c.trapdoor,
@@ -1419,6 +1433,38 @@ fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
             .windows(7)
             .any(|w| w.eq_ignore_ascii_case(b"whisper"));
     marked && text.split_whitespace().any(|w| words.word(w).is_some())
+}
+
+/// Tell the owner their chamber's pearl went without a pull, and once more
+/// after [`messages::PEARL_GONE_REMINDER`] unless a new pearl is saved there
+/// meanwhile.
+fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber) {
+    let text = state.cfg.chat.messages.pearl_gone(c.label.as_deref());
+    if text.is_empty() {
+        return;
+    }
+    if let Some(name) = pull::name_of(bot, c.owner) {
+        let attached = attach_active(bot, state);
+        tell_prio(bot, inner, attached, (&name, &text, false), request::PRIO_NORMAL);
+    }
+    let (bot, state, owner, trapdoor) = (bot.clone(), state.clone(), c.owner, c.trapdoor);
+    let session = inner.online_since;
+    tokio::spawn(async move {
+        tokio::time::sleep(messages::PEARL_GONE_REMINDER).await;
+        let Some(name) = pull::name_of(&bot, owner) else {
+            return;
+        };
+        let attached = attach_active(&bot, &state);
+        let mut inner = state.inner.lock();
+        let refilled = inner
+            .registry
+            .chambers
+            .iter()
+            .any(|c| c.owner == owner && c.trapdoor == trapdoor);
+        if inner.online_since.is_some() && inner.online_since == session && !refilled {
+            tell_prio(&bot, &mut inner, attached, (&name, &text, false), request::PRIO_NORMAL);
+        }
+    });
 }
 
 /// A chat pull this soon after the player's last one ended is ignored: a
