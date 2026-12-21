@@ -308,6 +308,11 @@ pub struct Totem {
 }
 
 impl Totem {
+    #[cfg(test)]
+    pub fn start_swap(&mut self) {
+        self.swapping = Some((0, 0));
+    }
+
     /// Whether a hotbar slot was chosen for a swap that hasn't happened
     /// yet. Nothing else may change the held slot meanwhile (auto-kill
     /// choosing its weapon would undo it, over and over), and

@@ -210,14 +210,17 @@ pub struct ApiConfig {
     pub enabled: bool,
     pub bind: String,
     /// Player UUID -> API password.
+    #[serde(skip_serializing)]
     pub users: HashMap<Uuid, String>,
     /// Password of the `admin` login (management TUI).
+    #[serde(skip_serializing)]
     pub admin_password: String,
     /// A second listener for the `peer` login only (a hub acting for
     /// players, labels and states only). Must be a Tailscale address
     /// (100.64.0.0/10 or fd7a:115c:a1e0::/48). Empty turns it off.
     pub peer_bind: String,
     /// Password of the `peer` login. Needed with `peer_bind`.
+    #[serde(skip_serializing)]
     pub peer_password: String,
     /// Let `bind` be an address other than loopback or Tailscale. Basic
     /// auth is plaintext: only behind a TLS proxy.
@@ -360,6 +363,16 @@ impl Config {
     }
 
     pub fn parse(json: &str) -> eyre::Result<Self> {
+        Self::parse_with(json, true)
+    }
+
+    /// `parse` without reading the server list icon file (a settings check
+    /// must not depend on the disk).
+    pub fn parse_live(json: &str) -> eyre::Result<Self> {
+        Self::parse_with(json, false)
+    }
+
+    fn parse_with(json: &str, icon_file: bool) -> eyre::Result<Self> {
         let mut value: serde_json::Value = serde_json::from_str(json)?;
         let warnings = migrate_old_keys(&mut value);
         // the text parse gives the line and column of a mistake
@@ -484,7 +497,10 @@ impl Config {
                 .plugin()
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
-            attach.server_list.check().map_err(|e| eyre::eyre!(e))?;
+            attach
+                .server_list
+                .check(icon_file)
+                .map_err(|e| eyre::eyre!(e))?;
             attach.check_commands().map_err(|e| eyre::eyre!(e))?;
             if matches!(attach.refresh, RefreshMode::On) && config.view_distance <= 2 {
                 eyre::bail!("attach.refresh = \"on\" requires view_distance > 2");

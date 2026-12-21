@@ -38,10 +38,11 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     );
     settle_home_here(&bot, &state);
     let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
+    let cfg = state.cfg();
     let opts = pull::PullOpts {
-        reach: state.cfg().reach,
-        max_clicks: state.cfg().max_clicks,
-        verify_ticks: state.cfg().verify_ticks,
+        reach: cfg.reach,
+        max_clicks: cfg.max_clicks,
+        verify_ticks: cfg.verify_ticks,
     };
     let outcome = pull::unless_attached(
         pull::run(&bot, &job, &opts, &state.server, deadline, &phase),
@@ -90,9 +91,10 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     // no pearls to hand over (no supply barrel, or it ran dry): no wait;
     // someone else waiting goes first too: their pull beats a courtesy
     let next_waiting = !state.inner.lock().queue.is_empty();
+    let drop_n = state.cfg().drop_pearls;
     if outcome == Outcome::Pulled
         && arrived
-        && state.cfg().drop_pearls > 0
+        && drop_n > 0
         && !next_waiting
         && supplies::pearls(&bot) > 0
     {
@@ -101,15 +103,11 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
             bot.wait_ticks(20).await;
             // the inventory is open meanwhile: auto-totem keeps off
             let _hands = state.hands.take();
-            supplies::drop_pearls(&bot, job.uuid, state.cfg().drop_pearls).await
+            supplies::drop_pearls(&bot, job.uuid, drop_n).await
         };
         match pull::before_attach(drop, attach_started(bot.clone(), state.clone())).await {
-            Some(n) if n < state.cfg().drop_pearls => {
-                println!(
-                    "out of pearls: dropped {n} of {} for {}",
-                    state.cfg().drop_pearls,
-                    job.player
-                );
+            Some(n) if n < drop_n => {
+                println!("out of pearls: dropped {n} of {drop_n} for {}", job.player);
             }
             Some(n) => println!("dropped {n} pearls for {}", job.player),
             None => {}
@@ -174,17 +172,14 @@ pub(super) fn finish(
     (outcome, arrived): (Outcome, bool),
     dimension: Option<&str>,
 ) {
+    let cfg = state.cfg();
     let public_reply = arrived && finish_goes_public(job, outcome);
     let text = if outcome == Outcome::Pulled && !arrived {
-        state.cfg().chat.messages.pulled_unseen.clone()
+        cfg.chat.messages.pulled_unseen.clone()
     } else if public_reply {
-        state.cfg().chat.messages.pulled.clone()
+        cfg.chat.messages.pulled.clone()
     } else {
-        state
-            .cfg()
-            .chat
-            .messages
-            .outcome_for(outcome, job.label.as_deref())
+        cfg.chat.messages.outcome_for(outcome, job.label.as_deref())
     };
     // an arm made while they were offline has no name yet; a whisper to
     // someone offline goes nowhere; a cancel was their own doing
@@ -199,12 +194,11 @@ pub(super) fn finish(
             crate::request::PRIO_OUTCOME,
         );
     }
-    let cfg = state.cfg();
     let public = &cfg.chat.messages.pulled_public;
     if outcome == Outcome::Pulled && arrived && !public.is_empty() {
         let player = pull::name_of(bot, job.uuid).unwrap_or_else(|| job.player.clone());
         let text = messages::fill(public, &[("player", &player)]);
-        let delay = state.cfg().chat.messages.public_after_pull_delay_s;
+        let delay = cfg.chat.messages.public_after_pull_delay_s;
         if delay > 0.0 {
             let (bot, state, session) = (bot.clone(), state.clone(), inner.online_since);
             tokio::spawn(async move {

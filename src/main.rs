@@ -1769,8 +1769,9 @@ fn throttled_once(key: &str) -> bool {
 }
 
 fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
-    let words = &state.cfg().chat.commands;
-    let strict = state.cfg().chat.strict;
+    let cfg = state.cfg();
+    let words = &cfg.chat.commands;
+    let strict = cfg.chat.strict;
     let (name, content, public) = chat::split(chat);
     let Some(name) = name else {
         if matches!(chat, ChatPacket::System(_))
@@ -1789,12 +1790,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         return;
     }
     let content = if public {
-        match state.cfg().chat.public_command(&content) {
+        match cfg.chat.public_command(&content) {
             Some(command) => command.to_owned(),
             None => {
-                if !state.cfg().chat.public_commands
-                    && request::parse(&content, words, strict).is_some()
-                {
+                if !cfg.chat.public_commands && request::parse(&content, words, strict).is_some() {
                     log_ignored(
                         &name,
                         "it was said in public chat and public commands are off (chat.public_commands)",
@@ -1820,10 +1819,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // Unless public_system_chat is on (2b2t, like Pearl+): then a plain
     // "<Name> text" line counts, the name looked up in the tab list
     let system_public = public && !matches!(chat, ChatPacket::Player(_));
-    if system_public && state.cfg().chat.system_sender(text) != Some(name.as_str()) {
+    if system_public && cfg.chat.system_sender(text) != Some(name.as_str()) {
         log_ignored(
             &name,
-            if state.cfg().chat.public_system_chat {
+            if cfg.chat.public_system_chat {
                 "a system message that isn't a plain \"<Name> text\" line"
             } else {
                 "the server sent it as a system message, not as the player's own chat \
@@ -1860,7 +1859,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         log_ignored(&name, "not on the bot's whitelist");
         return;
     }
-    let m = &state.cfg().chat.messages;
+    let m = &cfg.chat.messages;
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let dimension = bot.world_name().ok().map(|w| w.to_string());
@@ -1930,7 +1929,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             None => ("refused", m.unknown_chamber.clone()),
         },
         Command::Pull(Some(label))
-            if state.cfg().chat.unknown_label == chat::UnknownLabel::Refuse
+            if cfg.chat.unknown_label == chat::UnknownLabel::Refuse
                 && inner
                     .registry
                     .choose(uuid, Some(&label), from, dim)
@@ -1955,7 +1954,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             } else if inner.running() == Some(uuid) {
                 Err(Refusal::Denied(request::Deny::AlreadyQueued))
             } else {
-                let label = (label.as_deref(), state.cfg().chat.unknown_label);
+                let label = (label.as_deref(), cfg.chat.unknown_label);
                 let (registry, queue) = (&inner.registry, &mut inner.queue);
                 request_pull(registry, queue, player, label, (from, dim), None, public)
                     .map(|n| (n + busy, false))

@@ -10,9 +10,9 @@ use std::{
 };
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerListConfig {
     /// While the bot is in game. `§` colour codes work, `\n` starts the
@@ -283,9 +283,11 @@ impl ServerListConfig {
         }
     }
 
-    pub fn check(&self) -> Result<(), String> {
+    /// `icon_file`: also read the icon file.
+    pub fn check(&self, icon_file: bool) -> Result<(), String> {
         match self.icon.as_str() {
             "head" | "none" => Ok(()),
+            _ if !icon_file => Ok(()),
             path => icon_from_file(path)
                 .map(|_| ())
                 .map_err(|e| format!("attach.server_list.icon: {e}")),

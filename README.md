@@ -138,11 +138,11 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp leave` | disconnect and give the bot back |
 | `/pp help` | this list |
 
-Settings apply at once, except these: `server`, `account`, `auth`, `auth_cache`, `api.*` and
-`attach.*` (but `attach.commands` and `attach.chat_prefix`) apply after a restart, and
-`view_distance` at the next login. They are kept and the bot says so. Secrets (`api.users`,
-`api.admin_password`, `api.peer_password`, `webhooks`) only show as set or unset and can't be
-set here, and `chambers_file` is config.json's alone.
+Settings apply at once, except `view_distance` (the next login). `server`, `auth`, `auth_cache`,
+`api.*`, `attach.*` (but `attach.commands` and `attach.chat_prefix`) and `chambers_file` are
+config.json's alone, and so are `home` (use `/pp home`) and `attach.allow` (use `/pp whitelist`).
+Secrets (`account`, `api.users`, `api.admin_password`, `api.peer_password`, `webhooks`) only show
+as set or unset and can't be set here.
 
 What these commands change is kept in `station.json` next to `chambers.json` (`settings`
 holds the changed settings, shaped like config.json) and wins over the config, across

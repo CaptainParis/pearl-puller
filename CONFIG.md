@@ -242,10 +242,11 @@ one. A change is accepted only if the merged config passes the checks of this fi
 
 - Applied at once: everything except the next two lists.
 - Next login: `view_distance`.
-- After a restart (kept, the running config doesn't change): `server`, `account`, `auth`,
-  `auth_cache`, `api.*`, `attach.*` except `attach.commands` and `attach.chat_prefix`.
-- Never shown or set: `api.users`, `api.admin_password`, `api.peer_password` and `webhooks`
-  (shown as set or unset). `chambers_file` can only be set here.
+- Only in this file: `server`, `auth`, `auth_cache`, `api.*`, `attach.*` except
+  `attach.commands` and `attach.chat_prefix`, `chambers_file`; `home` and `attach.allow` are set
+  with `/pp home` and `/pp whitelist`.
+- Never shown or set: `account`, `api.users`, `api.admin_password`, `api.peer_password` and
+  `webhooks` (shown as set or unset).
 
 Errors name the config file. `pearl_puller config.json --check` checks the config and the
 chambers file and exits. Old keys `public_chat`, `saved_message` and `chat.reply_public`

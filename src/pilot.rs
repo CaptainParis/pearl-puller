@@ -114,8 +114,8 @@ pub fn is_command(word: &str) -> bool {
 /// A switch word as the JSON it means.
 fn onoff(w: &str) -> Option<String> {
     match w {
-        "on" | "true" | "yes" | "enable" | "1" => Some("true".to_owned()),
-        "off" | "false" | "no" | "disable" | "0" => Some("false".to_owned()),
+        "on" | "true" | "yes" | "enable" => Some("true".to_owned()),
+        "off" | "false" | "no" | "disable" => Some("false".to_owned()),
         _ => None,
     }
 }
@@ -242,7 +242,9 @@ pub fn parse(command: &str) -> Command {
         "base" | "name" => Command::Base(args.join(" ")),
         // nothing after these: "/pp reset no" must not count as a reset
         "home" if args.is_empty() => Command::Home,
+        "home" => Command::Usage("home"),
         "reset" if args.is_empty() => Command::Reset,
+        "reset" => Command::Usage("reset"),
         "setup" => Command::Setup(args.join(" ")),
         "whitelist" | "wl" => Command::Whitelist(args.iter().map(|a| (*a).to_owned()).collect()),
         "killaura" | "ka" => killaura(&l),
@@ -778,10 +780,20 @@ fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
         Ok(l) => l,
         Err(e) => return vec![format!("§b[pp] §c{e}")],
     };
+    let home = inner.station.home.as_ref().map(|h| {
+        let p = h.pos;
+        crate::settings::show(&serde_json::json!([p.x, p.y, p.z]))
+    });
     let mut lines: Vec<String> = list
         .iter()
         .take(LIST_LINES)
         .map(|e| {
+            // /pp home's spot is the home, not config.json's
+            if e.path == "home"
+                && let Some(home) = &home
+            {
+                return format!("§7home §f{home} §8/pp home");
+            }
             if e.group {
                 return format!("§b{} §7({}) /pp settings {}", e.path, e.value, e.path);
             }
@@ -1028,7 +1040,11 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                     &state.base.boot,
                     &path,
                 );
-                let value = now.ok().and_then(|e| e.into_iter().next()).map(|e| e.value);
+                let value = now
+                    .ok()
+                    .filter(|e| e.len() == 1)
+                    .and_then(|e| e.into_iter().next())
+                    .map(|e| e.value);
                 vec![format!(
                     "§b[pp] §f{path} §7back to config.json{}",
                     value.map_or_else(String::new, |v| format!(": §f{v}"))
@@ -1079,6 +1095,34 @@ mod tests {
     use azalea::protocol::packets::ProtocolPacket;
 
     use super::*;
+
+    #[test]
+    fn numbers_are_numbers_not_switches() {
+        let change = |p, v: &str| Command::Change(p, v.to_owned());
+        for (said, want) in [
+            ("pp killaura 1", change("auto_kill.range", "1")),
+            ("pp killaura 0", change("auto_kill.range", "0")),
+            ("pp afk 1", change("anti_afk.every_s", "1")),
+            ("pp look 0", change("auto_look.range", "0")),
+            ("pp look 1", change("auto_look.range", "1")),
+            ("pp killaura on", change("auto_kill.enabled", "true")),
+            ("pp killaura false", change("auto_kill.enabled", "false")),
+            ("pp afk off", change("anti_afk.enabled", "false")),
+            ("pp look true", change("auto_look.enabled", "true")),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+    }
+
+    #[test]
+    fn home_and_reset_with_words_say_how_to_use_them() {
+        assert_eq!(parse("pp home x"), Command::Usage("home"));
+        assert_eq!(parse("pp reset no"), Command::Usage("reset"));
+        assert_eq!(parse("home base"), Command::Usage("home"));
+        assert_eq!(parse("pp home"), Command::Home);
+        assert_eq!(parse("pp reset"), Command::Reset);
+        assert!(is_command("home") && is_command("reset"));
+    }
 
     #[test]
     fn commands() {

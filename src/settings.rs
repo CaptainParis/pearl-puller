@@ -5,7 +5,8 @@
 //!
 //! Most settings apply at once ([`apply`]). The rest are restart-only: kept
 //! in station.json and applied at the next start (the running config keeps
-//! the value it started with). Secrets are never shown or set here.
+//! the value it started with). Secrets are never shown or set here, and
+//! what could cut the bot off or open it up is set in config.json only.
 
 use std::{
     sync::{Arc, OnceLock},
@@ -33,13 +34,24 @@ pub enum Kind {
 }
 
 const SECRET: &[&str] = &[
+    "account",
     "api.users",
     "api.admin_password",
     "api.peer_password",
     "webhooks",
 ];
-const LOCKED: &[&str] = &["chambers_file"];
-const RESTART: &[&str] = &["server", "account", "auth", "auth_cache", "api", "attach"];
+const LOCKED: &[&str] = &[
+    "chambers_file",
+    "server",
+    "auth",
+    "auth_cache",
+    "api",
+    "attach",
+    "home",
+];
+/// Applies at the next start. Nothing now: what needs one is locked. Old
+/// station.json files may still hold such values; they apply at the start.
+const RESTART: &[&str] = &[];
 const LIVE_IN_RESTART: &[&str] = &["attach.commands", "attach.chat_prefix"];
 const LOGIN: &[&str] = &["view_distance"];
 
@@ -49,7 +61,7 @@ fn under(path: &str, rule: &str) -> bool {
 
 /// How `path` applies. A group that holds a secret counts as secret.
 pub fn kind(path: &str) -> Kind {
-    kind_of(path, true)
+    kind_of(&normalize(path), true)
 }
 
 fn kind_of(path: &str, groups: bool) -> Kind {
@@ -59,10 +71,10 @@ fn kind_of(path: &str, groups: bool) -> Kind {
     }
     if any(SECRET) {
         Kind::Secret
-    } else if any(LOCKED) {
-        Kind::Locked
     } else if any(LIVE_IN_RESTART) {
         Kind::Live
+    } else if any(LOCKED) {
+        Kind::Locked
     } else if any(RESTART) {
         Kind::Restart
     } else if any(LOGIN) {
@@ -140,7 +152,7 @@ fn live_value(base: &Base, over: &Overrides) -> Value {
 }
 
 fn parse(v: &Value) -> Result<Config, String> {
-    Config::parse(&v.to_string()).map_err(|e| e.to_string())
+    Config::parse_live(&v.to_string()).map_err(|e| e.to_string())
 }
 
 /// Parse config.json with `over` on top, both as it will be at the next
@@ -155,11 +167,10 @@ pub fn check(base: &Base, over: &Overrides) -> Result<Config, String> {
 // paths
 
 /// `Auto-Kill.Range` as `auto_kill.range`.
+/// Empty parts are dropped: `api..users` is `api.users`.
 pub fn normalize(path: &str) -> String {
-    path.trim()
-        .trim_matches('.')
-        .to_ascii_lowercase()
-        .replace('-', "_")
+    let path = path.trim().to_ascii_lowercase().replace('-', "_");
+    segments(&path).collect::<Vec<_>>().join(".")
 }
 
 fn segments(path: &str) -> impl Iterator<Item = &str> {
@@ -225,6 +236,11 @@ fn schema() -> &'static Value {
         if let Some(o) = v.as_object_mut() {
             o.insert("attach".into(), attach_stub());
             o.insert("webhooks".into(), json!({}));
+            if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
+                api.insert("users".into(), json!({}));
+                api.insert("admin_password".into(), json!(""));
+                api.insert("peer_password".into(), json!(""));
+            }
         }
         v
     })
@@ -234,13 +250,13 @@ fn attach_stub() -> Value {
     let defaults = crate::config::attach_defaults();
     json!({
         "bind": null,
-        "client_auth": null,
+        "client_auth": "online",
         "allow": [],
-        "allow_public_bind": null,
+        "allow_public_bind": false,
         "commands": defaults.0,
         "chat_prefix": defaults.1,
-        "refresh": null,
-        "server_list": {},
+        "refresh": "on",
+        "server_list": crate::server_list::ServerListConfig::default(),
     })
 }
 
@@ -309,7 +325,7 @@ pub fn resolve(path: &str) -> Result<String, String> {
     match ends.as_slice() {
         [one] => Ok((*one).clone()),
         [] => {
-            let hint = closest(&path, all_paths().iter().map(String::as_str), 3)
+            let hint = suggest(&path)
                 .map(|p| format!(", did you mean {p}?"))
                 .unwrap_or_default();
             Err(format!("no setting {path}{hint}"))
@@ -322,6 +338,22 @@ pub fn resolve(path: &str) -> Result<String, String> {
 }
 
 // closest names
+
+/// The known path nearest to `path`, also by its last name without
+/// underscores (`eatbelow` for `supplies.eat_below`).
+fn suggest(path: &str) -> Option<&'static str> {
+    if let Some(p) = closest(path, all_paths().iter().map(String::as_str), 3) {
+        return Some(p);
+    }
+    let squash = |p: &str| p.rsplit('.').next().unwrap_or(p).replace('_', "");
+    let keys: Vec<(String, &'static str)> = all_paths()
+        .iter()
+        .map(|p| (squash(p), p.as_str()))
+        .collect();
+    let word = squash(path);
+    let key = closest(&word, keys.iter().map(|(k, _)| k.as_str()), 2)?;
+    keys.iter().find(|(k, _)| k == key).map(|(_, p)| *p)
+}
 
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -439,12 +471,39 @@ pub struct Change {
 /// The known setting `path` names, if the admin may change it.
 fn settable(path: &str) -> Result<String, String> {
     let path = resolve(path)?;
-    match kind(&path) {
-        Kind::Secret => Err(format!("{path} is secret: set it in config.json")),
-        Kind::Locked => Err(format!("{path} can only be set in config.json")),
-        _ if !exists(&path) => Err(format!("no setting {path}")),
-        _ => Ok(path),
+    match blocked(&path, false) {
+        Some(why) => Err(why),
+        None if !exists(&path) => Err(format!("no setting {path}")),
+        None => Ok(path),
     }
+}
+
+/// Why the admin may not set (or `unset`) `path` here, if so.
+fn blocked(path: &str, unset: bool) -> Option<String> {
+    match kind(path) {
+        Kind::Secret if unset => return Some(format!("{path} is secret: it is in config.json")),
+        Kind::Secret => return Some(format!("{path} is secret: set it in config.json")),
+        Kind::Locked => {
+            return Some(match path {
+                "home" => "home is set with /pp home".to_owned(),
+                "attach.allow" => "attach.allow is set with /pp whitelist".to_owned(),
+                _ => format!("{path} can only be set in config.json"),
+            });
+        }
+        _ => {}
+    }
+    mixed(path).then(|| format!("{path} is a group of different settings: set them one by one"))
+}
+
+/// Whether `path` is a group whose settings are not all of its own kind.
+fn mixed(path: &str) -> bool {
+    let Some(v) = lookup(schema(), path) else {
+        return false;
+    };
+    let mut sub = Vec::new();
+    collect(v, path, &mut sub);
+    let own = kind_of(path, false);
+    sub.iter().any(|p| kind_of(p, false) != own)
 }
 
 fn plan_checked(
@@ -494,10 +553,8 @@ pub fn plan_set(base: &Base, over: &Overrides, path: &str, text: &str) -> Result
 /// `path` back to config.json. `None` if it wasn't overridden.
 pub fn plan_unset(base: &Base, over: &Overrides, path: &str) -> Result<Option<Change>, String> {
     let path = resolve(path)?;
-    match kind(&path) {
-        Kind::Secret => return Err(format!("{path} is secret: it is in config.json")),
-        Kind::Locked => return Err(format!("{path} can only be set in config.json")),
-        _ => {}
+    if let Some(why) = blocked(&path, true) {
+        return Err(why);
     }
     let mut next = over.clone();
     if !unset_override(&mut next, &path) {
@@ -557,12 +614,27 @@ pub fn unset(state: &State, inner: &mut Inner, path: &str) -> Result<(String, bo
 /// Make `live` the bot's config: the shared handle and every copy kept in
 /// [`Inner`]. Nothing here waits or takes another lock for long.
 pub fn apply(state: &State, inner: &mut Inner, live: Config) {
+    let old = state.cfg();
     let live = Arc::new(live);
+    // a long wait set under the old values must not outlast them
+    if old.anti_afk != live.anti_afk {
+        inner.next_swing = None;
+    }
+    if old.supplies.barrel != live.supplies.barrel
+        || old.supplies.restock_every_s != live.supplies.restock_every_s
+    {
+        inner.next_restock = None;
+        inner.restock_fails = 0;
+    }
     inner.chat.clone_from(&live.chat);
     if inner.auto_kill != live.auto_kill {
         inner.auto_kill = live.auto_kill.clone();
         // a mob aimed at may not be a target any more
         inner.attack = Default::default();
+    }
+    if !live.auto_totem {
+        // a swap cut short must not hold auto-kill off
+        inner.totem = Default::default();
     }
     inner.base_name = station::parse_name(&live.base_name).ok().flatten();
     inner.queue.set_cap(live.queue_cap);
@@ -609,6 +681,15 @@ pub fn tree(base: &Base, over: &Overrides, cfg: &Config) -> Value {
     if let Some(o) = t.as_object_mut() {
         o.insert("attach".into(), attach);
         o.insert("webhooks".into(), json!(vec!["hidden"; cfg.webhooks.len()]));
+        if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
+            let text = |s: &str| if s.is_empty() { "" } else { "hidden" };
+            api.insert("users".into(), json!(vec!["hidden"; cfg.api.users.len()]));
+            api.insert(
+                "admin_password".into(),
+                json!(text(&cfg.api.admin_password)),
+            );
+            api.insert("peer_password".into(), json!(text(&cfg.api.peer_password)));
+        }
     }
     t
 }
@@ -669,7 +750,7 @@ pub fn entries(
     let path = resolve(&path)?;
     let v = lookup(tree, &path).ok_or_else(|| format!("no setting {path}"))?;
     match v {
-        Value::Object(o) if !o.is_empty() => Ok(o
+        Value::Object(o) if !o.is_empty() && kind_of(&path, false) != Kind::Secret => Ok(o
             .iter()
             .map(|(k, c)| entry(over, boot, &join(&path, k), c))
             .collect()),
@@ -748,7 +829,7 @@ mod tests {
         let k = get("auto_kill.mobs", "[\"spider\"]").auto_kill;
         assert_eq!(k.mobs, ["spider"]);
         assert_eq!(
-            get("home", "1 64 -3").home,
+            get("supplies.barrel", "1 64 -3").supplies.barrel,
             Some(azalea::BlockPos::new(1, 64, -3))
         );
         assert_eq!(get("supplies.barrel", "null").supplies.barrel, None);
@@ -838,32 +919,181 @@ mod tests {
     }
 
     #[test]
-    fn restart_only_settings_are_kept_but_not_applied() {
+    fn what_could_cut_the_bot_off_is_locked() {
         let b = base(json!({"server": "a.example"}));
         let o = Map::new();
-        let c = set(&b, &o, "server", "b.example").unwrap();
-        assert_eq!(c.kind, Kind::Restart);
-        assert_eq!(c.live.server, "a.example", "the running config keeps it");
-        assert_eq!(get_override(&c.over, "server"), Some(&json!("b.example")));
-        // at the next start the boot overrides are the saved ones
-        let next = Base {
-            file: b.file.clone(),
-            boot: c.over.clone(),
-        };
-        assert_eq!(check(&next, &c.over).unwrap().server, "b.example");
-        // and a live change after that keeps it
-        let c2 = set(&next, &c.over, "reach", "3").unwrap();
-        assert_eq!(c2.live.server, "b.example");
-        // a restart-only value is still checked
-        assert!(set(&b, &o, "server", "").is_err());
+        for path in [
+            "server",
+            "auth",
+            "auth_cache",
+            "api.enabled",
+            "api.bind",
+            "api.allow_public_bind",
+            "attach.bind",
+            "attach.client_auth",
+            "attach.allow_public_bind",
+            "attach.refresh",
+            "attach.server_list",
+            "attach.server_list.icon",
+            "chambers_file",
+            "home",
+            "attach.allow",
+        ] {
+            let e = set(&b, &o, path, "x").err().unwrap();
+            assert!(
+                e.contains("config.json") || e.contains("/pp"),
+                "{path}: {e}"
+            );
+            assert!(plan_unset(&b, &o, path).is_err(), "{path}");
+            assert_eq!(kind(path), Kind::Locked, "{path}");
+        }
+        assert!(
+            set(&b, &o, "home", "1 64 1")
+                .err()
+                .unwrap()
+                .contains("/pp home")
+        );
+        assert!(
+            set(&b, &o, "attach.allow", "[]")
+                .err()
+                .unwrap()
+                .contains("/pp whitelist")
+        );
+        // a spelling that skips the check is the same path
+        assert!(set(&b, &o, "Attach..Bind", "x").is_err());
+        assert!(set(&b, &o, ".server.", "x").is_err());
+        let b = base(json!({"attach": {"bind": "127.0.0.1:25570"}}));
+        assert!(set(&b, &o, "attach..commands", "status").is_ok());
         assert_eq!(kind("view_distance"), Kind::Login);
-        assert_eq!(kind("attach.bind"), Kind::Restart);
         assert_eq!(kind("attach.commands"), Kind::Live);
-        assert_eq!(kind("api.enabled"), Kind::Restart);
-        assert_eq!(kind("chambers_file"), Kind::Locked);
-        assert_eq!(kind("auth_cache"), Kind::Restart);
+        assert_eq!(kind("attach..commands"), Kind::Live);
         assert_eq!(kind("supplies.eat_below"), Kind::Live);
         assert!(set(&b, &o, "chambers_file", "x.json").is_err());
+    }
+
+    #[test]
+    fn an_old_locked_override_still_applies_at_the_start_only() {
+        let b = base(json!({"server": "a.example"}));
+        let old = over(json!({"server": "b.example"}));
+        // saved by an older version: not at once, but at the start
+        assert_eq!(check(&b, &old).unwrap().server, "a.example");
+        let next = Base {
+            file: b.file.clone(),
+            boot: old.clone(),
+        };
+        assert_eq!(check(&next, &old).unwrap().server, "b.example");
+        let c = set(&next, &old, "reach", "3").unwrap();
+        assert_eq!(c.live.server, "b.example");
+    }
+
+    #[test]
+    fn groups_that_mix_kinds_are_refused() {
+        let b = base(json!({}));
+        let o = Map::new();
+        assert!(mixed("attach"));
+        assert!(!mixed("auto_kill"));
+        assert!(!mixed("attach.commands"));
+        for path in ["attach", "api"] {
+            assert!(set(&b, &o, path, "{}").is_err(), "{path}");
+            assert!(plan_unset(&b, &o, path).is_err(), "{path}");
+        }
+        // a plain group of live settings may still be unset
+        let c = set(&b, &o, "auto_kill.range", "3").unwrap();
+        assert!(plan_unset(&b, &c.over, "auto_kill").unwrap().is_some());
+    }
+
+    #[test]
+    fn secrets_leak_through_no_spelling_of_the_path() {
+        let user = "00000000-0000-0000-0000-000000000001";
+        let b = base(json!({"account": "me@example.com",
+            "api": {"enabled": true, "admin_password": "hunter2hunter2",
+                    "users": {user: "userpw12345"}}}));
+        let o = Map::new();
+        let cfg = check(&b, &o).unwrap();
+        let t = tree(&b, &o, &cfg);
+        let dump = t.to_string();
+        assert!(
+            !dump.contains("hunter2") && !dump.contains("userpw"),
+            "{dump}"
+        );
+        for path in [
+            "api..admin_password",
+            "api.admin_password",
+            "API..Admin-Password",
+            ".api...admin_password.",
+            "api..users",
+            "api.users",
+            "account",
+            "Account.",
+        ] {
+            assert!(set(&b, &o, path, "hacked").is_err(), "{path}");
+            assert!(plan_unset(&b, &o, path).is_err(), "{path}");
+            let list = entries(&t, &o, &o, path).unwrap();
+            assert_eq!(list.len(), 1, "{path}: one line");
+            let text = format!(
+                "{:?}",
+                list.iter().map(|e| (&e.path, &e.value)).collect::<Vec<_>>()
+            );
+            assert!(
+                !text.contains("hunter2")
+                    && !text.contains("userpw")
+                    && !text.contains(user)
+                    && !text.contains("me@example"),
+                "{path}: {text}"
+            );
+            assert_eq!(list[0].value, "set", "{path}");
+        }
+        assert_eq!(
+            entries(&t, &o, &o, "api..users").unwrap()[0].path,
+            "api.users"
+        );
+        let general = entries(&t, &o, &o, "general").unwrap();
+        let account = general.iter().find(|e| e.path == "account").unwrap();
+        assert_eq!(
+            (account.value.as_str(), account.kind),
+            ("set", Kind::Secret)
+        );
+        // an empty secret reads as unset
+        let mut t2 = t.clone();
+        t2["api"]["admin_password"] = json!("");
+        assert_eq!(
+            entries(&t2, &o, &o, "api..admin_password").unwrap()[0].value,
+            "unset"
+        );
+    }
+
+    #[test]
+    fn a_wrong_name_gets_a_hint() {
+        let b = base(json!({}));
+        let o = Map::new();
+        let e = set(&b, &o, "eatbelow", "3").err().unwrap();
+        assert!(e.contains("did you mean supplies.eat_below"), "{e}");
+        let tree = tree(&b, &o, &check(&b, &o).unwrap());
+        let e = entries(&tree, &o, &o, "eatbelow").err().unwrap();
+        assert!(e.contains("did you mean supplies.eat_below"), "{e}");
+    }
+
+    #[test]
+    fn attach_shows_its_real_defaults() {
+        let stub = attach_stub();
+        let mut raw = stub.clone();
+        raw["bind"] = json!("127.0.0.1:25570");
+        let a: crate::config::AttachConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            a.server_list,
+            crate::server_list::ServerListConfig::default()
+        );
+        assert!(!a.allow_public_bind);
+        assert!(exists("attach.server_list.icon"));
+        assert_eq!(stub["server_list"]["icon"], "head");
+    }
+
+    #[test]
+    fn the_settings_check_does_not_read_the_icon_file() {
+        let b = base(json!({"attach": {"bind": "127.0.0.1:25570",
+            "server_list": {"icon": "no_such_icon_file.png"}}}));
+        assert!(Config::parse(&b.file.to_string()).is_err());
+        assert!(set(&b, &Map::new(), "reach", "3").is_ok());
     }
 
     #[test]
@@ -873,14 +1103,14 @@ mod tests {
         let b = base(file);
         let o = Map::new();
         let c = set(&b, &o, "attach.commands", "status killaura").unwrap();
+        assert!(set(&b, &o, "attach.bind", "127.0.0.1:25571").is_err());
         assert_eq!(c.kind, Kind::Live);
         assert_eq!(
             c.live.attach.as_ref().unwrap().commands,
             ["status", "killaura"]
         );
-        let c = set(&b, &c.over, "attach.bind", "127.0.0.1:25571").unwrap();
         let a = c.live.attach.as_ref().unwrap();
-        assert_eq!(a.bind.port(), 25570, "the bind waits for a restart");
+        assert_eq!(a.bind.port(), 25570);
         assert_eq!(a.commands, ["status", "killaura"]);
         // a name that is no bot command is refused
         assert!(set(&b, &o, "attach.commands", "warp").is_err());
@@ -999,6 +1229,40 @@ mod tests {
     }
 
     #[test]
+    fn turning_auto_totem_off_ends_a_swap() {
+        let (state, mut inner, dir) = state_in("totem", json!({}));
+        inner.totem.start_swap();
+        assert!(inner.totem.swapping());
+        super::set(&state, &mut inner, "auto_kill.range", "3").unwrap();
+        assert!(inner.totem.swapping(), "left alone while it is on");
+        super::set(&state, &mut inner, "auto_totem", "off").unwrap();
+        assert!(!inner.totem.swapping());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_interval_clears_its_wait() {
+        let (state, mut inner, dir) = state_in("waits", json!({}));
+        let later = std::time::Instant::now() + Duration::from_secs(3600);
+        inner.next_swing = Some(later);
+        inner.next_restock = Some(later);
+        inner.restock_fails = 5;
+        super::set(&state, &mut inner, "reach", "3").unwrap();
+        assert!(inner.next_swing.is_some() && inner.next_restock.is_some());
+        super::set(&state, &mut inner, "anti_afk.every_s", "30").unwrap();
+        assert!(inner.next_swing.is_none());
+        assert!(inner.next_restock.is_some(), "the other stays");
+        super::set(&state, &mut inner, "supplies.barrel", "1 64 1").unwrap();
+        assert!(inner.next_restock.is_none());
+        assert_eq!(inner.restock_fails, 0);
+        inner.next_restock = Some(later);
+        inner.restock_fails = 2;
+        super::set(&state, &mut inner, "supplies.restock_every_s", "100").unwrap();
+        assert!(inner.next_restock.is_none() && inner.restock_fails == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_change_is_saved_then_reaches_the_running_bot() {
         let (state, mut inner, dir) = state_in("apply", json!({"supplies": {"eat_below": 12}}));
         let chambers = std::path::PathBuf::from(format!("{dir}/chambers.json"));
@@ -1034,16 +1298,15 @@ mod tests {
             crate::station::Station::load(&chambers).unwrap().settings,
             before.1
         );
-        // restart-only: kept, not applied
-        let (_, _, kind) = super::set(&state, &mut inner, "server", "other.example").unwrap();
-        assert_eq!(kind, Kind::Restart);
+        // locked: refused, nothing saved
+        assert!(super::set(&state, &mut inner, "server", "other.example").is_err());
         assert_eq!(state.cfg().server, "localhost");
         assert_eq!(
             get_override(
                 &crate::station::Station::load(&chambers).unwrap().settings,
                 "server"
             ),
-            Some(&json!("other.example"))
+            None
         );
         // and back to config.json's value
         let (_, changed) = unset(&state, &mut inner, "eat_below").unwrap();
