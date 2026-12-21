@@ -59,23 +59,82 @@ impl PearlFilter {
     }
 }
 
-/// Whether the bot's code reads `packet`. `watching`: a pull is confirming
-/// (only then do block changes matter). `pearls`: at least one pearl is tracked
-/// or an add is in flight (only then do `RemoveEntities` matter outside confirmation).
-/// `texts`: someone shows the server's queue (the attach listener's server list, or
-/// the API's status), which is read from the tab list header and the action bar.
-pub fn relevant(packet: &ClientboundGamePacket, watching: bool, pearls: bool, texts: bool) -> bool {
+/// The visual range gate: whether alerts are on, and whether any player
+/// is tracked or an add is in flight (only then do removals matter).
+#[derive(Clone, Default)]
+pub struct PlayerFilter {
+    enabled: Arc<AtomicBool>,
+    live: Arc<AtomicBool>,
+    pending_adds: Arc<AtomicU64>,
+}
+
+impl PlayerFilter {
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether a tracked player or an in-flight add may be removed.
+    pub fn has_any(&self) -> bool {
+        self.live.load(Ordering::SeqCst) || self.pending_adds.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn set_live(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
+    }
+
+    pub(crate) fn begin_add(&self) {
+        self.pending_adds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// After a forwarded player add was handled.
+    pub fn finish_add(&self, live: bool) {
+        self.live.store(live, Ordering::SeqCst);
+        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What the tap passes on beyond the always-read packets.
+#[derive(Clone, Copy, Default)]
+pub struct Want {
+    /// A pull is confirming (only then do block changes matter).
+    pub watching: bool,
+    /// A pearl is tracked or an add is in flight.
+    pub pearls: bool,
+    /// Someone shows the server's queue (tab list header, action bar).
+    pub texts: bool,
+    /// Visual range alerts are on: player spawns matter.
+    pub players: bool,
+    /// A player is tracked or an add is in flight: removals matter.
+    pub players_live: bool,
+}
+
+/// Whether the bot's code reads `packet`, given what `want` says is wanted
+/// (see [`Want`]). The queue's texts are read from the tab list header and
+/// the action bar.
+pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
     match packet {
         ClientboundGamePacket::Login(_)
         | ClientboundGamePacket::Respawn(_)
         | ClientboundGamePacket::SetTime(_)
         | ClientboundGamePacket::BlockChangedAck(_) => true,
-        ClientboundGamePacket::RemoveEntities(_) => watching || pearls,
-        ClientboundGamePacket::BlockUpdate(_) | ClientboundGamePacket::SectionBlocksUpdate(_) => {
-            watching
+        ClientboundGamePacket::RemoveEntities(_) => {
+            want.watching || want.pearls || want.players_live
         }
-        ClientboundGamePacket::TabList(_) | ClientboundGamePacket::SetActionBarText(_) => texts,
-        ClientboundGamePacket::AddEntity(p) => p.entity_type == EntityKind::EnderPearl,
+        ClientboundGamePacket::BlockUpdate(_) | ClientboundGamePacket::SectionBlocksUpdate(_) => {
+            want.watching
+        }
+        ClientboundGamePacket::TabList(_) | ClientboundGamePacket::SetActionBarText(_) => {
+            want.texts
+        }
+        ClientboundGamePacket::AddEntity(p) => match p.entity_type {
+            EntityKind::EnderPearl => true,
+            EntityKind::Player => want.players,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -90,6 +149,7 @@ pub struct PacketTap {
     tx: mpsc::UnboundedSender<Arc<ClientboundGamePacket>>,
     watching: Arc<AtomicBool>,
     pearls: PearlFilter,
+    players: PlayerFilter,
     texts: bool,
 }
 
@@ -105,6 +165,7 @@ impl PacketTap {
                 tx,
                 watching,
                 pearls: PearlFilter::default(),
+                players: PlayerFilter::default(),
                 texts,
             },
             rx,
@@ -114,6 +175,11 @@ impl PacketTap {
     /// Atomic filter handle updated by the packet consumer task.
     pub fn pearls(&self) -> PearlFilter {
         self.pearls.clone()
+    }
+
+    /// The visual range gate, set by the config.
+    pub fn players(&self) -> PlayerFilter {
+        self.players.clone()
     }
 }
 
@@ -132,15 +198,27 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
         return;
     }
     let watching = tap.watching.load(Ordering::Acquire);
-    let mut pearls = watching || tap.pearls.has_any();
+    let mut want = Want {
+        watching,
+        pearls: watching || tap.pearls.has_any(),
+        texts: tap.texts,
+        players: tap.players.enabled(),
+        players_live: tap.players.has_any(),
+    };
     for event in packets.read() {
-        if relevant(&event.packet, watching, pearls, tap.texts) {
-            if matches!(
-                &*event.packet,
-                ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl
-            ) {
-                tap.pearls.begin_add();
-                pearls = true;
+        if relevant(&event.packet, want) {
+            if let ClientboundGamePacket::AddEntity(p) = &*event.packet {
+                match p.entity_type {
+                    EntityKind::EnderPearl => {
+                        tap.pearls.begin_add();
+                        want.pearls = true;
+                    }
+                    EntityKind::Player => {
+                        tap.players.begin_add();
+                        want.players_live = true;
+                    }
+                    _ => {}
+                }
             }
             // the receiver is gone only when the program ends
             let _ = tap.tx.send(event.packet.clone());
@@ -217,10 +295,18 @@ mod tests {
     }
 
     fn add_pearl() -> ClientboundGamePacket {
+        add_kind(EntityKind::EnderPearl)
+    }
+
+    fn add_player() -> ClientboundGamePacket {
+        add_kind(EntityKind::Player)
+    }
+
+    fn add_kind(entity_type: EntityKind) -> ClientboundGamePacket {
         ClientboundGamePacket::AddEntity(ClientboundAddEntity {
             id: MinecraftEntityId(7),
             uuid: uuid::Uuid::from_u128(7),
-            entity_type: EntityKind::EnderPearl,
+            entity_type,
             position: Vec3::ZERO,
             x_rot: 0,
             y_rot: 0,
@@ -235,15 +321,22 @@ mod tests {
         for watching in [false, true] {
             for pearls in [false, true] {
                 for texts in [false, true] {
-                    assert!(relevant(&time(1), watching, pearls, texts));
-                    assert!(relevant(&add_pearl(), watching, pearls, texts));
-                    assert_eq!(
-                        relevant(&remove(), watching, pearls, texts),
-                        watching || pearls
-                    );
-                    assert!(!relevant(&keep_alive(), watching, pearls, texts));
-                    assert_eq!(relevant(&block_update(), watching, pearls, texts), watching);
-                    assert_eq!(relevant(&action_bar(), watching, pearls, texts), texts);
+                    for players in [false, true] {
+                        let w = Want {
+                            watching,
+                            pearls,
+                            texts,
+                            players,
+                            players_live: players,
+                        };
+                        assert!(relevant(&time(1), w));
+                        assert!(relevant(&add_pearl(), w));
+                        assert_eq!(relevant(&add_player(), w), players);
+                        assert_eq!(relevant(&remove(), w), watching || pearls || players);
+                        assert!(!relevant(&keep_alive(), w));
+                        assert_eq!(relevant(&block_update(), w), watching);
+                        assert_eq!(relevant(&action_bar(), w), texts);
+                    }
                 }
             }
         }
@@ -256,6 +349,7 @@ mod tests {
         let server = Arc::new(Mutex::new(ServerView::default()));
         let (tap, mut rx) = PacketTap::new(server.lock().watching_flag(), false);
         let pearls = tap.pearls();
+        let tap_players = tap.players();
         let mut app = App::new();
         app.add_plugins(tap);
         let send = |app: &mut App, packets: Vec<ClientboundGamePacket>| {
@@ -318,6 +412,25 @@ mod tests {
         assert!(!pearls.has_any());
         send(&mut app, vec![remove()]);
         assert!(rx.try_recv().is_err());
+
+        // player spawns pass only with alerts on, and then removals follow
+        let players = tap_players;
+        send(&mut app, vec![add_player(), remove()]);
+        assert!(rx.try_recv().is_err());
+        players.set_enabled(true);
+        send(&mut app, vec![add_player(), remove()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::AddEntity(_))
+        ));
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::RemoveEntities(_))
+        ));
+        players.finish_add(false);
+        send(&mut app, vec![remove()]);
+        assert!(rx.try_recv().is_err());
+        players.set_enabled(false);
 
         // while a pull confirms, block changes and removals come through too
         server.lock().set_watch(Watch {

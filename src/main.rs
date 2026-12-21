@@ -26,6 +26,7 @@ mod station;
 mod supplies;
 #[cfg(test)]
 mod tests;
+mod visual;
 mod webhook;
 
 use std::{
@@ -39,7 +40,7 @@ use azalea::{
     client_chat::ChatPacket,
     core::entity_id::MinecraftEntityId,
     prelude::*,
-    protocol::packets::game::ClientboundGamePacket,
+    protocol::packets::game::{ClientboundAddEntity, ClientboundGamePacket},
     registry::builtin::{BlockKind, EntityKind},
 };
 use azalea_attach::{AttachHandle, Controller};
@@ -333,6 +334,8 @@ struct Inner {
     backoff: Backoff,
     /// A chambers file write is running.
     saving: bool,
+    /// Players in the bot's view (see [`visual`]).
+    visual: visual::Range,
 }
 
 /// Say `text` in public chat as it is (no `public_format`), with the
@@ -458,6 +461,8 @@ struct State {
     hands: act::Hands,
     /// Lock-free pearl gate updated by the packet consumer task.
     pearls: packets::PearlFilter,
+    /// Lock-free gate for visual range packets.
+    players: packets::PlayerFilter,
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
@@ -686,6 +691,8 @@ async fn main() -> AppExit {
     let shows_queue = attach.is_some() || cfg.api.enabled;
     let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), shows_queue);
     let pearls = tap.pearls();
+    let players = tap.players();
+    players.set_enabled(cfg.visual_range.enabled);
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         hooks: Webhooks::start(&cfg.webhooks),
@@ -695,6 +702,7 @@ async fn main() -> AppExit {
         server: view,
         hands: Default::default(),
         pearls,
+        players,
         packets: Arc::new(Mutex::new(Some(packets))),
         whitelist,
     };
@@ -767,6 +775,8 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.tracker.clear();
                 inner.registry.clear_removals();
                 state.pearls.set_live(false);
+                inner.visual.clear();
+                state.players.set_live(false);
                 inner.online_since = None;
                 inner.session.disconnected();
                 drop_stale_on_disconnect(&state.hooks, &mut inner);
@@ -944,8 +954,9 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     let pearls = matches!(packet, ClientboundGamePacket::RemoveEntities(_))
         || matches!(packet, ClientboundGamePacket::AddEntity(p)
             if p.entity_type == EntityKind::EnderPearl);
+    let player_add = matches!(packet, ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::Player);
     // most packets need nothing from the bot's state
-    if !new_world && !pearls && text_event.is_none() {
+    if !new_world && !pearls && !player_add && text_event.is_none() {
         return;
     }
     let mut inner = state.inner.lock();
@@ -959,6 +970,8 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         inner.tracker.clear();
         inner.registry.clear_removals();
         state.pearls.set_live(false);
+        inner.visual.clear();
+        state.players.set_live(false);
         inner.world_since = tick;
         // the client dropped every entity with the old world
         inner.overlay.new_view();
@@ -996,7 +1009,11 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
             inner.registry.pearl_seen(p.uuid);
             state.pearls.finish_add(!inner.tracker.is_empty());
         }
+        ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::Player => {
+            on_player_added(bot, state, &mut inner, p);
+        }
         ClientboundGamePacket::RemoveEntities(p) => {
+            on_players_removed(state, &mut inner, &p.entity_ids);
             // read once, and only if a pearl we track is among them (most
             // removals are mobs and items)
             let mut me = None;
@@ -1038,6 +1055,69 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
             }
         }
         _ => {}
+    }
+}
+
+/// A player entity appeared: an enter, if alerts are on and it counts.
+fn on_player_added(bot: &Client, state: &State, inner: &mut Inner, p: &ClientboundAddEntity) {
+    let cfg = state.cfg();
+    let vr = &cfg.visual_range;
+    let in_queue = matches!(
+        inner.session.phase(std::time::Instant::now()),
+        server_list::Phase::Queue { .. }
+    );
+    // a player that isn't in the tab list is an NPC or a ghost: no alert
+    let name = pull::name_of(bot, p.uuid);
+    let alert = match name {
+        Some(name) if vr.enabled && !in_queue && p.uuid != bot.uuid() => {
+            let ignored = vr.listed(p.uuid, &name)
+                || (vr.ignore_chamber_owners
+                    && inner.registry.chambers.iter().any(|c| c.owner == p.uuid));
+            inner.visual.add(
+                (p.id.0, p.uuid, &name),
+                ignored,
+                vr,
+                std::time::Instant::now(),
+            )
+        }
+        _ => None,
+    };
+    state.players.finish_add(!inner.visual.is_empty());
+    if let Some(visual::Alert::Entered(uuid, name)) = alert {
+        let position = BlockPos::from(p.position);
+        println!("{name} ({uuid}) entered visual range");
+        notify_pilot(state, &format!("§b[pp] §f{name} §7entered visual range"));
+        state.hooks.send(Hook::PlayerEntered {
+            player: name,
+            uuid,
+            position,
+        });
+    }
+}
+
+/// Entities were removed: the players among them left.
+fn on_players_removed(state: &State, inner: &mut Inner, ids: &[MinecraftEntityId]) {
+    if inner.visual.is_empty() {
+        return;
+    }
+    let cfg = state.cfg();
+    for id in ids {
+        if let Some(visual::Alert::Left(uuid, name)) = inner.visual.remove(id.0, &cfg.visual_range)
+        {
+            println!("{name} ({uuid}) left visual range");
+            notify_pilot(state, &format!("§b[pp] §f{name} §7left visual range"));
+            state.hooks.send(Hook::PlayerLeft { player: name, uuid });
+        }
+    }
+    state.players.set_live(!inner.visual.is_empty());
+}
+
+/// A line in the attached person's chat, if someone is attached.
+fn notify_pilot(state: &State, line: &str) {
+    if let Some(handle) = &state.attach
+        && handle.attached().is_some()
+    {
+        handle.notice(line);
     }
 }
 

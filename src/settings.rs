@@ -569,6 +569,11 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     inner
         .replies
         .set_cooldown(Duration::from_secs(live.cooldown_s));
+    state.players.set_enabled(live.visual_range.enabled);
+    if !live.visual_range.enabled {
+        inner.visual.clear();
+        state.players.set_live(false);
+    }
     *state.whitelist.write() = station::Whitelist::from_config(&live);
     if let (Some(handle), Some(attach)) = (&state.attach, &live.attach) {
         handle.set_app_commands(attach.commands.iter().cloned());
@@ -927,6 +932,20 @@ mod tests {
         for p in leaf_paths() {
             assert!(entries(&t, &o, &Map::new(), &p).is_ok(), "{p}");
         }
+    }
+
+    #[test]
+    fn visual_range_settings() {
+        let b = base(json!({}));
+        let o = Map::new();
+        let get = |path: &str, text: &str| set(&b, &o, path, text).unwrap().live.visual_range;
+        assert!(get("visual_range.enabled", "on").enabled);
+        assert!(!get("visual_range.enter", "off").enter);
+        assert_eq!(get("visual_range.cooldown_s", "5").cooldown_s, 5);
+        assert_eq!(get("ignore", "Steve, Alex").ignore, ["Steve", "Alex"]);
+        assert!(set(&b, &o, "visual_range.ignore", "bad name!").is_err());
+        assert!(set(&b, &o, "visual_range.cooldown_s", "-1").is_err());
+        assert_eq!(kind("visual_range.enabled"), Kind::Live);
     }
 
     #[test]

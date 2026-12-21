@@ -26,6 +26,7 @@ A JSON file, every field optional:
   "anti_afk": { "enabled": true, "every_s": 60 },
   "auto_look": { "enabled": true, "range": 12.0 },
   "auto_totem": true,
+  "visual_range": { "enabled": false, "enter": true, "leave": true, "ignore": [], "ignore_chamber_owners": true, "cooldown_s": 60 },
   "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true },
   "supplies": {
     "barrel": [104, 64, -20],
@@ -178,6 +179,16 @@ A JSON file, every field optional:
     "home": [100, 128, -40],
     "auto_kill": { "enabled": true, "range": 3.0, "mobs": ["zombified_piglin"] }
     ```
+- `visual_range` (off by default): tells you when another player comes into or leaves the
+  bot's view (a player entity appears or is removed; the bot itself and players not in the
+  tab list are skipped, and nothing is told while the bot is in the queue). Alerts go to
+  the webhooks as `player_entered` and `player_left`, and to the attached player's chat.
+  `enter` and `leave` pick which are told. `ignore` lists player names or UUIDs never
+  told about, and `ignore_chamber_owners` (on by default) also skips everyone who has a
+  chamber. `cooldown_s` (at most 86400) is how long before the same player is told about
+  again: an enter inside it is silent, and so is its leave. A world change or a reconnect
+  clears who is in range without telling anything. Coordinates go to a webhook only
+  with `coords`. Shortcut: `/pp vr`.
 - `auto_totem` (on by default): keeps a totem of undying in the offhand whenever nobody is
   attached, also during pulls. A totem in the hotbar gets there with the swap-hands key,
   also on the move. One in the main inventory needs a click in the inventory, which the bot

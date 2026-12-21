@@ -17,6 +17,7 @@ use crate::{
     chat::ChatConfig,
     idle::{AntiAfk, AutoKill, AutoLook},
     supplies::SuppliesConfig,
+    visual::VisualRange,
     webhook::WebhookConfig,
 };
 
@@ -74,6 +75,8 @@ pub struct Config {
     pub auto_totem: bool,
     /// Attack hostile mobs in reach while idle.
     pub auto_kill: AutoKill,
+    /// Alerts when a player comes into or leaves the bot's view.
+    pub visual_range: VisualRange,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
     /// The view distance the bot asks the server for, in chunks (2 to 32).
@@ -276,6 +279,7 @@ impl Default for Config {
             auto_totem: true,
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
+            visual_range: VisualRange::default(),
             view_distance: 4,
             warnings: Vec::new(),
         }
@@ -487,6 +491,10 @@ impl Config {
             }
         }
         config.chat.check().map_err(|e| eyre::eyre!(e))?;
+        config
+            .visual_range
+            .check(MAX_SECONDS)
+            .map_err(|e| eyre::eyre!(e))?;
         for (i, hook) in config.webhooks.iter().enumerate() {
             hook.check()
                 .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
@@ -498,6 +506,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_range_is_checked() {
+        let c = Config::parse(r#"{}"#).unwrap();
+        assert!(!c.visual_range.enabled && c.visual_range.ignore_chamber_owners);
+        assert_eq!(c.visual_range.cooldown_s, 60);
+        let c = Config::parse(
+            r#"{"visual_range": {"enabled": true, "leave": false, "ignore": ["Steve"]}}"#,
+        )
+        .unwrap();
+        assert!(c.visual_range.enabled && !c.visual_range.leave && c.visual_range.enter);
+        for bad in [
+            r#"{"visual_range": {"ignore": ["not a name"]}}"#,
+            r#"{"visual_range": {"cooldown_s": 999999}}"#,
+            r#"{"visual_range": {"typo": 1}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn partial_config_uses_defaults() {

@@ -175,6 +175,8 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
 | `chamber_forgotten` | `owner`, `trapdoor`, `label`, `why` (`forget`, `trapdoor_gone`, `pearl_gone`, `mixed_owners`) |
 | `attached` | `player`, `uuid` |
 | `detached` | |
+| `player_entered` | `player`, `uuid`, `position` (only with `coords`); needs `visual_range.enabled` |
+| `player_left` | `player`, `uuid` |
 
 Every JSON message also has `event` (the name above) and `time` (Unix seconds), for example
 `{"event":"pull_done","player":"Notch","uuid":"...","trapdoor":[8,-60,0],"time":1796615074}`.

@@ -1,6 +1,7 @@
 //! Webhooks: the bot POSTs a JSON message to each configured URL when
 //! something happens (a pull is queued, done or failed, a chamber is found
-//! or forgotten, a client attaches or detaches, the bot connects or drops).
+//! or forgotten, a client attaches or detaches, the bot connects or drops, a
+//! player enters or leaves its view).
 //!
 //! Sending never blocks the bot: events go through a bounded queue to one
 //! task per URL, and when a queue is full the event is dropped (and
@@ -43,6 +44,8 @@ pub enum Kind {
     ChamberForgotten,
     Attached,
     Detached,
+    PlayerEntered,
+    PlayerLeft,
 }
 
 /// `json` sends the event as it is; `discord` sends a Discord message
@@ -147,6 +150,16 @@ pub enum Event {
         uuid: Uuid,
     },
     Detached,
+    PlayerEntered {
+        player: String,
+        uuid: Uuid,
+        /// Where they appeared; left out without `coords`.
+        position: BlockPos,
+    },
+    PlayerLeft {
+        player: String,
+        uuid: Uuid,
+    },
 }
 
 impl Event {
@@ -161,11 +174,13 @@ impl Event {
             Self::ChamberForgotten { .. } => Kind::ChamberForgotten,
             Self::Attached { .. } => Kind::Attached,
             Self::Detached => Kind::Detached,
+            Self::PlayerEntered { .. } => Kind::PlayerEntered,
+            Self::PlayerLeft { .. } => Kind::PlayerLeft,
         }
     }
 
     /// The body for this format. `time` is Unix seconds. Without `coords`
-    /// the trapdoor is left out.
+    /// the trapdoor and position are left out.
     pub fn body(&self, format: Format, time: u64, coords: bool) -> Value {
         match format {
             Format::Json => {
@@ -173,6 +188,7 @@ impl Event {
                 v["time"] = json!(time);
                 if !coords && let Some(o) = v.as_object_mut() {
                     o.remove("trapdoor");
+                    o.remove("position");
                 }
                 v
             }
@@ -238,6 +254,10 @@ impl fmt::Display for Text<'_> {
             }
             Event::Attached { player, .. } => write!(f, "{player} attached to the bot"),
             Event::Detached => write!(f, "the attached client left"),
+            Event::PlayerEntered {
+                player, position, ..
+            } => write!(f, "{player} entered visual range{}", at(position)),
+            Event::PlayerLeft { player, .. } => write!(f, "{player} left visual range"),
         }
     }
 }
@@ -468,6 +488,40 @@ mod tests {
         assert!(v.get("trapdoor").is_none());
         let d = e.body(Format::Discord, 0, false);
         assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
+    }
+
+    #[test]
+    fn player_events_carry_no_position_unless_allowed() {
+        let e = Event::PlayerEntered {
+            player: "Ann".into(),
+            uuid: Uuid::from_u128(1),
+            position: BlockPos::new(11, 64, -22),
+        };
+        assert_eq!(e.kind(), Kind::PlayerEntered);
+        let v = e.body(Format::Json, 1, true);
+        assert_eq!(v["event"], "player_entered");
+        assert_eq!(v["uuid"], json!(Uuid::from_u128(1)));
+        assert_eq!(v["position"], json!([11, 64, -22]));
+        let v = e.body(Format::Json, 1, false);
+        assert_eq!(v["player"], "Ann");
+        assert!(v.get("position").is_none(), "{v}");
+        let d = e.body(Format::Discord, 1, false);
+        let text = d["content"].as_str().unwrap();
+        assert!(text.contains("Ann") && !text.contains("11") && !text.contains("22"));
+        let d = e.body(Format::Discord, 1, true);
+        assert!(d["content"].as_str().unwrap().contains("11 64"), "{d}");
+        let left = Event::PlayerLeft {
+            player: "Ann".into(),
+            uuid: Uuid::from_u128(1),
+        };
+        assert_eq!(left.body(Format::Json, 1, true)["event"], "player_left");
+        let only_left = WebhookConfig {
+            url: "https://example.com/x".into(),
+            format: Format::Json,
+            events: vec![Kind::PlayerLeft],
+            coords: false,
+        };
+        assert!(only_left.wants(Kind::PlayerLeft) && !only_left.wants(Kind::PlayerEntered));
     }
 
     #[test]

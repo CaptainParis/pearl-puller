@@ -124,6 +124,7 @@ A typo like `/ppp` does go to the server. An unknown command names the closest o
 | `/pp home` | home is where the bot stands now |
 | `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
 | `/pp killaura [on\|off\|range <n>\|mobs <ids>\|tps on\|off]` | the kill aura (`auto_kill`); no argument shows it |
+| `/pp vr [on\|off\|enter on\|off\|leave on\|off\|ignore add\|rm <name>\|list]` | `visual_range`: alerts when a player enters or leaves the bot's view; `list` shows who is in range |
 | `/pp autoeat [on\|off\|<food>\|keep <n>]` | eat below this food level (`supplies.eat_below`), 0 never; `keep` is `supplies.keep_food` |
 | `/pp autototem [on\|off]` | `auto_totem` |
 | `/pp afk [on\|off\|<seconds>]`, `/pp look [on\|off\|<blocks>]` | `anti_afk`, `auto_look` |

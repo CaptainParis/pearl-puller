@@ -58,6 +58,10 @@ pub enum Command {
     Whitelist(Vec<String>),
     /// The kill aura's one-line summary.
     Killaura,
+    /// Add to (true) or remove from the visual range ignore list.
+    VrIgnore(bool, String),
+    /// Who is in visual range now.
+    VrList,
     /// A group of settings (`supplies`), or the groups.
     Settings(String),
     Get(String),
@@ -83,6 +87,7 @@ pub const NAMES: &[&str] = &[
     "home",
     "whitelist",
     "killaura",
+    "visualrange",
     "autoeat",
     "autototem",
     "afk",
@@ -160,6 +165,28 @@ fn killaura(l: &[&str]) -> Command {
     }
 }
 
+fn visual(l: &[&str], words: &[&str]) -> Command {
+    const USAGE: &str =
+        "vr [on|off|enter on|off|leave on|off|cooldown <s>|ignore [add|rm <name|uuid>]|list]";
+    let on = |path, w: &str| onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v));
+    match l {
+        [] => Command::Settings("visual_range".to_owned()),
+        ["list" | "who"] => Command::VrList,
+        ["ignore"] => Command::Get("visual_range.ignore".to_owned()),
+        ["ignore", verb @ ("add" | "rm" | "remove" | "del"), _] => {
+            // the name as typed (case and all), not lowercased
+            Command::VrIgnore(*verb == "add", words[2].to_owned())
+        }
+        ["enter", w] => on("visual_range.enter", w),
+        ["leave", w] => on("visual_range.leave", w),
+        ["cooldown", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("visual_range.cooldown_s", n)
+        }),
+        [w] => on("visual_range.enabled", w),
+        _ => Command::Usage(USAGE),
+    }
+}
+
 fn eat(l: &[&str]) -> Command {
     const USAGE: &str = "autoeat [on|off|<food level>|keep <n>]";
     match l {
@@ -219,6 +246,7 @@ pub fn parse(command: &str) -> Command {
         "setup" => Command::Setup(args.join(" ")),
         "whitelist" | "wl" => Command::Whitelist(args.iter().map(|a| (*a).to_owned()).collect()),
         "killaura" | "ka" => killaura(&l),
+        "visualrange" | "vr" => visual(&l, &args),
         "autoeat" | "eat" => eat(&l),
         "autototem" | "totem" => switch(
             "auto_totem",
@@ -258,6 +286,7 @@ pub const HELP: &[&str] = &[
     "§b/pp home §7- set home where the bot stands",
     "§b/pp whitelist [add|rm name] §7- who may join",
     "§b/pp killaura [on|off|range|mobs|tps]",
+    "§b/pp vr [on|off|enter|leave|ignore|list]",
     "§b/pp autoeat [on|off|n] §7- eat below n food",
     "§b/pp autototem [on|off]",
     "§b/pp afk|look [on|off|n]",
@@ -953,6 +982,40 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 if k.tps_adapt { "on" } else { "off" }
             )]
         }
+        C::VrList => {
+            let names = inner.visual.names();
+            if names.is_empty() {
+                return vec!["§b[pp] §fnobody in visual range".to_owned()];
+            }
+            vec![format!(
+                "§b[pp] §f{} in visual range: §b{}",
+                names.len(),
+                names.join("§f, §b")
+            )]
+        }
+        C::VrIgnore(add, who) => {
+            let mut list = state.cfg().visual_range.ignore.clone();
+            let at = list.iter().position(|e| e.eq_ignore_ascii_case(&who));
+            match (add, at) {
+                (true, Some(_)) | (false, None) => {
+                    return vec![format!(
+                        "§b[pp] §f{who} {} the ignore list",
+                        if add { "is already on" } else { "isn't on" }
+                    )];
+                }
+                (true, None) => list.push(who),
+                (false, Some(i)) => {
+                    list.remove(i);
+                }
+            }
+            match crate::settings::set_value(state, inner, "visual_range.ignore", list.into()) {
+                Ok(()) => vec![format!(
+                    "§b[pp] §fignoring §7{}",
+                    state.cfg().visual_range.ignore.join(", ")
+                )],
+                Err(e) => vec![format!("§b[pp] §c{e}")],
+            }
+        }
         C::Settings(group) => settings_lines(state, inner, &group),
         C::Get(path) => settings_lines(state, inner, &path),
         C::Set(path, text) => change(state, inner, &path, &text),
@@ -1049,6 +1112,43 @@ mod tests {
         assert_eq!(parse("pp detach"), Command::Unknown("detach".into()));
         assert_eq!(parse("pp control"), Command::Unknown("control".into()));
         assert!(HELP.iter().all(|l| l.len() < 60), "one short line each");
+    }
+
+    #[test]
+    fn visual_range_shortcuts() {
+        let change = |p: &'static str, v: &str| Command::Change(p, v.to_owned());
+        for (said, want) in [
+            ("pp vr on", change("visual_range.enabled", "true")),
+            (
+                "pp visualrange OFF",
+                change("visual_range.enabled", "false"),
+            ),
+            ("pp vr enter off", change("visual_range.enter", "false")),
+            ("pp vr leave on", change("visual_range.leave", "true")),
+            ("pp vr cooldown 30", change("visual_range.cooldown_s", "30")),
+            ("pp vr", Command::Settings("visual_range".into())),
+            ("pp vr list", Command::VrList),
+            ("pp vr ignore", Command::Get("visual_range.ignore".into())),
+            (
+                "pp vr ignore add Steve",
+                Command::VrIgnore(true, "Steve".into()),
+            ),
+            (
+                "vr ignore rm Steve",
+                Command::VrIgnore(false, "Steve".into()),
+            ),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+        for bad in [
+            "pp vr maybe",
+            "pp vr enter",
+            "pp vr ignore add",
+            "pp vr cooldown x",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+        assert!(is_command("vr") && is_command("visualrange"));
     }
 
     #[test]
