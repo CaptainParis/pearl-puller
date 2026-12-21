@@ -5,7 +5,7 @@ use azalea::{BlockPos, prelude::*};
 use tokio::time::Instant;
 
 use super::{
-    BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, State, announce, attach_active, attach_started,
+    BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, PULL_LOCKOUT, State, announce, attach_active, attach_started,
     job_queued, record_outcome, tell, unix_now,
 };
 use crate::pull::Outcome;
@@ -56,10 +56,16 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     if outcome == Outcome::Failed(pull::Reason::PearlMissing) {
         log_missing_pearl(&bot, &job);
     }
+    let arrived = outcome != Outcome::Pulled || wait_arrival(&bot, job.uuid, job.trapdoor).await;
+    if !arrived {
+        println!("{} wasn't seen arriving at {}", job.player, job.trapdoor);
+    }
     {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
-        finish(&bot, &state, &mut inner, attached, &job, outcome);
+        finish(&bot, &state, &mut inner, attached, &job, outcome, arrived);
+        inner.last_done.retain(|_, t| t.elapsed() < PULL_LOCKOUT);
+        inner.last_done.insert(job.uuid, std::time::Instant::now());
         // the job is over for the player (the walk home isn't theirs): a new
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
@@ -68,6 +74,7 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     // someone else waiting goes first too: their pull beats a courtesy
     let next_waiting = !state.inner.lock().queue.is_empty();
     if outcome == Outcome::Pulled
+        && arrived
         && state.cfg.drop_pearls > 0
         && !next_waiting
         && supplies::pearls(&bot) > 0
@@ -105,6 +112,29 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
     }
 }
 
+/// How long the owner has to show up at the chamber after their pearl went.
+const ARRIVAL_WAIT_TICKS: u32 = 240;
+
+/// Whether the owner shows up next to the chamber at `trapdoor` (within 3
+/// blocks across and 4 up or down) within [`ARRIVAL_WAIT_TICKS`].
+async fn wait_arrival(bot: &Client, owner: uuid::Uuid, trapdoor: BlockPos) -> bool {
+    let (cx, cy, cz) = (
+        f64::from(trapdoor.x) + 0.5,
+        f64::from(trapdoor.y),
+        f64::from(trapdoor.z) + 0.5,
+    );
+    for _ in 0..ARRIVAL_WAIT_TICKS {
+        if let Some(p) = bot.entity_by_uuid(owner).and_then(|e| e.position().ok())
+            && (p.x - cx).hypot(p.z - cz) <= 3.0
+            && (p.y - cy).abs() <= 4.0
+        {
+            return true;
+        }
+        bot.wait_ticks(1).await;
+    }
+    false
+}
+
 /// Only a successful pull that was asked for in global chat gets `<player>, pulled`
 /// in global chat; every failure, whisper pull, and API pull goes by `/msg`.
 pub(super) fn finish_goes_public(job: &Job, outcome: Outcome) -> bool {
@@ -120,9 +150,12 @@ pub(super) fn finish(
     attached: bool,
     job: &Job,
     outcome: Outcome,
+    arrived: bool,
 ) {
-    let public_reply = finish_goes_public(job, outcome);
-    let text = if public_reply {
+    let public_reply = arrived && finish_goes_public(job, outcome);
+    let text = if outcome == Outcome::Pulled && !arrived {
+        state.cfg.chat.messages.pulled_unseen.clone()
+    } else if public_reply {
         state.cfg.chat.messages.pulled.clone()
     } else {
         state
@@ -139,7 +172,7 @@ pub(super) fn finish(
         tell(bot, inner, attached, &name, &text, public_reply);
     }
     let public = &state.cfg.chat.messages.pulled_public;
-    if outcome == Outcome::Pulled && !public.is_empty() {
+    if outcome == Outcome::Pulled && arrived && !public.is_empty() {
         let text = messages::fill(public, &[("player", &job.player)]);
         let delay = state.cfg.chat.messages.public_after_pull_delay_s;
         if delay > 0.0 {

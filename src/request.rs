@@ -452,10 +452,12 @@ impl Replies {
 /// person drives, so a "busy" or a late "failed: bot is being controlled"
 /// would be lost. Those are held and sent after the detach.
 ///
-/// Up to [`OUTBOX_CAP`] lines wait; later ones are dropped (and counted).
+/// Up to [`OUTBOX_CAP`] lines wait, for at most [`OUTBOX_TTL`] ticks; a new
+/// line beyond the cap drops the oldest (dropped lines are counted).
 #[derive(Default)]
 pub struct Outbox {
-    held: VecDeque<String>,
+    /// The tick each line was queued, and the line.
+    held: VecDeque<(u64, String)>,
     dropped: u64,
     /// The tick the last line went out.
     last_sent: Option<u64>,
@@ -464,6 +466,8 @@ pub struct Outbox {
 pub const OUTBOX_CAP: usize = 8;
 /// Ticks between two chat lines (1 s).
 pub const OUTBOX_GAP: u64 = 20;
+/// A held line older than this (2 min) is stale and dropped.
+pub const OUTBOX_TTL: u64 = 2400;
 
 impl Outbox {
     fn due(&self, tick: u64) -> bool {
@@ -480,21 +484,27 @@ impl Outbox {
             self.last_sent = Some(tick);
             return Some(line);
         }
-        if self.held.len() < OUTBOX_CAP {
-            self.held.push_back(line);
-        } else {
+        if self.held.len() >= OUTBOX_CAP {
+            self.held.pop_front();
             self.dropped += 1;
         }
+        self.held.push_back((tick, line));
         None
     }
 
     /// The next held line to send at `tick` (none while attached).
     pub fn release(&mut self, attached: bool, tick: u64) -> Option<String> {
-        if attached || self.held.is_empty() || !self.due(tick) {
+        if attached || !self.due(tick) {
             return None;
         }
-        self.last_sent = Some(tick);
-        self.held.pop_front()
+        while let Some((at, line)) = self.held.pop_front() {
+            if tick.saturating_sub(at) <= OUTBOX_TTL {
+                self.last_sent = Some(tick);
+                return Some(line);
+            }
+            self.dropped += 1;
+        }
+        None
     }
 
     /// Drop the held lines: the connection they were for is gone.
@@ -524,7 +534,7 @@ mod tests {
         assert_eq!(o.dropped(), 3);
         assert_eq!(o.release(true, 100), None, "still attached");
         // after the detach, oldest first, one per gap
-        assert_eq!(o.release(false, 200), Some("m0".to_owned()));
+        assert_eq!(o.release(false, 200), Some("m3".to_owned()), "the oldest went");
         assert_eq!(o.release(false, 201), None);
         // a new reply queues behind the held ones
         assert_eq!(o.send(false, 201, "late".into()), None);
@@ -532,12 +542,21 @@ mod tests {
         for t in 200 + OUTBOX_GAP..200 + OUTBOX_GAP * 20 {
             out.extend(o.release(false, t));
         }
-        let want: Vec<String> = (1..OUTBOX_CAP)
+        let want: Vec<String> = (4..OUTBOX_CAP + 3)
             .map(|i| format!("m{i}"))
             .chain(["late".to_owned()])
             .collect();
         assert_eq!(out, want);
         assert_eq!(o.send(false, 9000, "b".into()), Some("b".to_owned()));
+    }
+
+    #[test]
+    fn stale_held_lines_are_dropped() {
+        let mut o = Outbox::default();
+        assert_eq!(o.send(true, 0, "old".into()), None);
+        assert_eq!(o.send(true, OUTBOX_TTL, "new".into()), None);
+        assert_eq!(o.release(false, OUTBOX_TTL + 1), Some("new".to_owned()));
+        assert_eq!(o.dropped(), 1);
     }
 
     /// Lines to different players at once still go out one per gap, with

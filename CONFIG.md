@@ -48,7 +48,7 @@ A JSON file, every field optional:
     "whisper_format": "/msg {player} {message}",
     "public_format": "{player}, {message}",
     "anti_spam": {
-      "enabled": false,
+      "enabled": true,
       "length": 8,
       "chars": "abcdefghijklmnopqrstuvwxyz0123456789",
       "format": " [{}]",
@@ -218,8 +218,10 @@ with a warning at startup.
   player chat counts (a chat packet that carries the sender's UUID, checked against the
   name). `/say`, server broadcasts and plugin-formatted chat that arrives as a system
   message are ignored, so nobody can pass as you. Use it only on servers where display
-  names can't be faked. Only `pull` commands work in public chat, and only for players
-  with a chamber in the bot's world. Without a `prefix`, any line that starts with a pull
+  names can't be faked. Only `pull` commands work in public chat, only for players
+  with a chamber in the bot's world, and only with the name of one of their chambers
+  (`load base`): a bare `load`, or a word that names none of them, is ignored, because
+  every bot on the server reads the same line. Without a `prefix`, any line that starts with a pull
   word (`home`, `tp`) is a command, and the bot warns at startup.
 - `public_system_chat`: on servers that send public chat as plain `<Name> text` lines
   instead of signed player chat (2b2t does), also take those (`<Name> text` or
@@ -234,8 +236,7 @@ with a warning at startup.
 - `unknown_label`: what `load <word>` does when the word names none of your chambers.
   `"nearest"` (default) pulls your nearest. `"refuse"` answers with `messages.unknown_chamber`
   and pulls nothing, like Pearl+ with an unassigned keyword; then a pull needs a label you
-  have (a bare `load` still pulls the nearest). In public chat such a word pulls only if
-  you have one chamber, so `pull up` said to a friend doesn't spend a pearl.
+  have (a bare `load` still pulls the nearest). In public chat such a word never pulls.
 - `prefix`: a public command must start with this, for example `"!"` for `!load base`.
   Whispers never need it. No spaces.
 - `reply_to`: accepted for compatibility; command replies, refusals, and failures always go by `/msg`.
@@ -250,8 +251,10 @@ with a warning at startup.
 - Every line the bot says is one chat line: `whisper_format`, `public_format`, the
   `anti_spam` settings and all `messages` can't contain a line break or `§` (servers kick
   for both). The bot sends at most one line a second, whoever it is for; lines that come
-  faster wait their turn (up to 8; past that, new lines are dropped).
-- `anti_spam`: appends a random tag to every line the bot sends, so a server's
+  faster wait their turn (up to 8 for at most 2 minutes; past 8, the oldest is dropped).
+- A pull by chat within 10 seconds after your last one ended is ignored, so a line sent
+  twice doesn't pull a second chamber.
+- `anti_spam` (on by default): appends a random tag to every line the bot sends, so a server's
   repeated-message filter doesn't block it. `length` (1 to 64) characters are picked from
   `chars` and put where `{}` is in `format` (exactly one `{}`). For example `" [{}]"` gives
   `on my way [mrqtl7b7]` with `length` 8. `whispers`: tag whispers too. Lines are cut to 256
@@ -284,6 +287,7 @@ with a warning at startup.
   | `queue_full` | queue full, try later | |
   | `reply_cooldown` | (unused: no answer inside `cooldown_s`) | |
   | `pulled` | pulled | |
+  | `pulled_unseen` | your pearl went, but I didn't see you arrive (the owner wasn't seen within 3 blocks of the chamber 12 s after; no public line or pearl drop then) | |
   | `pulled_public` | (empty: off) said in public chat after a pull worked, e.g. `Member of divinity has been pulled!` | `{player}` |
   | `public_after_pull_delay_s` | 0 (seconds, 0 to 3600) wait before saying `pulled_public`; dropped if the bot disconnects meanwhile | |
   | `failed` | failed: {reason} | `{reason}` |

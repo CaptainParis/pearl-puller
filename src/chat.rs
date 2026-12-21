@@ -162,7 +162,7 @@ pub struct AntiSpam {
 impl Default for AntiSpam {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             length: 8,
             chars: "abcdefghijklmnopqrstuvwxyz0123456789".to_owned(),
             format: " [{}]".to_owned(),
@@ -483,6 +483,7 @@ mod tests {
         c.messages.public_after_pull_delay_s = 2.5;
         c.messages.pulled_public = "Member of divinity has been pulled!".into();
         assert!(c.check().is_ok());
+        c.anti_spam.enabled = false;
         assert_eq!(
             c.announce("Member of divinity has been pulled!"),
             "Member of divinity has been pulled!"
@@ -572,6 +573,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.reply_to, c.notify_to), (Target::Public, Target::Whisper));
+        assert!(c.anti_spam.enabled, "tagged by default");
+        let mut c = c;
+        c.anti_spam.enabled = false;
         assert_eq!(c.line("8th", "hi", false), "/w 8th hi");
         assert_eq!(c.messages.saved, "saved!");
         assert_eq!(c.messages.reasons.stuck, "lag");
@@ -663,6 +667,7 @@ mod tests {
     #[test]
     fn lines_with_and_without_the_tag() {
         let mut c = ChatConfig::default();
+        c.anti_spam.enabled = false;
         assert_eq!(c.line("8th", "on my way", false), "/msg 8th on my way");
         assert_eq!(c.line("8th", "on my way", true), "8th, on my way");
         c.anti_spam.enabled = true;

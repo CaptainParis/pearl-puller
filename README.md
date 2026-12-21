@@ -23,7 +23,8 @@ Whisper the bot (`/msg`):
 
 Commands work only on your own chambers in the world the bot is in. Public chat commands
 are off by default, because nickname plugins can make anyone look like anyone there; see
-[Chat](CONFIG.md#chat) to turn them on. In public chat only `pull` works.
+[Chat](CONFIG.md#chat) to turn them on. In public chat only `pull <label>` works; a bare
+`pull` there is ignored.
 
 The bot walks to the chamber, flips the trapdoor, waits for the pearl to go, and walks home.
 All acknowledgements, notifications, and failures go via `/msg`; when a pull requested in

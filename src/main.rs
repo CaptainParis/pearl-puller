@@ -270,6 +270,8 @@ struct Inner {
     waiters: HashMap<Uuid, oneshot::Sender<Outcome>>,
     /// Each player's last failure, until a pull works.
     last_failure: HashMap<Uuid, pull::Reason>,
+    /// When each player's last pull ended, for [`PULL_LOCKOUT`].
+    last_done: HashMap<Uuid, std::time::Instant>,
     /// The last job's player, outcome and Unix time (the admin's status).
     last_pull: Option<(String, Outcome, u64)>,
     /// Pulls done and failed since the bot started.
@@ -959,7 +961,7 @@ fn on_tick(bot: &Client, state: &State) {
                 let standby = job.hold.as_ref().is_some_and(|h| h.get().standby);
                 let outcome = Outcome::Failed(pull::Reason::ran_out(standby));
                 println!("pull for {}: {outcome:?} (queued)", job.player);
-                finish(bot, state, &mut inner, attached, &job, outcome);
+                finish(bot, state, &mut inner, attached, &job, outcome, true);
             }
         }
         update_server_list(bot, state, &mut inner);
@@ -1419,19 +1421,19 @@ fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
     marked && text.split_whitespace().any(|w| words.word(w).is_some())
 }
 
-/// A public `pull <word>` whose word names none of the player's chambers,
-/// from a player with more than one: chat, not a command.
-fn public_word_is_talk(
+/// A chat pull this soon after the player's last one ended is ignored: a
+/// line sent or delivered twice must not pull a second chamber.
+const PULL_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a public pull names one of `owner`'s chambers here. In public
+/// chat a pull needs a name: every bot on the server reads the same line.
+fn public_pull_named(
     registry: &Registry,
     owner: Uuid,
-    word: &str,
+    label: Option<&str>,
     (from, dimension): (BlockPos, Option<&str>),
 ) -> bool {
-    let mine = registry.count_in(owner, dimension);
-    mine > 1
-        && registry
-            .choose(owner, Some(word), from, dimension)
-            .is_none()
+    label.is_some_and(|l| registry.choose(owner, Some(l), from, dimension).is_some())
 }
 
 /// Whether a request with `label` means the held job at `held`: no label,
@@ -1591,17 +1593,22 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         log_ignored(&name, "said in public chat, and they have no pearls here");
         return;
     }
-    // in public chat, "pull up" or "load it" is talk, not a command: a word
-    // that names none of their chambers only pulls when they have just one
-    if let Command::Pull(Some(label)) = &cmd
+    if let Command::Pull(label) = &cmd
         && public
-        && public_word_is_talk(&inner.registry, uuid, label, (from, dim))
+        && !public_pull_named(&inner.registry, uuid, label.as_deref(), (from, dim))
     {
         drop(inner);
-        log_ignored(
-            &name,
-            "said in public chat with a word that names none of their chambers, and they have more than one",
-        );
+        log_ignored(&name, "a public pull needs the name of one of their chambers");
+        return;
+    }
+    if matches!(cmd, Command::Pull(_))
+        && inner
+            .last_done
+            .get(&uuid)
+            .is_some_and(|t| t.elapsed() < PULL_LOCKOUT)
+    {
+        drop(inner);
+        log_ignored(&name, "a pull of theirs ended just now");
         return;
     }
     let now = std::time::Instant::now();

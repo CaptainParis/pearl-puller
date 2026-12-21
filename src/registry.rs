@@ -351,7 +351,7 @@ impl Registry {
 
     /// Pick the owner's nearest chamber in `dimension` (the bot's: it can
     /// only pull where it stands), among those with that label if a label
-    /// is given.
+    /// is given. One whose pearl was just seen go comes last.
     pub fn choose(
         &self,
         owner: Uuid,
@@ -381,7 +381,7 @@ impl Registry {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.owner == owner && c.in_dimension(dimension) && label_ok(c))
-            .min_by_key(|(_, c)| dist2(c.trapdoor, from))
+            .min_by_key(|(_, c)| (c.removed_at.is_some(), dist2(c.trapdoor, from)))
             .map(|(i, _)| i)
     }
 

@@ -65,7 +65,7 @@ fn reconnect_waits_double_until_a_session_holds() {
 }
 
 #[test]
-fn a_public_unknown_word_is_talk_with_more_than_one_chamber() {
+fn a_public_pull_needs_a_chamber_name() {
     let me = Uuid::from_u128(1);
     let chamber = |x: i32, label: Option<&str>| Chamber {
         pos: BlockPos::new(x, 64, 0),
@@ -79,28 +79,19 @@ fn a_public_unknown_word_is_talk_with_more_than_one_chamber() {
     };
     let from = BlockPos::new(0, 64, 0);
     let mut r = Registry::default();
-    assert!(
-        !public_word_is_talk(&r, me, "up", (from, None)),
-        "none: refused as before"
-    );
+    assert!(!public_pull_named(&r, me, Some("base"), (from, None)));
     r.chambers.push(chamber(0, None));
-    assert!(
-        !public_word_is_talk(&r, me, "up", (from, None)),
-        "one: pulls it"
-    );
+    assert!(!public_pull_named(&r, me, None, (from, None)), "bare load");
+    assert!(!public_pull_named(&r, me, Some("up"), (from, None)), "one unnamed chamber");
     r.chambers.push(chamber(4, Some("base")));
-    assert!(public_word_is_talk(&r, me, "up", (from, None)));
-    assert!(
-        !public_word_is_talk(&r, me, "Base", (from, None)),
-        "a real label"
-    );
-    // another player's chambers don't count as theirs
-    let mut r = Registry::default();
-    r.chambers.push(chamber(0, None));
-    let mut other = chamber(8, None);
+    assert!(!public_pull_named(&r, me, None, (from, None)));
+    assert!(!public_pull_named(&r, me, Some("up"), (from, None)));
+    assert!(public_pull_named(&r, me, Some("Base"), (from, None)), "case-blind");
+    // another player's names don't count
+    let mut other = chamber(8, Some("stash"));
     other.owner = Uuid::from_u128(2);
     r.chambers.push(other);
-    assert!(!public_word_is_talk(&r, me, "up", (from, None)));
+    assert!(!public_pull_named(&r, me, Some("stash"), (from, None)));
 }
 
 #[test]
@@ -492,8 +483,8 @@ fn pearlplus_keyword_selection_differs_for_an_unknown_word() {
         Some(5),
         "unknown word: the nearest"
     );
-    assert!(public_word_is_talk(&r, me, "Forbidden", at));
-    assert!(!public_word_is_talk(&r, me, "Spawn", at));
+    assert!(!public_pull_named(&r, me, Some("Forbidden"), at));
+    assert!(public_pull_named(&r, me, Some("Spawn"), at));
     // chat.unknown_label "refuse": the word must name a chamber
     assert!(r.choose(me, Some("Forbidden"), at.0, at.1).is_none());
     assert_eq!(
@@ -509,10 +500,7 @@ fn pearlplus_keyword_selection_differs_for_an_unknown_word() {
     );
     assert!(serde_json::from_str::<chat::ChatConfig>(r#"{"unknown_label": "x"}"#).is_err());
     r.chambers.pop();
-    assert!(
-        !public_word_is_talk(&r, me, "Forbidden", at),
-        "one chamber: pulls it"
-    );
+    assert!(!public_pull_named(&r, me, Some("Forbidden"), at));
 }
 
 #[test]

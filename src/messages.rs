@@ -47,6 +47,8 @@ pub struct Messages {
     /// configs still load.
     pub reply_cooldown: String,
     pub pulled: String,
+    /// The pearl went, but the owner wasn't seen arriving at the chamber.
+    pub pulled_unseen: String,
     /// Said in public chat after a pull worked, e.g. `Member of divinity has
     /// been pulled!`. `{player}`. Empty (the default): nothing. The only
     /// thing the bot says in public unless `reply_to`/`notify_to` say so.
@@ -104,6 +106,7 @@ impl Default for Messages {
             queue_full: s("queue full, try later"),
             reply_cooldown: s("cooldown {seconds}s"),
             pulled: s("pulled"),
+            pulled_unseen: s("your pearl went, but I didn't see you arrive"),
             pulled_public: String::new(),
             public_after_pull_delay_s: 0.0,
             failed: s("failed: {reason}"),
@@ -162,7 +165,7 @@ impl Messages {
     /// Every template the bot may say, with its config key (the two unused
     /// ones too: they are checked like the rest).
     pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let own: [(&'static str, &str); 21] = [
+        let own: [(&'static str, &str); 22] = [
             ("saved", &self.saved),
             ("limit_reached", &self.limit_reached),
             ("on_my_way", &self.on_my_way),
@@ -183,6 +186,7 @@ impl Messages {
             ("queue_full", &self.queue_full),
             ("reply_cooldown", &self.reply_cooldown),
             ("pulled", &self.pulled),
+            ("pulled_unseen", &self.pulled_unseen),
             ("failed", &self.failed),
         ];
         own.into_iter()
@@ -358,7 +362,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len());
-        assert_eq!(keys.len(), 21 + 1 + 12);
+        assert_eq!(keys.len(), 22 + 1 + 12);
         assert!(
             m.all()
                 .any(|(k, t)| k == "reasons.stuck" && t == m.reasons.stuck)
