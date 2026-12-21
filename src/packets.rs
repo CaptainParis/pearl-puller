@@ -151,7 +151,8 @@ pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
         ClientboundGamePacket::Login(_)
         | ClientboundGamePacket::Respawn(_)
         | ClientboundGamePacket::SetTime(_)
-        | ClientboundGamePacket::BlockChangedAck(_) => true,
+        | ClientboundGamePacket::BlockChangedAck(_)
+        | ClientboundGamePacket::SetHealth(_) => true,
         ClientboundGamePacket::RemoveEntities(_) => {
             want.watching || want.pearls || want.players_live
         }
@@ -161,7 +162,10 @@ pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
         ClientboundGamePacket::TabList(_) | ClientboundGamePacket::SetActionBarText(_) => {
             want.texts
         }
-        ClientboundGamePacket::GameEvent(p) => p.event == EventType::ThunderLevelChange,
+        ClientboundGamePacket::GameEvent(p) => matches!(
+            p.event,
+            EventType::ThunderLevelChange | EventType::StopRaining
+        ),
         ClientboundGamePacket::EntityEvent(p) => {
             want.pops && p.event_id == crate::autolog::TOTEM_EVENT
         }
@@ -349,6 +353,19 @@ mod tests {
 
     fn game_event(event: EventType) -> ClientboundGamePacket {
         ClientboundGamePacket::GameEvent(ClientboundGameEvent { event, param: 1.0 })
+    }
+
+    #[test]
+    fn health_and_rain_stop_always_pass() {
+        use azalea::protocol::packets::game::ClientboundSetHealth;
+        let health = ClientboundGamePacket::SetHealth(ClientboundSetHealth {
+            health: 5.0,
+            food: 20,
+            saturation: 5.0,
+        });
+        assert!(relevant(&health, Want::default()));
+        assert!(relevant(&game_event(EventType::StopRaining), Want::default()));
+        assert!(!relevant(&rain(), Want::default()));
     }
 
     fn thunder() -> ClientboundGamePacket {

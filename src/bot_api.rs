@@ -410,9 +410,14 @@ impl api::Backend for BotApi {
     }
 
     fn disconnect(&self) -> bool {
-        let mut inner = self.state.inner.lock();
+        let inner = &mut *self.state.inner.lock();
         if inner.online_since.is_none() {
-            return false;
+            // offline, waiting to rejoin: stay off until /connect
+            let parked = crate::park_reconnect(&self.bot);
+            if parked {
+                println!("rejoin cancelled (asked through the API): staying offline");
+            }
+            return parked;
         }
         match &mut inner.autolog.pending {
             None => {

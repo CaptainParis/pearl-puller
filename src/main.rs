@@ -139,17 +139,19 @@ fn set_reconnect_delay(bot: &Client, delay: Duration) {
 }
 
 /// No rejoin at all: the pending one is dropped and a later one is never
-/// set up. Only a restart connects again.
-fn park_reconnect(bot: &Client) {
+/// set up. Only `/connect` or a restart connects again. True if a rejoin
+/// was waiting.
+fn park_reconnect(bot: &Client) -> bool {
     use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
     let mut ecs = bot.ecs.write();
     if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
         // azalea reads the largest delay as "never"
         wait.delay = Duration::MAX;
     }
-    if let Ok(mut entity) = ecs.get_entity_mut(bot.entity) {
-        entity.remove::<InternalReconnectAfter>();
-    }
+    ecs.get_entity_mut(bot.entity)
+        .ok()
+        .and_then(|mut entity| entity.take::<InternalReconnectAfter>())
+        .is_some()
 }
 
 /// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting

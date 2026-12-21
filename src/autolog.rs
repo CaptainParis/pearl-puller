@@ -375,7 +375,7 @@ pub fn raise(bot: &Client, state: &State, inner: &mut Inner, reason: Reason) {
     };
     let after = match plan.wait {
         Some(w) => format!("rejoining in {}s", w.as_secs()),
-        None => "staying offline until restarted".to_owned(),
+        None => "staying offline until /connect or a restart".to_owned(),
     };
     println!("auto disconnect: {} ({after})", plan.message);
     notify_pilot(
