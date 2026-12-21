@@ -453,6 +453,8 @@ pub async fn route(
     }
     let login = match result {
         Ok(login) => login,
+        // the password was right: say why
+        Err(403) => return (403, failed("not_whitelisted", "not on the whitelist")),
         Err(status) => return (status, String::new()),
     };
     // the peer login works on the peer listener only, and nothing else does
