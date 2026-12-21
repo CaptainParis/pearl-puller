@@ -56,35 +56,195 @@ pub enum Command {
     Setup(String),
     /// Who may attach: `add <name>`, `remove <name>`; nothing shows them.
     Whitelist(Vec<String>),
-    /// `on`, `off`, `range <n>`, `mobs <ids>`; nothing shows it.
-    Killaura(Vec<String>),
+    /// The kill aura's one-line summary.
+    Killaura,
+    /// A group of settings (`supplies`), or the groups.
+    Settings(String),
+    Get(String),
+    Set(String, String),
+    Unset(String),
+    /// A shortcut: this setting to this value (`killaura on`).
+    Change(&'static str, String),
+    /// A command said wrong: how to say it.
+    Usage(&'static str),
     /// Disconnect.
     Leave,
     Unknown(String),
 }
 
-/// `pp status` -> `Status`.
+/// The names `/pp help` lists, for "did you mean".
+pub const NAMES: &[&str] = &[
+    "help",
+    "status",
+    "chambers",
+    "pulls",
+    "esp",
+    "name",
+    "home",
+    "whitelist",
+    "killaura",
+    "autoeat",
+    "autototem",
+    "afk",
+    "look",
+    "drop",
+    "limit",
+    "setup",
+    "reset",
+    "leave",
+    "settings",
+    "get",
+    "set",
+    "unset",
+];
+
+/// Whether `word` is one of the bot's command words (what
+/// `attach.commands` may list).
+pub fn is_command(word: &str) -> bool {
+    !word.is_empty()
+        && !word.contains(char::is_whitespace)
+        && !matches!(parse(word), Command::Unknown(_))
+}
+
+/// A switch word as the JSON it means.
+fn onoff(w: &str) -> Option<String> {
+    match w {
+        "on" | "true" | "yes" | "enable" | "1" => Some("true".to_owned()),
+        "off" | "false" | "no" | "disable" | "0" => Some("false".to_owned()),
+        _ => None,
+    }
+}
+
+fn number(w: &str) -> Option<String> {
+    w.parse::<f64>().ok().map(|_| w.to_owned())
+}
+
+/// `<command> [on|off]`: shows `show` without an argument.
+fn switch(path: &'static str, show: Command, l: &[&str], usage: &'static str) -> Command {
+    match l {
+        [] => show,
+        [w] => onoff(w).map_or(Command::Usage(usage), |v| Command::Change(path, v)),
+        _ => Command::Usage(usage),
+    }
+}
+
+/// `<command> <n>`; `off` is 0.
+fn count(path: &'static str, l: &[&str], usage: &'static str) -> Command {
+    match l {
+        [] => Command::Get(path.to_owned()),
+        ["off" | "none"] => Command::Change(path, "0".to_owned()),
+        [n] => number(n).map_or(Command::Usage(usage), |n| Command::Change(path, n)),
+        _ => Command::Usage(usage),
+    }
+}
+
+fn killaura(l: &[&str]) -> Command {
+    const USAGE: &str = "killaura [on|off|range <n>|mobs <ids>|tps on|off]";
+    match l {
+        [] => Command::Killaura,
+        [w] => match (onoff(w), number(w)) {
+            (Some(v), _) => Command::Change("auto_kill.enabled", v),
+            (_, Some(n)) => Command::Change("auto_kill.range", n),
+            _ => Command::Usage(USAGE),
+        },
+        ["range", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_kill.range", n)
+        }),
+        ["mobs" | "mob", list @ ..] if !list.is_empty() => {
+            Command::Change("auto_kill.mobs", list.join(","))
+        }
+        ["tps", w] => onoff(w).map_or(Command::Usage(USAGE), |v| {
+            Command::Change("auto_kill.tps_adapt", v)
+        }),
+        _ => Command::Usage(USAGE),
+    }
+}
+
+fn eat(l: &[&str]) -> Command {
+    const USAGE: &str = "autoeat [on|off|<food level>|keep <n>]";
+    match l {
+        [] => Command::Settings("supplies".to_owned()),
+        ["on"] => Command::Change("supplies.eat_below", "14".to_owned()),
+        ["off"] => Command::Change("supplies.eat_below", "0".to_owned()),
+        [n] | ["below", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("supplies.eat_below", n)
+        }),
+        ["keep", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("supplies.keep_food", n)
+        }),
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// `afk` and `look`: on or off, or a number (seconds, blocks).
+fn timed(group: &'static str, on: &'static str, num: &'static str, l: &[&str]) -> Command {
+    const USAGE: &str = "afk [on|off|<seconds>]  look [on|off|<blocks>]";
+    match l {
+        [] => Command::Settings(group.to_owned()),
+        [w] | ["every" | "range", w] => match (onoff(w), number(w)) {
+            (Some(v), _) if l.len() == 1 => Command::Change(on, v),
+            (_, Some(n)) => Command::Change(num, n),
+            _ => Command::Usage(USAGE),
+        },
+        _ => Command::Usage(USAGE),
+    }
+}
+
+/// `pp status` or `status` -> `Status`.
 pub fn parse(command: &str) -> Command {
-    let mut words = command.split_whitespace().skip(1);
-    let word = words.next().unwrap_or("help").to_lowercase();
+    let mut words = command.split_whitespace();
+    let mut first = words.next().unwrap_or("help");
+    if first.eq_ignore_ascii_case(PREFIX) {
+        first = words.next().unwrap_or("help");
+    }
+    let word = first.to_lowercase();
+    let args: Vec<&str> = words.collect();
+    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+    let l: Vec<&str> = lower.iter().map(String::as_str).collect();
     match word.as_str() {
         "help" | "?" => Command::Help,
         "status" | "s" => Command::Status,
         "chambers" | "c" | "list" => Command::Chambers,
         "pulls" | "queue" | "q" => Command::Pulls,
-        "esp" | "overlay" => Command::Esp(match words.next().map(str::to_lowercase).as_deref() {
+        "esp" | "overlay" => Command::Esp(match l.first().copied() {
             Some("on") => Some(true),
             Some("off") => Some(false),
             _ => None,
         }),
         "leave" | "disconnect" => Command::Leave,
-        "base" | "name" => Command::Base(words.collect::<Vec<_>>().join(" ")),
+        "base" | "name" => Command::Base(args.join(" ")),
         // nothing after these: "/pp reset no" must not count as a reset
-        "home" if words.clone().next().is_none() => Command::Home,
-        "reset" if words.clone().next().is_none() => Command::Reset,
-        "setup" => Command::Setup(words.collect::<Vec<_>>().join(" ")),
-        "whitelist" | "wl" => Command::Whitelist(words.map(str::to_owned).collect()),
-        "killaura" | "ka" => Command::Killaura(words.map(str::to_lowercase).collect()),
+        "home" if args.is_empty() => Command::Home,
+        "reset" if args.is_empty() => Command::Reset,
+        "setup" => Command::Setup(args.join(" ")),
+        "whitelist" | "wl" => Command::Whitelist(args.iter().map(|a| (*a).to_owned()).collect()),
+        "killaura" | "ka" => killaura(&l),
+        "autoeat" | "eat" => eat(&l),
+        "autototem" | "totem" => switch(
+            "auto_totem",
+            Command::Get("auto_totem".to_owned()),
+            &l,
+            "autototem [on|off]",
+        ),
+        "afk" => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", &l),
+        "look" => timed("auto_look", "auto_look.enabled", "auto_look.range", &l),
+        "drop" => count("drop_pearls", &l, "drop <n>"),
+        "limit" => count("pearl_limit", &l, "limit <n>|off"),
+        "settings" | "setting" | "config" => Command::Settings(args.join(" ")),
+        "get" => match args.as_slice() {
+            [path] => Command::Get((*path).to_owned()),
+            _ => Command::Usage("get <path>"),
+        },
+        "set" => match args.as_slice() {
+            [path, value @ ..] if !value.is_empty() => {
+                Command::Set((*path).to_owned(), value.join(" "))
+            }
+            _ => Command::Usage("set <path> <value>"),
+        },
+        "unset" => match args.as_slice() {
+            [path] => Command::Unset((*path).to_owned()),
+            _ => Command::Usage("unset <path>"),
+        },
         _ => Command::Unknown(word),
     }
 }
@@ -98,9 +258,17 @@ pub const HELP: &[&str] = &[
     "§b/pp home §7- set home where the bot stands",
     "§b/pp whitelist [add|rm name] §7- who may join",
     "§b/pp killaura [on|off|range|mobs|tps]",
+    "§b/pp autoeat [on|off|n] §7- eat below n food",
+    "§b/pp autototem [on|off]",
+    "§b/pp afk|look [on|off|n]",
+    "§b/pp drop <n> §7- pearls dropped per pull",
+    "§b/pp limit <n> §7- chambers per player",
+    "§b/pp settings [group] §7- every setting",
+    "§b/pp get|set|unset <path> [value]",
     "§b/pp setup <name> §7- new station",
     "§b/pp reset §7- forget all chambers",
     "§b/pp leave §7- disconnect",
+    "§7also /<command> or !<command> without pp",
 ];
 
 /// A thing to highlight.
@@ -470,7 +638,7 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
         .home
         .as_ref()
         .map_or(crate::registry::DEFAULT_DIMENSION, |h| h.dimension.as_str());
-    if let Some(barrel) = state.cfg.supplies.barrel
+    if let Some(barrel) = state.cfg().supplies.barrel
         && home_dim == dimension
     {
         marks.push(Mark {
@@ -540,6 +708,69 @@ fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) ->
         }
         _ => err("use /pp whitelist [add <name>|rm <name>]"),
     }
+}
+
+/// A setting changed by `/pp set` or a shortcut.
+fn change(state: &State, inner: &mut Inner, path: &str, text: &str) -> Vec<String> {
+    use crate::settings::Kind;
+    match crate::settings::set(state, inner, path, text) {
+        Ok((path, shown, kind)) => vec![format!(
+            "§b[pp] §f{path} §7= §f{shown}{}",
+            match kind {
+                Kind::Restart => " §eapplies after a restart",
+                Kind::Login => " §eapplies at the next login",
+                _ => "",
+            }
+        )],
+        Err(e) => vec![format!("§b[pp] §c{e}")],
+    }
+}
+
+/// Most lines a settings listing has.
+const LIST_LINES: usize = 24;
+
+/// The groups, a group's settings, or one setting.
+fn settings_lines(state: &State, inner: &Inner, path: &str) -> Vec<String> {
+    use crate::settings::{Kind, entries, groups, tree};
+    let over = &inner.station.settings;
+    let tree = tree(&state.base, over, &state.cfg());
+    if path.trim().is_empty() {
+        let list: Vec<String> = groups(&tree)
+            .iter()
+            .map(|(g, n)| format!("{g}§7({n})§f"))
+            .collect();
+        return vec![
+            format!("§b[pp] §fsettings: §f{}", list.join(" ")),
+            "§7/pp settings <group> · get <path> · set <path> <value> · unset <path>".to_owned(),
+            "§7* is changed from config.json".to_owned(),
+        ];
+    }
+    let list = match entries(&tree, over, &state.base.boot, path) {
+        Ok(l) => l,
+        Err(e) => return vec![format!("§b[pp] §c{e}")],
+    };
+    let mut lines: Vec<String> = list
+        .iter()
+        .take(LIST_LINES)
+        .map(|e| {
+            if e.group {
+                return format!("§b{} §7({}) /pp settings {}", e.path, e.value, e.path);
+            }
+            let tag = match e.kind {
+                Kind::Restart if e.pending => " §c(after restart)",
+                Kind::Restart => " §8restart",
+                Kind::Login => " §8login",
+                Kind::Locked => " §8file",
+                _ => "",
+            };
+            let star = if e.overridden { "§e*" } else { "" };
+            format!("§7{} §f{}{star}{tag}", e.path, e.value)
+        })
+        .collect();
+    if list.len() > LIST_LINES {
+        lines.push(format!("§7... and {} more", list.len() - LIST_LINES));
+    }
+    lines
 }
 
 /// The answer to one `/pp` command, as chat lines.
@@ -703,7 +934,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             }
         }
         C::Whitelist(args) => whitelist(bot, state, inner, &args),
-        C::Killaura(args) if args.is_empty() => {
+        C::Killaura => {
             let k = &inner.auto_kill;
             let mobs = if k.mobs.is_empty() {
                 "hostile".to_owned()
@@ -722,17 +953,43 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 if k.tps_adapt { "on" } else { "off" }
             )]
         }
-        C::Killaura(args) => match crate::admin::killaura(state, inner, &args) {
-            Ok(()) => answer(bot, state, inner, "pp killaura"),
+        C::Settings(group) => settings_lines(state, inner, &group),
+        C::Get(path) => settings_lines(state, inner, &path),
+        C::Set(path, text) => change(state, inner, &path, &text),
+        C::Change(path, text) => change(state, inner, path, &text),
+        C::Unset(path) => match crate::settings::unset(state, inner, &path) {
+            Ok((path, true)) => {
+                let now = crate::settings::entries(
+                    &crate::settings::tree(&state.base, &inner.station.settings, &state.cfg()),
+                    &inner.station.settings,
+                    &state.base.boot,
+                    &path,
+                );
+                let value = now.ok().and_then(|e| e.into_iter().next()).map(|e| e.value);
+                vec![format!(
+                    "§b[pp] §f{path} §7back to config.json{}",
+                    value.map_or_else(String::new, |v| format!(": §f{v}"))
+                )]
+            }
+            Ok((path, false)) => vec![format!(
+                "§b[pp] §f{path} §7isn't changed: it is config.json's"
+            )],
             Err(e) => vec![format!("§b[pp] §c{e}")],
         },
+        C::Usage(usage) => vec![format!("§b[pp] §cuse §b/pp {usage}")],
         C::Leave => {
             if let Some(handle) = &state.attach {
                 handle.detach();
             }
             Vec::new()
         }
-        C::Unknown(word) => vec![format!("§b[pp] §cunknown command {word}§f, try §b/pp help")],
+        C::Unknown(word) => {
+            let hint = crate::settings::closest(&word, NAMES.iter().copied(), 2)
+                .map_or_else(String::new, |n| format!(", did you mean §b{n}§f?"));
+            vec![format!(
+                "§b[pp] §cunknown command {word}§f{hint} §7(§b/pp help§7)"
+            )]
+        }
     }
 }
 
@@ -780,7 +1037,7 @@ mod tests {
         );
         assert_eq!(
             parse("pp killaura RANGE 3"),
-            Command::Killaura(vec!["range".into(), "3".into()])
+            Command::Change("auto_kill.range", "3".into())
         );
         assert_eq!(parse("pp esp ON"), Command::Esp(Some(true)));
         assert_eq!(parse("pp esp"), Command::Esp(None));
@@ -792,6 +1049,111 @@ mod tests {
         assert_eq!(parse("pp detach"), Command::Unknown("detach".into()));
         assert_eq!(parse("pp control"), Command::Unknown("control".into()));
         assert!(HELP.iter().all(|l| l.len() < 60), "one short line each");
+    }
+
+    #[test]
+    fn shortcuts_are_settings() {
+        let change = |p: &'static str, v: &str| Command::Change(p, v.to_owned());
+        for (said, want) in [
+            ("pp killaura on", change("auto_kill.enabled", "true")),
+            ("pp ka OFF", change("auto_kill.enabled", "false")),
+            ("pp killaura 4.5", change("auto_kill.range", "4.5")),
+            (
+                "pp killaura mobs zombie, husk",
+                change("auto_kill.mobs", "zombie,,husk"),
+            ),
+            (
+                "pp killaura tps off",
+                change("auto_kill.tps_adapt", "false"),
+            ),
+            ("pp autoeat 16", change("supplies.eat_below", "16")),
+            ("pp eat off", change("supplies.eat_below", "0")),
+            ("pp eat keep 8", change("supplies.keep_food", "8")),
+            ("pp autototem off", change("auto_totem", "false")),
+            ("pp afk on", change("anti_afk.enabled", "true")),
+            ("pp afk 30", change("anti_afk.every_s", "30")),
+            ("pp look off", change("auto_look.enabled", "false")),
+            ("pp look range 8", change("auto_look.range", "8")),
+            ("pp drop 2", change("drop_pearls", "2")),
+            ("pp drop off", change("drop_pearls", "0")),
+            ("pp limit 5", change("pearl_limit", "5")),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+        assert_eq!(parse("pp killaura"), Command::Killaura);
+        assert_eq!(parse("pp eat"), Command::Settings("supplies".into()));
+        assert_eq!(parse("pp afk"), Command::Settings("anti_afk".into()));
+        assert_eq!(parse("pp drop"), Command::Get("drop_pearls".into()));
+        for bad in [
+            "pp killaura range",
+            "pp killaura sideways",
+            "pp drop many",
+            "pp afk maybe",
+            "pp autototem 3",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn settings_commands() {
+        assert_eq!(parse("pp settings"), Command::Settings(String::new()));
+        assert_eq!(parse("pp settings chat"), Command::Settings("chat".into()));
+        assert_eq!(parse("pp get reach"), Command::Get("reach".into()));
+        assert_eq!(
+            parse("pp set chat.whisper_format /w {player} {message}"),
+            Command::Set("chat.whisper_format".into(), "/w {player} {message}".into()),
+            "the value keeps its case and spaces"
+        );
+        assert_eq!(parse("pp unset reach"), Command::Unset("reach".into()));
+        assert!(matches!(parse("pp set reach"), Command::Usage(_)));
+        assert!(matches!(parse("pp get"), Command::Usage(_)));
+        assert!(matches!(parse("pp unset a b"), Command::Usage(_)));
+    }
+
+    #[test]
+    fn commands_work_without_the_prefix() {
+        for (bare, prefixed) in [
+            ("status", "pp status"),
+            ("STATUS", "pp status"),
+            ("killaura range 3", "pp killaura range 3"),
+            ("set reach 3", "pp set reach 3"),
+            ("settings supplies", "pp settings supplies"),
+            ("whitelist add Steve", "pp whitelist add Steve"),
+            ("home", "pp home"),
+        ] {
+            assert_eq!(parse(bare), parse(prefixed), "{bare}");
+        }
+        assert_eq!(parse(""), Command::Help);
+        assert_eq!(parse("pp"), Command::Help);
+        assert_eq!(parse("PP"), Command::Help);
+        assert_eq!(parse("fly"), Command::Unknown("fly".into()));
+        // every default bare name is a command; others are not
+        for name in crate::config::attach_defaults().0 {
+            assert!(is_command(&name), "{name}");
+        }
+        assert!(is_command("setup") && is_command("Settings"));
+        assert!(!is_command("fly") && !is_command("") && !is_command("two words"));
+        // names a server commonly has are not in the default list
+        let defaults = crate::config::attach_defaults().0;
+        for name in [
+            "home", "help", "tp", "msg", "afk", "set", "get", "name", "leave",
+        ] {
+            assert!(!defaults.iter().any(|d| d == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_gets_the_closest_name() {
+        let near = |w: &str| crate::settings::closest(w, NAMES.iter().copied(), 2);
+        assert_eq!(near("stauts"), Some("status"));
+        assert_eq!(near("killaur"), Some("killaura"));
+        assert_eq!(near("setings"), Some("settings"));
+        assert_eq!(near("whitlist"), Some("whitelist"));
+        assert_eq!(near("zzzzzz"), None);
+        for n in NAMES {
+            assert!(is_command(n), "{n} is in help and parses");
+        }
     }
 
     fn mark(x: i32) -> Mark {

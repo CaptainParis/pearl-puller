@@ -150,8 +150,8 @@ A JSON file, every field optional:
   public chat too, so no chamber needs a label. It covers chambers saved before it was set.
   The admin can change it while the bot runs with `/pp name <name>` (attached) or
   `POST /base_name`; that is kept in `station.json` next to the chambers file and wins over
-  this setting. `/pp name off` turns it off. `home`, `attach.allow` and `auto_kill` can
-  be changed the same way (`/pp home`, `/pp whitelist`, `/pp killaura`).
+  this setting. `/pp name off` turns it off. `home` and `attach.allow` can be changed the same
+  way (`/pp home`, `/pp whitelist`), and every other key with `/pp set` (below).
 - `anti_afk`, `auto_look`, `auto_kill`: what the bot does while nothing is queued or running
   and nobody is attached. Once a minute it also walks back home if it is more than `reach`
   (and at most 100 blocks) away.
@@ -195,7 +195,13 @@ A JSON file, every field optional:
   both empty is an error. `peer_password` needs `peer_bind`.
 - `attach`: see [Attach](README.md#attach). Whisper replies made while someone is attached
   are held, at most 8, and sent after the detach, one a second. `attach.server_list` sets
-  what the listener shows in a client's multiplayer list. Every field is optional:
+  what the listener shows in a client's multiplayer list. `attach.commands` (default
+  `["status", "chambers", "pulls", "esp", "killaura", "autoeat", "autototem", "settings"]`)
+  are the bot's command names the attached player may type as `/<name>`; each must be a
+  command of `/pp help`, and none should be a command the server has (so `home`, `help`, `tp`
+  and `msg` are not in the default). `attach.chat_prefix` (default `"!"`, up to 3 characters,
+  `""` is off) makes a chat message that starts with it a bot command. Every field is
+  optional:
 
   ```json
   "server_list": {
@@ -215,6 +221,20 @@ A JSON file, every field optional:
   the bot's face from its skin (Steve's face without one), `"none"`, or the path of a 64x64
   PNG.
 - `chat`: see [Chat](#chat).
+
+### Changing settings while the bot runs
+
+Every key above can be changed from an attached client with `/pp set <path> <value>` (see
+[While you're attached](README.md#while-youre-attached)). The changes are `settings` in
+`station.json`, an object shaped like this file and merged over it; `/pp unset <path>` drops
+one. A change is accepted only if the merged config passes the checks of this file.
+
+- Applied at once: everything except the next two lists.
+- Next login: `view_distance`.
+- After a restart (kept, the running config doesn't change): `server`, `account`, `auth`,
+  `auth_cache`, `api.*`, `attach.*` except `attach.commands` and `attach.chat_prefix`.
+- Never shown or set: `api.users`, `api.admin_password`, `api.peer_password` and `webhooks`
+  (shown as set or unset). `chambers_file` can only be set here.
 
 Errors name the config file. `pearl_puller config.json --check` checks the config and the
 chambers file and exits. Old keys `public_chat`, `saved_message` and `chat.reply_public`

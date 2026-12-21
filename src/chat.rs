@@ -3,7 +3,7 @@
 //! 2b2t need before they'll show the same message twice.
 
 use rand::RngExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use azalea::client_chat::ChatPacket;
 
@@ -21,7 +21,7 @@ fn illegal_in_chat(c: char) -> bool {
     matches!(c, '\n' | '\r' | '§')
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatConfig {
     /// Also take commands said in public chat (`load base`). Off by default:
@@ -65,7 +65,7 @@ pub struct ChatConfig {
     pub messages: Messages,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Same,
@@ -103,7 +103,7 @@ fn extra_whisper(line: &str) -> Option<(&str, &str)> {
     ((1..=16).contains(&name.len()) && !text.is_empty()).then_some((name, text))
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UnknownLabel {
     #[default]
@@ -145,7 +145,7 @@ impl Default for ChatConfig {
 
 /// A random tag after each message, like ` [k3j9x0q2]`, so the server's
 /// spam filter doesn't drop repeated replies.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AntiSpam {
     pub enabled: bool,
@@ -172,7 +172,7 @@ impl Default for AntiSpam {
 }
 
 /// The words for each command. The first word of a message picks it.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Commands {
     pub pull: Vec<String>,

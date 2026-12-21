@@ -98,6 +98,10 @@ seeing a reconnect, and hand it back by disconnecting.
   nothing extra.
 - `server_list`: what the listener shows in a client's multiplayer list; see
   [CONFIG.md](CONFIG.md).
+- `commands`: names the attached player can type as `/<name>` without `/pp`. Default:
+  `status`, `chambers`, `pulls`, `esp`, `killaura`, `autoeat`, `autototem`, `settings`.
+- `chat_prefix` (default `!`): a chat message that starts with it is a bot command, never
+  sent to the server. `""` turns it off.
 
 While someone is attached the bot starts no pulls: queued ones wait, a running one fails
 with `attached`, and new requests get `busy`. Whisper replies from that time are sent after
@@ -105,8 +109,10 @@ the detach. `POST /detach` (any API user) disconnects the attached client.
 
 ### While you're attached
 
-Commands starting with `/pp` are answered by the bot in your chat and never reach the
-server (a typo like `/ppp` does go to the server).
+Commands are answered by the bot in your chat and never reach the server: `/pp <command>`,
+`!<command>` typed in chat, and `/<command>` for the names in `attach.commands` (a short
+default list; names a server has, like `/home` or `/tp`, are left out so they still reach it).
+A typo like `/ppp` does go to the server. An unknown command names the closest one.
 
 | command | |
 |---|---|
@@ -117,15 +123,31 @@ server (a typo like `/ppp` does go to the server).
 | `/pp name [name\|off]` | show or set the base name: `load <name>` pulls your nearest chamber (`/pp base` too) |
 | `/pp home` | home is where the bot stands now |
 | `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
-| `/pp killaura [on\|off\|range <n>\|mobs <ids>]` | the kill aura (`auto_kill`); no argument shows it |
+| `/pp killaura [on\|off\|range <n>\|mobs <ids>\|tps on\|off]` | the kill aura (`auto_kill`); no argument shows it |
+| `/pp autoeat [on\|off\|<food>\|keep <n>]` | eat below this food level (`supplies.eat_below`), 0 never; `keep` is `supplies.keep_food` |
+| `/pp autototem [on\|off]` | `auto_totem` |
+| `/pp afk [on\|off\|<seconds>]`, `/pp look [on\|off\|<blocks>]` | `anti_afk`, `auto_look` |
+| `/pp drop <n>`, `/pp limit <n>` | `drop_pearls`, `pearl_limit` (`off` is 0) |
+| `/pp settings [group]` | the groups, or a group's settings and values (`*` marks one changed from config.json) |
+| `/pp get <path>` | one setting, by JSON path (`auto_kill.range`; an unambiguous end like `eat_below` works) |
+| `/pp set <path> <value>` | change any setting. The value is JSON, or `on`/`off`, or plain text, or a list (`zombie,husk`). It is checked like the config at startup: a bad value is refused and nothing changes |
+| `/pp unset <path>` | back to config.json's value |
 | `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
 | `/pp reset` | forget every chamber (say it twice); they are kept in `chambers.json.bak-<time>` first, and pearls must be thrown again |
 | `/pp leave` | disconnect and give the bot back |
 | `/pp help` | this list |
 
-What these commands change is kept in `station.json` next to `chambers.json` and wins over
-the config, across restarts. Delete the file to go back to the config; a broken one stops the
-bot at startup rather than quietly undoing the changes.
+Settings apply at once, except these: `server`, `account`, `auth`, `auth_cache`, `api.*` and
+`attach.*` (but `attach.commands` and `attach.chat_prefix`) apply after a restart, and
+`view_distance` at the next login. They are kept and the bot says so. Secrets (`api.users`,
+`api.admin_password`, `api.peer_password`, `webhooks`) only show as set or unset and can't be
+set here, and `chambers_file` is config.json's alone.
+
+What these commands change is kept in `station.json` next to `chambers.json` (`settings`
+holds the changed settings, shaped like config.json) and wins over the config, across
+restarts. Delete the file to go back to the config; a broken one, or settings that no longer
+make a valid config, stop the bot at startup rather than quietly undoing the changes.
+Older station.json files with `base_name` and `killaura*` fields still load.
 
 The overlay is on when you attach and only your client sees it. Every chamber of the
 bot's world glows in its owner's colour with a label above it (owner, chamber label); a

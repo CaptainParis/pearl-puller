@@ -1,7 +1,7 @@
 //! Every line the bot says in chat, as config templates. `{name}`
 //! placeholders are filled in; a template set to `""` sends nothing.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     pull::{Outcome, Reason},
@@ -11,7 +11,7 @@ use crate::{
 /// How long after a pearl went the owner is reminded once more.
 pub const PEARL_GONE_REMINDER: std::time::Duration = std::time::Duration::from_secs(300);
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Messages {
     /// A pearl landed in a chamber and is saved.
@@ -68,7 +68,7 @@ pub struct Messages {
     pub reasons: Reasons,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Reasons {
     pub owner_offline: String,

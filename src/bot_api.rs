@@ -346,7 +346,7 @@ impl api::Backend for BotApi {
         let inner = self.state.inner.lock();
         json!({
             "bot": connected.then(|| inner.username.clone().unwrap_or_else(|| bot.username())),
-            "server": self.state.cfg.server,
+            "server": self.state.cfg().server,
             "connected": connected,
             "attached": attach_active(bot, &self.state),
             "busy": inner.busy,

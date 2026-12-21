@@ -1,7 +1,7 @@
-//! The admin's station changes (from `/pp` while attached): base name,
-//! home, who may attach, kill aura, and a reset of the chambers. Each is
-//! kept in `station.json` (see [`crate::station`]): the file is written
-//! first, and only a change that was saved is applied.
+//! The admin's station changes (from `/pp` while attached): home, who may
+//! attach and a reset of the chambers; settings are in [`crate::settings`].
+//! Each is kept in `station.json` (see [`crate::station`]): the file is
+//! written first, and only a change that was saved is applied.
 
 use azalea::{BlockPos, Client};
 use uuid::Uuid;
@@ -14,7 +14,7 @@ pub fn commit(
     inner: &mut Inner,
     next: station::Station,
 ) -> Result<(), &'static str> {
-    next.save(&state.cfg.chambers_file).map_err(|e| {
+    next.save(&state.cfg().chambers_file).map_err(|e| {
         eprintln!("can't save station.json: {e}");
         "couldn't save the change, nothing changed"
     })?;
@@ -102,11 +102,21 @@ pub fn setup(
         return Err(why);
     }
     let home = here(bot)?;
+    let change = crate::settings::plan_value(
+        &state.base,
+        &inner.station.settings,
+        "base_name",
+        serde_json::Value::String(name),
+    )
+    .map_err(|e| {
+        eprintln!("can't set the base name: {e}");
+        "couldn't set the base name, nothing changed"
+    })?;
     let mut next = inner.station.clone();
-    next.base_name = Some(name.clone());
+    next.settings = change.over;
     next.home = Some(home.clone());
     commit(state, inner, next)?;
-    inner.base_name = Some(name);
+    crate::settings::apply(state, inner, change.live);
     apply_home(inner, &home);
     let backup = reset_chambers(state, inner)?;
     Ok((home.pos, backup))
@@ -142,51 +152,6 @@ pub fn attach_allow(
     );
     inner.attach_allow = players;
     Ok(changed)
-}
-
-/// Kill aura changes: `on`, `off`, `range <blocks>`, `mobs <id,...>`.
-pub fn killaura(state: &State, inner: &mut Inner, args: &[String]) -> Result<(), String> {
-    let mut next = inner.station.clone();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["on"] => next.killaura = Some(true),
-        ["off"] => next.killaura = Some(false),
-        ["tps", on @ ("on" | "off")] => next.killaura_tps = Some(*on == "on"),
-        ["range", r] => {
-            next.killaura_range = Some(r.parse().map_err(|_| "range is a number of blocks")?);
-        }
-        ["mobs", list @ ..] => {
-            let mobs: Vec<String> = list
-                .join(",")
-                .split(',')
-                .map(|m| m.trim().to_owned())
-                .filter(|m| !m.is_empty())
-                .collect();
-            if mobs.is_empty() {
-                return Err("name the mobs: mobs zombie,hostile".into());
-            }
-            next.killaura_mobs = Some(mobs);
-        }
-        _ => return Err("use on, off, range <blocks>, mobs <id,...> or tps on|off".into()),
-    }
-    // checked before it is kept: a bad range or mob id changes nothing
-    let mut k = state.cfg.auto_kill.clone();
-    k.enabled = next.killaura.unwrap_or(k.enabled);
-    k.range = next.killaura_range.unwrap_or(k.range);
-    if let Some(m) = &next.killaura_mobs {
-        k.mobs.clone_from(m);
-    }
-    k.tps_adapt = next.killaura_tps.unwrap_or(k.tps_adapt);
-    k.check()?;
-    commit(state, inner, next).map_err(str::to_owned)?;
-    inner.auto_kill = k;
-    // a mob aimed at may not be a target any more
-    inner.attack = Default::default();
-    Ok(())
 }
 
 /// A player by tab-list name or UUID.

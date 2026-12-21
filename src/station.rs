@@ -1,8 +1,9 @@
-//! What the admin changes while the bot runs (`/pp name`, `/pp home`,
-//! `/pp whitelist` for who may attach, `/pp killaura`, `POST /base_name`),
-//! kept in
-//! `station.json` next to the chambers file. Each value set there wins
-//! over the config; one never set comes from the config.
+//! What the admin changes while the bot runs (`/pp home`, `/pp whitelist`
+//! for who may attach, `/pp set`, `/pp killaura` and the other settings
+//! commands, `POST /base_name`), kept in `station.json` next to the chambers
+//! file. Each value set there wins over the config; one never set comes from
+//! the config. Settings are in `settings` (see [`crate::settings`]); the old
+//! `base_name` and `killaura*` fields are read and moved there.
 
 use std::{
     collections::HashSet,
@@ -13,27 +14,31 @@ use azalea::BlockPos;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{config::Config, idle::AutoKill, registry::valid_label};
+use crate::{config::Config, registry::valid_label};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Station {
-    /// `load <base_name>` pulls the sender's nearest chamber here. Empty:
-    /// turned off.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Config overrides by JSON path, as in config.json (see
+    /// [`crate::settings`]).
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+    /// Old field: moved to `settings.base_name` when loaded, never written.
+    #[serde(skip_serializing)]
     pub base_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<Home>,
     /// Who may attach to the bot (the config's `attach.allow` otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attach_allow: Option<HashSet<Uuid>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // old fields: moved to `settings.auto_kill` when loaded, never written
+    #[serde(skip_serializing)]
     pub killaura: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub killaura_range: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub killaura_mobs: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub killaura_tps: Option<bool>,
 }
 
@@ -60,18 +65,7 @@ impl Station {
         };
         let mut s: Self = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} is broken: {e}", path.display()))?;
-        // a bad kill aura value goes alone, the rest stays
-        if s.killaura_range.is_some_and(|r| !(r > 0.0 && r <= 6.0)) {
-            eprintln!("station.json: killaura_range out of range, ignored");
-            s.killaura_range = None;
-        }
-        if s.killaura_mobs
-            .as_ref()
-            .is_some_and(|m| m.is_empty() || crate::idle::Targets::parse(m).is_err())
-        {
-            eprintln!("station.json: killaura_mobs has an unknown mob, ignored");
-            s.killaura_mobs = None;
-        }
+        s.migrate_old_fields();
         Ok(s)
     }
 
@@ -80,9 +74,42 @@ impl Station {
         crate::registry::write_private(&file(chambers_file), &bytes)
     }
 
-    pub fn base_name(&self, cfg: &Config) -> Option<String> {
-        let name = self.base_name.as_deref().unwrap_or(&cfg.base_name);
-        parse_name(name).ok().flatten()
+    /// Move the old fields into `settings` (one already there wins). A
+    /// bad kill aura value goes alone, the rest stays.
+    fn migrate_old_fields(&mut self) {
+        use serde_json::{Value, json};
+        let mut old: Vec<(&str, Value)> = Vec::new();
+        if let Some(name) = self.base_name.take() {
+            match parse_name(&name) {
+                Ok(n) => old.push(("base_name", json!(n.unwrap_or_default()))),
+                Err(()) => eprintln!("station.json: base_name is not a name, ignored"),
+            }
+        }
+        if let Some(on) = self.killaura.take() {
+            old.push(("auto_kill.enabled", json!(on)));
+        }
+        if let Some(r) = self.killaura_range.take() {
+            if r > 0.0 && r <= 6.0 {
+                old.push(("auto_kill.range", json!(r)));
+            } else {
+                eprintln!("station.json: killaura_range out of range, ignored");
+            }
+        }
+        if let Some(m) = self.killaura_mobs.take() {
+            if m.is_empty() || crate::idle::Targets::parse(&m).is_err() {
+                eprintln!("station.json: killaura_mobs has an unknown mob, ignored");
+            } else {
+                old.push(("auto_kill.mobs", json!(m)));
+            }
+        }
+        if let Some(t) = self.killaura_tps.take() {
+            old.push(("auto_kill.tps_adapt", json!(t)));
+        }
+        for (path, value) in old {
+            if crate::settings::get_override(&self.settings, path).is_none() {
+                crate::settings::set_override(&mut self.settings, path, value);
+            }
+        }
     }
 
     pub fn attach_allow(&self, cfg: &Config) -> HashSet<Uuid> {
@@ -92,28 +119,6 @@ impl Station {
                 .map(|a| a.allow.iter().copied().collect())
                 .unwrap_or_default()
         })
-    }
-
-    /// The config's kill aura with this file's changes (checked).
-    pub fn auto_kill(&self, cfg: &Config) -> AutoKill {
-        let mut k = cfg.auto_kill.clone();
-        if let Some(on) = self.killaura {
-            k.enabled = on;
-        }
-        if let Some(r) = self.killaura_range {
-            k.range = r;
-        }
-        if let Some(m) = &self.killaura_mobs {
-            k.mobs.clone_from(m);
-        }
-        if let Some(t) = self.killaura_tps {
-            k.tps_adapt = t;
-        }
-        if let Err(e) = k.check() {
-            eprintln!("station.json kill aura: {e}; using the config's");
-            return cfg.auto_kill.clone();
-        }
-        k
     }
 }
 
@@ -175,33 +180,59 @@ mod tests {
     #[test]
     fn the_file_wins_over_the_config_and_survives_a_restart() {
         let chambers = dir("wins");
-        let cfg = Config {
-            base_name: "hogwarts".into(),
-            whitelist: HashSet::from([Uuid::from_u128(1)]),
-            ..Config::default()
-        };
+        let cfg = Config::default();
         let s = Station::load(&chambers).unwrap();
-        assert_eq!(s.base_name(&cfg), Some("hogwarts".into()));
         assert!(s.attach_allow(&cfg).is_empty(), "no attach in the config");
-        let s = Station {
-            base_name: Some(String::new()),
+        let mut s = Station {
             attach_allow: Some(HashSet::from([Uuid::from_u128(2)])),
-            killaura: Some(true),
-            killaura_range: Some(3.0),
             home: Some(Home {
                 pos: BlockPos::new(1, 2, 3),
                 dimension: "minecraft:overworld".into(),
             }),
             ..Station::default()
         };
+        crate::settings::set_override(&mut s.settings, "base_name", "castle".into());
+        crate::settings::set_override(&mut s.settings, "auto_kill.range", 3.0.into());
         s.save(&chambers).unwrap();
         let back = Station::load(&chambers).unwrap();
         assert_eq!(back, s);
-        assert_eq!(back.base_name(&cfg), None, "turned off stays off");
         assert!(back.attach_allow(&cfg).contains(&Uuid::from_u128(2)));
-        let k = back.auto_kill(&cfg);
-        assert!(k.enabled);
-        assert_eq!(k.range, 3.0);
+    }
+
+    #[test]
+    fn the_old_fields_move_into_settings() {
+        use serde_json::json;
+        let chambers = dir("old");
+        std::fs::write(
+            file(&chambers),
+            br#"{"base_name": "castle", "killaura": true, "killaura_range": 3.0,
+                 "killaura_mobs": ["zombie"], "killaura_tps": false,
+                 "settings": {"auto_kill": {"range": 2.0}}}"#,
+        )
+        .unwrap();
+        let s = Station::load(&chambers).unwrap();
+        let get = |p| crate::settings::get_override(&s.settings, p).cloned();
+        assert_eq!(get("base_name"), Some(json!("castle")));
+        assert_eq!(get("auto_kill.enabled"), Some(json!(true)));
+        assert_eq!(get("auto_kill.mobs"), Some(json!(["zombie"])));
+        assert_eq!(get("auto_kill.tps_adapt"), Some(json!(false)));
+        assert_eq!(
+            get("auto_kill.range"),
+            Some(json!(2.0)),
+            "a new setting wins"
+        );
+        // saved the new way only
+        s.save(&chambers).unwrap();
+        let text = std::fs::read_to_string(file(&chambers)).unwrap();
+        assert!(!text.contains("killaura"), "{text}");
+        assert_eq!(Station::load(&chambers).unwrap(), s);
+        // an old base name that was turned off stays off
+        std::fs::write(file(&chambers), br#"{"base_name": ""}"#).unwrap();
+        let s = Station::load(&chambers).unwrap();
+        assert_eq!(
+            crate::settings::get_override(&s.settings, "base_name"),
+            Some(&json!(""))
+        );
     }
 
     #[test]
@@ -215,8 +246,12 @@ mod tests {
         )
         .unwrap();
         let s = Station::load(&chambers).unwrap();
-        assert_eq!((s.killaura_range, s.killaura_mobs.clone()), (None, None));
-        assert_eq!(s.base_name.as_deref(), Some("castle"));
+        let get = |p| crate::settings::get_override(&s.settings, p);
+        assert_eq!(
+            (get("auto_kill.range"), get("auto_kill.mobs")),
+            (None, None)
+        );
+        assert_eq!(get("base_name"), Some(&serde_json::json!("castle")));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -227,16 +262,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-    }
-
-    #[test]
-    fn a_bad_kill_aura_change_keeps_the_configs() {
-        let cfg = Config::default();
-        let s = Station {
-            killaura_range: Some(50.0),
-            ..Station::default()
-        };
-        assert_eq!(s.auto_kill(&cfg).range, cfg.auto_kill.range);
     }
 
     #[test]

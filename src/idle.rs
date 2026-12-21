@@ -22,7 +22,7 @@ use azalea::{
 };
 use azalea_inventory::{ItemStack, operations::SwapClick};
 use azalea_registry::builtin::{EntityKind, ItemKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{act, supplies};
 
@@ -42,7 +42,7 @@ pub const ATTACK_REACH: f64 = 3.0;
 /// take the totem back out.
 const TOTEM_SETTLE_TICKS: u64 = 40;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AntiAfk {
     pub enabled: bool,
@@ -60,7 +60,7 @@ impl Default for AntiAfk {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoLook {
     pub enabled: bool,
@@ -77,7 +77,7 @@ impl Default for AutoLook {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoKill {
     /// Off by default: attacking draws attention.

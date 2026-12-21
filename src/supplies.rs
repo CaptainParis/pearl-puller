@@ -14,7 +14,7 @@ use azalea_inventory::{
     operations::{SwapClick, ThrowClick},
 };
 use azalea_registry::builtin::ItemKind;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ const EAT_SLOT: u8 = 8;
 /// ticks: 1.6 s at 20 TPS, 6.4 s on a server down to 5.
 const EAT_WAIT: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct SuppliesConfig {
     /// A barrel (or chest) to take pearls and food from. Without one the

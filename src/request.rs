@@ -325,6 +325,11 @@ impl Queue {
         }
     }
 
+    /// A new cap; jobs already queued stay.
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+
     /// Queue a job. Returns its 1-based position.
     pub fn push(&mut self, job: Job) -> Result<usize, Deny> {
         if self.jobs.iter().any(|j| j.uuid == job.uuid) {
@@ -423,6 +428,10 @@ impl Replies {
             last: HashMap::new(),
             cooldown,
         }
+    }
+
+    pub fn set_cooldown(&mut self, cooldown: Duration) {
+        self.cooldown = cooldown;
     }
 
     /// Whether `player` gets an answer of this `kind` now.

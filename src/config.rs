@@ -5,11 +5,12 @@ use std::{
     fs,
     net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
 };
 
 use azalea::BlockPos;
 use azalea_attach::{AttachPlugin, ClientAuth, RefreshMode, RefreshSettings};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
 };
 
 // no Debug: it would print API passwords
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: String,
@@ -48,8 +49,11 @@ pub struct Config {
     pub chambers_file: PathBuf,
     pub api: ApiConfig,
     /// Attach a vanilla client to the bot (`azalea-attach`). Off unless set.
+    /// Not in the settings tree (see [`crate::settings`]).
+    #[serde(skip_serializing)]
     pub attach: Option<AttachConfig>,
-    /// URLs to POST events to. None by default.
+    /// URLs to POST events to. None by default. Secret: never shown.
+    #[serde(skip_serializing)]
     pub webhooks: Vec<WebhookConfig>,
     /// Pearls the bot drops to a player after pulling their pearl, so they
     /// can stash a new one. 0 drops none.
@@ -82,6 +86,26 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
+/// The config the bot runs now. Settings commands swap it whole, so a
+/// reader keeps the one it took. Take it with [`Live::get`] and drop it:
+/// don't keep it across an await.
+#[derive(Clone, Default)]
+pub struct Live(Arc<parking_lot::RwLock<Arc<Config>>>);
+
+impl Live {
+    pub fn new(config: Config) -> Self {
+        Self(Arc::new(parking_lot::RwLock::new(Arc::new(config))))
+    }
+
+    pub fn get(&self) -> Arc<Config> {
+        self.0.read().clone()
+    }
+
+    pub fn set(&self, config: Arc<Config>) {
+        *self.0.write() = config;
+    }
+}
+
 /// Where a vanilla 1.21.4 client can attach to the bot and take it over.
 /// Pulls pause while a client has control.
 #[derive(Deserialize)]
@@ -98,6 +122,15 @@ pub struct AttachConfig {
     pub allow: Vec<Uuid>,
     #[serde(default)]
     pub allow_public_bind: bool,
+    /// Command names the attached player may type without `/pp`: `/status`
+    /// goes to the bot, not the server. Leave out names a server has (home,
+    /// help, tp, msg, ...).
+    #[serde(default = "default_commands")]
+    pub commands: Vec<String>,
+    /// A chat message that starts with this goes to the bot (`!status`),
+    /// never to the server. Empty turns it off.
+    #[serde(default = "default_chat_prefix")]
+    pub chat_prefix: String,
     /// `on` (the server sees two view distance changes) or `off`.
     #[serde(default)]
     pub refresh: RefreshMode,
@@ -106,7 +139,45 @@ pub struct AttachConfig {
     pub server_list: crate::server_list::ServerListConfig,
 }
 
+fn default_commands() -> Vec<String> {
+    [
+        "status",
+        "chambers",
+        "pulls",
+        "esp",
+        "killaura",
+        "autoeat",
+        "autototem",
+        "settings",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn default_chat_prefix() -> String {
+    "!".to_owned()
+}
+
+/// The default `commands` and `chat_prefix`.
+pub fn attach_defaults() -> (Vec<String>, String) {
+    (default_commands(), default_chat_prefix())
+}
+
 impl AttachConfig {
+    /// The command names and chat prefix are checked here.
+    pub fn check_commands(&self) -> Result<(), String> {
+        for name in &self.commands {
+            if !crate::pilot::is_command(name) {
+                return Err(format!("attach.commands: {name:?} is not a bot command"));
+            }
+        }
+        let p = &self.chat_prefix;
+        if p.chars().count() > 3 || p.chars().any(|c| c.is_whitespace() || c == '/' || c == '§') {
+            return Err("attach.chat_prefix is up to 3 characters, no space or /".to_owned());
+        }
+        Ok(())
+    }
+
     pub fn plugin(&self) -> AttachPlugin {
         let refresh = match self.refresh {
             RefreshMode::On => RefreshSettings::default(),
@@ -121,7 +192,7 @@ impl AttachConfig {
 }
 
 /// How the bot logs in.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMode {
     #[default]
@@ -130,7 +201,7 @@ pub enum AuthMode {
 }
 
 /// The optional HTTP API. Off, and only on localhost, by default.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApiConfig {
     pub enabled: bool,
@@ -274,6 +345,16 @@ impl Config {
         Self::parse(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
     }
 
+    /// The config file as JSON, `{}` without one. What settings are
+    /// merged over.
+    pub fn read_value(path: Option<&str>) -> eyre::Result<serde_json::Value> {
+        let Some(path) = path else {
+            return Ok(serde_json::json!({}));
+        };
+        let json = fs::read_to_string(path).map_err(|e| eyre::eyre!("can't read {path}: {e}"))?;
+        serde_json::from_str(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
+    }
+
     pub fn parse(json: &str) -> eyre::Result<Self> {
         let mut value: serde_json::Value = serde_json::from_str(json)?;
         let warnings = migrate_old_keys(&mut value);
@@ -400,6 +481,7 @@ impl Config {
                 .check()
                 .map_err(|e| eyre::eyre!("attach: {e}"))?;
             attach.server_list.check().map_err(|e| eyre::eyre!(e))?;
+            attach.check_commands().map_err(|e| eyre::eyre!(e))?;
             if matches!(attach.refresh, RefreshMode::On) && config.view_distance <= 2 {
                 eyre::bail!("attach.refresh = \"on\" requires view_distance > 2");
             }
@@ -674,6 +756,39 @@ mod tests {
             ))
             .is_ok()
         );
+    }
+
+    #[test]
+    fn attach_commands_and_chat_prefix() {
+        let user = "00000000-0000-0000-0000-000000000001";
+        let with = |extra: &str| {
+            Config::parse(&format!(
+                r#"{{"attach": {{"bind": "127.0.0.1:25570", "allow": ["{user}"] {extra}}}}}"#
+            ))
+        };
+        let c = with("").unwrap();
+        let a = c.attach.unwrap();
+        assert_eq!(a.chat_prefix, "!");
+        assert!(a.commands.contains(&"status".to_owned()));
+        assert!(
+            !a.commands.iter().any(|c| c == "home"),
+            "a server has /home"
+        );
+        let c = with(r#", "commands": ["status", "afk"], "chat_prefix": "$""#).unwrap();
+        let a = c.attach.unwrap();
+        assert_eq!((a.commands.len(), a.chat_prefix.as_str()), (2, "$"));
+        assert!(
+            with(r#", "commands": []"#).is_ok(),
+            "none: only /pp and the prefix"
+        );
+        assert!(with(r#", "chat_prefix": """#).is_ok(), "off");
+        assert!(
+            with(r#", "commands": ["warp"]"#).is_err(),
+            "not a bot command"
+        );
+        assert!(with(r#", "chat_prefix": "/""#).is_err());
+        assert!(with(r#", "chat_prefix": "a b""#).is_err());
+        assert!(with(r#", "chat_prefix": "!!!!""#).is_err());
     }
 
     #[test]

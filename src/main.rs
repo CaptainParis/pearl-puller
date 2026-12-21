@@ -19,6 +19,7 @@ mod pull;
 mod registry;
 mod request;
 mod server_list;
+mod settings;
 #[cfg(test)]
 mod sim_tests;
 mod station;
@@ -443,7 +444,11 @@ impl Inner {
 
 #[derive(Clone, Component, Default)]
 struct State {
-    cfg: Arc<Config>,
+    /// The running config: settings commands swap it (see [`settings`]).
+    /// Read it with `cfg()`; don't keep it across an await.
+    cfg: config::Live,
+    /// config.json and the settings at startup, to check changes against.
+    base: Arc<settings::Base>,
     inner: Arc<Mutex<Inner>>,
     server: Arc<Mutex<pull::ServerView>>,
     /// The attach listener, if `attach` is configured.
@@ -458,6 +463,13 @@ struct State {
     packets: Arc<Mutex<Option<PacketsRx>>>,
     /// Who may pull (the config's `whitelist`).
     whitelist: Arc<parking_lot::RwLock<station::Whitelist>>,
+}
+
+impl State {
+    /// The config now: a cheap handle, no lock held.
+    fn cfg(&self) -> Arc<Config> {
+        self.cfg.get()
+    }
 }
 
 type PacketsRx = mpsc::UnboundedReceiver<Arc<ClientboundGamePacket>>;
@@ -549,8 +561,25 @@ async fn main() -> AppExit {
         eprintln!("usage: pearl_puller [config.json] [--check | --login]");
         std::process::exit(2);
     };
-    let cfg = Config::load(args.config.as_deref()).unwrap_or_else(|e| {
+    let file_cfg = Config::load(args.config.as_deref()).unwrap_or_else(|e| {
         eprintln!("bad config: {e}");
+        std::process::exit(1);
+    });
+    let file_value = Config::read_value(args.config.as_deref()).unwrap_or_else(|e| {
+        eprintln!("bad config: {e}");
+        std::process::exit(1);
+    });
+    let station = station::Station::load(&file_cfg.chambers_file).unwrap_or_else(|e| {
+        eprintln!("{e} (fix or delete it)");
+        std::process::exit(1);
+    });
+    // config.json with the admin's settings over it
+    let base = Arc::new(settings::Base {
+        file: file_value,
+        boot: station.settings.clone(),
+    });
+    let cfg = settings::check(&base, &base.boot).unwrap_or_else(|e| {
+        eprintln!("bad settings in station.json: {e} (fix or delete them)");
         std::process::exit(1);
     });
     if args.config.is_none() {
@@ -605,17 +634,13 @@ async fn main() -> AppExit {
         println!("logged in as {} ({})", account.username(), account.uuid());
         std::process::exit(0);
     }
-    let station = station::Station::load(&cfg.chambers_file).unwrap_or_else(|e| {
-        eprintln!("{e} (fix or delete it)");
-        std::process::exit(1);
-    });
     let whitelist = Arc::new(parking_lot::RwLock::new(station::Whitelist::from_config(
         &cfg,
     )));
     let attach_allow = station.attach_allow(&cfg);
     let inner = Inner {
-        base_name: station.base_name(&cfg),
-        auto_kill: station.auto_kill(&cfg),
+        base_name: station::parse_name(&cfg.base_name).ok().flatten(),
+        auto_kill: cfg.auto_kill.clone(),
         attach_allow: attach_allow.clone(),
         home: station.home.as_ref().map(|h| HomeSpot {
             pos: h.pos,
@@ -664,7 +689,8 @@ async fn main() -> AppExit {
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         hooks: Webhooks::start(&cfg.webhooks),
-        cfg: Arc::new(cfg),
+        cfg: config::Live::new(cfg),
+        base,
         inner: Arc::new(Mutex::new(inner)),
         server: view,
         hands: Default::default(),
@@ -676,7 +702,10 @@ async fn main() -> AppExit {
         handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
         handle.set_allow(attach_allow);
     }
-    if let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) {
+    let cfg = state.cfg();
+    if let (Some(handle), Some(cfg)) = (&state.attach, &cfg.attach) {
+        handle.set_app_commands(cfg.commands.iter().cloned());
+        handle.set_chat_prefix(Some(cfg.chat_prefix.clone()));
         let offline = server_list::Phase::Offline;
         // the player name, never `cfg.account`: with a Microsoft login that
         // is the account's email address, and the MOTD is shown to anyone
@@ -711,10 +740,10 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Init => {
             start_packets(&bot, &state);
             start_api(&bot, &state);
-            apply_view_distance(&bot, state.cfg.view_distance);
+            apply_view_distance(&bot, state.cfg().view_distance);
         }
         Event::Login => {
-            apply_view_distance(&bot, state.cfg.view_distance);
+            apply_view_distance(&bot, state.cfg().view_distance);
             let name = bot.username();
             let now = std::time::Instant::now();
             let mut inner = state.inner.lock();
@@ -772,7 +801,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             }
             on_chat(&bot, &state, &chat, &text);
             // only the admin console reads the log
-            if admin_console(&state.cfg) {
+            if admin_console(&state.cfg()) {
                 // a server may send huge system messages: keep the start
                 text.truncate(text.floor_char_boundary(CHAT_LINE_BYTES));
                 let mut inner = state.inner.lock();
@@ -810,7 +839,7 @@ fn is_server_line(chat: &ChatPacket, text: &str) -> Option<Option<u32>> {
 /// The listener's server list text: name, online time, queue (as
 /// `attach.server_list` words it).
 fn update_server_list(bot: &Client, state: &State, inner: &mut Inner) {
-    let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) else {
+    let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg().attach) else {
         return;
     };
     let phase = inner.session.phase(std::time::Instant::now());
@@ -839,7 +868,7 @@ fn try_icon(bot: &Client, state: &State, inner: &mut Inner) {
 /// Mojang's texture server) or a PNG file. False if the skin isn't known
 /// yet and this isn't the `last_try`: then Steve's face is taken.
 fn request_icon(bot: &Client, state: &State, last_try: bool) -> bool {
-    let (Some(handle), Some(cfg)) = (state.attach.clone(), &state.cfg.attach) else {
+    let (Some(handle), Some(cfg)) = (state.attach.clone(), &state.cfg().attach) else {
         return true;
     };
     match cfg.server_list.icon.as_str() {
@@ -1070,10 +1099,10 @@ fn on_tick(bot: &Client, state: &State) {
             }
         }
         let online_owners: Vec<Uuid> =
-            if !pending_owners.is_empty() || !state.cfg.api.users.is_empty() {
+            if !pending_owners.is_empty() || !state.cfg().api.users.is_empty() {
                 bot.component::<azalea::local_player::TabList>()
                     .map(|tab| {
-                        remember_names(&mut inner.known_names, &state.cfg.api.users, |u| {
+                        remember_names(&mut inner.known_names, &state.cfg().api.users, |u| {
                             tab.get(&u).map(|e| e.profile.name.as_str())
                         });
                         pending_owners
@@ -1159,7 +1188,7 @@ fn on_tick(bot: &Client, state: &State) {
     }
     // before the idle tick: auto-kill leaves the held slot alone while a
     // totem swap is under way
-    if state.cfg.auto_totem
+    if state.cfg().auto_totem
         && !active
         && (inner.totem.swapping() || tick.is_multiple_of(TOTEM_CHECK_TICKS))
         && !state.hands.taken()
@@ -1195,7 +1224,7 @@ fn on_tick(bot: &Client, state: &State) {
 /// One tick with nothing queued, running or attached: fight, eat, restock,
 /// look around, keep from being kicked as AFK.
 fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
-    let cfg = &state.cfg;
+    let cfg = state.cfg();
     if inner.auto_kill.enabled {
         // the nearest-entity search is a full scan: 5 times a second is
         // plenty. A mob aimed at is followed up every tick. No new mob
@@ -1238,13 +1267,13 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         }
     }
     if tick.is_multiple_of(20) {
-        let cfg = &state.cfg.supplies;
+        let cfg = &state.cfg().supplies;
         let now = std::time::Instant::now();
         if inner.next_eat.is_none_or(|t| now >= t) && supplies::wants_to_eat(bot, cfg) {
             inner.busy = true;
             tokio::spawn(eat(bot.clone(), state.clone()));
         } else if inner.next_restock.is_none_or(|t| now >= t)
-            && supplies::wants_restock(bot, cfg, state.cfg.drop_pearls)
+            && supplies::wants_restock(bot, cfg, state.cfg().drop_pearls)
         {
             // the wait before the next trip is set when this one ends
             inner.busy = true;
@@ -1300,7 +1329,7 @@ async fn eat(bot: Client, state: State) {
 async fn restock(bot: Client, state: State) {
     let _busy = BusyGuard(state.inner.clone());
     let deadline = Instant::now() + JOB_DEADLINE;
-    let cfg = &state.cfg;
+    let cfg = state.cfg();
     let want_pearls = if cfg.drop_pearls > 0 {
         cfg.supplies.keep_pearls
     } else {
@@ -1380,7 +1409,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 &inner.registry,
                 owner,
                 (trapdoor, dim),
-                state.cfg.pearl_limit,
+                state.cfg().pearl_limit,
             ) =>
         {
             println!("{owner} is at the pearl limit: not saving the pearl at {trapdoor}");
@@ -1391,9 +1420,11 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             if let Some(name) = name
                 && state.whitelist.read().allows(owner)
             {
-                let limit = state.cfg.pearl_limit;
-                let text =
-                    messages::fill(&state.cfg.chat.messages.limit_reached, &[("limit", &limit)]);
+                let limit = state.cfg().pearl_limit;
+                let text = messages::fill(
+                    &state.cfg().chat.messages.limit_reached,
+                    &[("limit", &limit)],
+                );
                 tell(bot, inner, attach_active(bot, state), &name, &text, false);
             }
         }
@@ -1439,7 +1470,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 if let Some(name) = &owner_name
                     && allowed
                 {
-                    let message = &state.cfg.chat.messages.saved;
+                    let message = &state.cfg().chat.messages.saved;
                     tell(bot, inner, attach_active(bot, state), name, message, false);
                 }
                 state.hooks.send(Hook::ChamberAdded {
@@ -1533,7 +1564,7 @@ fn unknown_whisper(text: &str, words: &chat::Commands) -> bool {
 /// after [`messages::PEARL_GONE_REMINDER`] unless a new pearl is saved there
 /// meanwhile.
 fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber) {
-    let text = state.cfg.chat.messages.pearl_gone(c.label.as_deref());
+    let text = state.cfg().chat.messages.pearl_gone(c.label.as_deref());
     if text.is_empty() {
         return;
     }
@@ -1585,11 +1616,12 @@ fn set_base_name(
     text: &str,
 ) -> Result<Option<String>, api::BaseNameError> {
     let name = station::parse_name(text).map_err(|()| api::BaseNameError::Invalid)?;
-    let mut next = inner.station.clone();
-    next.base_name = Some(name.clone().unwrap_or_else(|| "off".to_owned()));
-    admin::commit(state, inner, next).map_err(|_| api::BaseNameError::Save)?;
+    let value = serde_json::Value::String(name.clone().unwrap_or_default());
+    settings::set_value(state, inner, "base_name", value).map_err(|e| {
+        eprintln!("can't set the base name: {e}");
+        api::BaseNameError::Save
+    })?;
     println!("base name: {}", name.as_deref().unwrap_or("off"));
-    inner.base_name.clone_from(&name);
     Ok(name)
 }
 
@@ -1657,8 +1689,8 @@ fn throttled_once(key: &str) -> bool {
 }
 
 fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
-    let words = &state.cfg.chat.commands;
-    let strict = state.cfg.chat.strict;
+    let words = &state.cfg().chat.commands;
+    let strict = state.cfg().chat.strict;
     let (name, content, public) = chat::split(chat);
     let Some(name) = name else {
         if matches!(chat, ChatPacket::System(_))
@@ -1677,10 +1709,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         return;
     }
     let content = if public {
-        match state.cfg.chat.public_command(&content) {
+        match state.cfg().chat.public_command(&content) {
             Some(command) => command.to_owned(),
             None => {
-                if !state.cfg.chat.public_commands
+                if !state.cfg().chat.public_commands
                     && request::parse(&content, words, strict).is_some()
                 {
                     log_ignored(
@@ -1708,10 +1740,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // Unless public_system_chat is on (2b2t, like Pearl+): then a plain
     // "<Name> text" line counts, the name looked up in the tab list
     let system_public = public && !matches!(chat, ChatPacket::Player(_));
-    if system_public && state.cfg.chat.system_sender(text) != Some(name.as_str()) {
+    if system_public && state.cfg().chat.system_sender(text) != Some(name.as_str()) {
         log_ignored(
             &name,
-            if state.cfg.chat.public_system_chat {
+            if state.cfg().chat.public_system_chat {
                 "a system message that isn't a plain \"<Name> text\" line"
             } else {
                 "the server sent it as a system message, not as the player's own chat \
@@ -1748,7 +1780,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         log_ignored(&name, "not on the bot's whitelist");
         return;
     }
-    let m = &state.cfg.chat.messages;
+    let m = &state.cfg().chat.messages;
 
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let dimension = bot.world_name().ok().map(|w| w.to_string());
@@ -1818,7 +1850,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             None => ("refused", m.unknown_chamber.clone()),
         },
         Command::Pull(Some(label))
-            if state.cfg.chat.unknown_label == chat::UnknownLabel::Refuse
+            if state.cfg().chat.unknown_label == chat::UnknownLabel::Refuse
                 && inner
                     .registry
                     .choose(uuid, Some(&label), from, dim)
@@ -1843,7 +1875,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             } else if inner.running() == Some(uuid) {
                 Err(Refusal::Denied(request::Deny::AlreadyQueued))
             } else {
-                let label = (label.as_deref(), state.cfg.chat.unknown_label);
+                let label = (label.as_deref(), state.cfg().chat.unknown_label);
                 let (registry, queue) = (&inner.registry, &mut inner.queue);
                 request_pull(registry, queue, player, label, (from, dim), None, public)
                     .map(|n| (n + busy, false))
@@ -1948,7 +1980,7 @@ fn remember_names<'a>(
 
 /// Start the HTTP API once, if it's enabled.
 fn start_api(bot: &Client, state: &State) {
-    let api = &state.cfg.api;
+    let api = &state.cfg().api;
     if !api.enabled || std::mem::replace(&mut state.inner.lock().api_started, true) {
         return;
     }
