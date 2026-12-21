@@ -6,6 +6,7 @@
 mod act;
 mod admin;
 mod api;
+mod autolog;
 mod bot_api;
 mod chat;
 mod config;
@@ -100,6 +101,12 @@ impl Backoff {
     }
 
     /// The wait after a disconnect (or a failed connection) at `now`.
+    /// An auto disconnect set the wait: nothing counts as a quick disconnect.
+    fn reset(&mut self) {
+        self.quick = 0;
+        self.logged_in = None;
+    }
+
     fn down(&mut self, now: std::time::Instant) -> Duration {
         let stable = self
             .logged_in
@@ -128,6 +135,20 @@ fn set_reconnect_delay(bot: &Client, delay: Duration) {
     }
     if let Some(mut after) = ecs.get_mut::<InternalReconnectAfter>(bot.entity) {
         after.instant = std::time::Instant::now() + delay;
+    }
+}
+
+/// No rejoin at all: the pending one is dropped and a later one is never
+/// set up. Only a restart connects again.
+fn park_reconnect(bot: &Client) {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
+        // azalea reads the largest delay as "never"
+        wait.delay = Duration::MAX;
+    }
+    if let Ok(mut entity) = ecs.get_entity_mut(bot.entity) {
+        entity.remove::<InternalReconnectAfter>();
     }
 }
 
@@ -336,6 +357,8 @@ struct Inner {
     saving: bool,
     /// Players in the bot's view (see [`visual`]).
     visual: visual::Range,
+    /// Auto disconnect between two ticks (see [`autolog`]).
+    autolog: autolog::AutoState,
 }
 
 /// Say `text` in public chat as it is (no `public_format`), with the
@@ -463,6 +486,8 @@ struct State {
     pearls: packets::PearlFilter,
     /// Lock-free gate for visual range packets.
     players: packets::PlayerFilter,
+    /// Lock-free gate for weather and totem pop packets.
+    events: packets::EventFilter,
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
@@ -692,7 +717,12 @@ async fn main() -> AppExit {
     let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), shows_queue);
     let pearls = tap.pearls();
     let players = tap.players();
-    players.set_enabled(cfg.visual_range.enabled);
+    players.set_enabled(cfg.tracks_players());
+    let events = tap.events();
+    events.set(
+        cfg.auto_disconnect.watches_weather(),
+        cfg.auto_disconnect.watches_pops(),
+    );
     let state = State {
         attach: attach.as_ref().map(azalea_attach::AttachPlugin::handle),
         hooks: Webhooks::start(&cfg.webhooks),
@@ -703,6 +733,7 @@ async fn main() -> AppExit {
         hands: Default::default(),
         pearls,
         players,
+        events,
         packets: Arc::new(Mutex::new(Some(packets))),
         whitelist,
     };
@@ -759,6 +790,8 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.online_since = Some(unix_now());
             inner.session.connected(now);
             inner.backoff.logged_in(now);
+            inner.autolog.logged_in(now);
+            inner.autolog.new_world();
             drop(inner);
             state.hooks.send(Hook::Connected { bot: name });
         }
@@ -767,10 +800,14 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             state.server.lock().reset();
             let wait = {
                 let mut inner = state.inner.lock();
+                let plan = inner.autolog.pending.take();
                 let name = inner.username.clone().unwrap_or_else(|| bot.username());
                 state.hooks.send(Hook::Disconnected {
                     bot: name,
-                    reason: reason.map(|r| r.to_string()),
+                    reason: match &plan {
+                        Some(p) => Some(format!("auto disconnect: {}", p.message)),
+                        None => reason.map(|r| r.to_string()),
+                    },
                 });
                 inner.tracker.clear();
                 inner.registry.clear_removals();
@@ -781,10 +818,24 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.session.disconnected();
                 drop_stale_on_disconnect(&state.hooks, &mut inner);
                 update_server_list(&bot, &state, &mut inner);
-                inner.backoff.down(std::time::Instant::now())
+                match plan {
+                    Some(p) => {
+                        inner.backoff.reset();
+                        p.wait
+                    }
+                    None => Some(inner.backoff.down(std::time::Instant::now())),
+                }
             };
-            println!("disconnected: rejoining in {}s", wait.as_secs());
-            set_reconnect_delay(&bot, wait);
+            match wait {
+                Some(wait) => {
+                    println!("disconnected: rejoining in {}s", wait.as_secs());
+                    set_reconnect_delay(&bot, wait);
+                }
+                None => {
+                    println!("disconnected: staying offline (auto_disconnect.reconnect is never)");
+                    park_reconnect(&bot);
+                }
+            }
         }
         Event::ConnectionFailed(e) => {
             let wait = state.inner.lock().backoff.down(std::time::Instant::now());
@@ -955,8 +1006,21 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         || matches!(packet, ClientboundGamePacket::AddEntity(p)
             if p.entity_type == EntityKind::EnderPearl);
     let player_add = matches!(packet, ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::Player);
+    let thunder = match packet {
+        ClientboundGamePacket::GameEvent(p)
+            if p.event
+                == azalea::protocol::packets::game::c_game_event::EventType::ThunderLevelChange =>
+        {
+            Some(p.param > autolog::THUNDER_LEVEL)
+        }
+        _ => None,
+    };
+    let own_pop = matches!(packet, ClientboundGamePacket::EntityEvent(p)
+        if p.event_id == autolog::TOTEM_EVENT
+            && bot.minecraft_id().is_ok_and(|id| id == p.entity_id));
     // most packets need nothing from the bot's state
-    if !new_world && !pearls && !player_add && text_event.is_none() {
+    if !new_world && !pearls && !player_add && text_event.is_none() && thunder.is_none() && !own_pop
+    {
         return;
     }
     let mut inner = state.inner.lock();
@@ -973,8 +1037,18 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         inner.visual.clear();
         state.players.set_live(false);
         inner.world_since = tick;
+        inner.autolog.new_world();
         // the client dropped every entity with the old world
         inner.overlay.new_view();
+    }
+    if let Some(on) = thunder {
+        inner.autolog.thundering = on;
+    }
+    if own_pop {
+        inner
+            .autolog
+            .pop_at
+            .get_or_insert(tick + autolog::POP_SETTLE_TICKS);
     }
     match packet {
         ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
@@ -1069,8 +1143,11 @@ fn on_player_added(bot: &Client, state: &State, inner: &mut Inner, p: &Clientbou
     // a player that isn't in the tab list is an NPC or a ghost: no alert
     let name = pull::name_of(bot, p.uuid);
     let alert = match name {
-        Some(name) if vr.enabled && !in_queue && p.uuid != bot.uuid() => {
-            let ignored = vr.listed(p.uuid, &name)
+        Some(name) if cfg.tracks_players() && !in_queue && p.uuid != bot.uuid() => {
+            // with alerts off the player is only tracked, for the autolog
+            let ignored = !vr.enabled
+                || vr.listed(p.uuid, &name)
+                || visual::listed(&cfg.friends, p.uuid, &name)
                 || (vr.ignore_chamber_owners
                     && inner.registry.chambers.iter().any(|c| c.owner == p.uuid));
             inner.visual.add(
@@ -1083,6 +1160,7 @@ fn on_player_added(bot: &Client, state: &State, inner: &mut Inner, p: &Clientbou
         _ => None,
     };
     state.players.finish_add(!inner.visual.is_empty());
+    autolog::scan_players(bot, state, inner);
     if let Some(visual::Alert::Entered(uuid, name)) = alert {
         let position = BlockPos::from(p.position);
         println!("{name} ({uuid}) entered visual range");
@@ -1263,6 +1341,7 @@ fn on_tick(bot: &Client, state: &State) {
         pilot::remember_trapdoors(&mut inner);
     }
     pilot::tick(bot, state, &mut inner, redraw);
+    autolog::tick(bot, state, &mut inner, tick);
     if let Some(msg) = inner.outbox.release(active, tick) {
         bot.chat(msg);
     }

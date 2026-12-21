@@ -62,6 +62,8 @@ pub enum Command {
     VrIgnore(bool, String),
     /// Who is in visual range now.
     VrList,
+    /// The friend list: `list`, `add <name>`, `rm <name>`.
+    Friend(Vec<String>),
     /// A group of settings (`supplies`), or the groups.
     Settings(String),
     Get(String),
@@ -88,6 +90,8 @@ pub const NAMES: &[&str] = &[
     "whitelist",
     "killaura",
     "visualrange",
+    "autolog",
+    "friend",
     "autoeat",
     "autototem",
     "afk",
@@ -187,6 +191,38 @@ fn visual(l: &[&str], words: &[&str]) -> Command {
     }
 }
 
+/// `autolog`: the auto disconnect's switches.
+fn autolog(l: &[&str]) -> Command {
+    const USAGE: &str = "autolog [on|off|health|totem|unknown|thunder|attached|reconnect]";
+    let on = |path: &'static str, w: &str| {
+        onoff(w).map_or(Command::Usage(USAGE), |v| Command::Change(path, v))
+    };
+    // a switch word, or a number that sets `num`
+    let both = |path: &'static str, num: &'static str, w: &str| match (onoff(w), number(w)) {
+        (Some(v), _) => Command::Change(path, v),
+        (_, Some(n)) => Command::Change(num, n),
+        _ => Command::Usage(USAGE),
+    };
+    match l {
+        [] => Command::Settings("auto_disconnect".to_owned()),
+        [w] => on("auto_disconnect.enabled", w),
+        ["health", w] => both("auto_disconnect.health", "auto_disconnect.health_below", w),
+        ["totem" | "totems" | "totempop", w] => {
+            both("auto_disconnect.totem_pop", "auto_disconnect.min_totems", w)
+        }
+        ["unknown" | "unknownplayer" | "player", w] => on("auto_disconnect.unknown_player", w),
+        ["thunder", w] => on("auto_disconnect.thunder", w),
+        ["attached" | "whileattached" | "while", w] => on("auto_disconnect.while_attached", w),
+        ["reconnect", "never" | "off" | "no"] => {
+            Command::Change("auto_disconnect.reconnect", "never".to_owned())
+        }
+        ["reconnect", n] => number(n).map_or(Command::Usage(USAGE), |n| {
+            Command::Change("auto_disconnect.reconnect", n)
+        }),
+        _ => Command::Usage(USAGE),
+    }
+}
+
 fn eat(l: &[&str]) -> Command {
     const USAGE: &str = "autoeat [on|off|<food level>|keep <n>]";
     match l {
@@ -249,6 +285,10 @@ pub fn parse(command: &str) -> Command {
         "whitelist" | "wl" => Command::Whitelist(args.iter().map(|a| (*a).to_owned()).collect()),
         "killaura" | "ka" => killaura(&l),
         "visualrange" | "vr" => visual(&l, &args),
+        "autolog" | "autodisconnect" | "ad" => autolog(&l),
+        "friend" | "friends" | "f" => {
+            Command::Friend(args.iter().map(|a| (*a).to_owned()).collect())
+        }
         "autoeat" | "eat" => eat(&l),
         "autototem" | "totem" => switch(
             "auto_totem",
@@ -289,6 +329,8 @@ pub const HELP: &[&str] = &[
     "§b/pp whitelist [add|rm name] §7- who may join",
     "§b/pp killaura [on|off|range|mobs|tps]",
     "§b/pp vr [on|off|enter|leave|ignore|list]",
+    "§b/pp autolog [on|off|health|totem|reconnect]",
+    "§b/pp friend [list|add|rm name]",
     "§b/pp autoeat [on|off|n] §7- eat below n food",
     "§b/pp autototem [on|off]",
     "§b/pp afk|look [on|off|n]",
@@ -741,6 +783,69 @@ fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) ->
     }
 }
 
+/// `/pp friend [list|add <name>|rm <name>]`: the top-level `friends`.
+fn friends(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+    let err = |e: &str| vec![format!("§b[pp] §c{e}")];
+    let mut list = state.cfg().friends.clone();
+    let verb = args.first().map(|a| a.to_lowercase());
+    match (verb.as_deref(), args.get(1)) {
+        (None | Some("list"), None) => {
+            if list.is_empty() {
+                return vec!["§b[pp] §fno friends".to_owned()];
+            }
+            let names: Vec<String> = list
+                .iter()
+                .map(|e| match e.parse::<Uuid>() {
+                    Ok(u) => crate::pull::name_of(bot, u).unwrap_or_else(|| e.clone()),
+                    Err(_) => e.clone(),
+                })
+                .collect();
+            vec![
+                format!("§b[pp] §ffriends §7({})", names.len()),
+                format!("§f{}", names.join(", ")),
+            ]
+        }
+        (Some(v @ ("add" | "rm" | "remove" | "del")), Some(who)) if args.len() == 2 => {
+            let add = v == "add";
+            let uuid = crate::admin::player(bot, inner, who);
+            let same = |e: &String| {
+                e.eq_ignore_ascii_case(who)
+                    || uuid.is_some_and(|u| e.parse::<Uuid>().is_ok_and(|x| x == u))
+                    || e.parse::<Uuid>().is_err()
+                        && uuid
+                            .and_then(|u| crate::pull::name_of(bot, u))
+                            .is_some_and(|n| n.eq_ignore_ascii_case(e))
+            };
+            let at = list.iter().position(same);
+            match (add, at) {
+                (true, Some(_)) | (false, None) => {
+                    return vec![format!(
+                        "§b[pp] §f{who} {} the friend list",
+                        if add { "is already on" } else { "isn't on" }
+                    )];
+                }
+                (true, None) => {
+                    let Some(uuid) = uuid else {
+                        return err(&format!("{who} isn't online here: use their UUID"));
+                    };
+                    list.push(uuid.to_string());
+                }
+                (false, Some(i)) => {
+                    list.remove(i);
+                }
+            }
+            match crate::settings::set_value(state, inner, "friends", list.into()) {
+                Ok(()) => vec![format!(
+                    "§b[pp] §f{who} {} the friend list",
+                    if add { "added to" } else { "removed from" }
+                )],
+                Err(e) => err(&e),
+            }
+        }
+        _ => err("use /pp friend [list|add <name>|rm <name>]"),
+    }
+}
+
 /// A setting changed by `/pp set` or a shortcut.
 fn change(state: &State, inner: &mut Inner, path: &str, text: &str) -> Vec<String> {
     use crate::settings::Kind;
@@ -975,6 +1080,7 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
             }
         }
         C::Whitelist(args) => whitelist(bot, state, inner, &args),
+        C::Friend(args) => friends(bot, state, inner, &args),
         C::Killaura => {
             let k = &inner.auto_kill;
             let mobs = if k.mobs.is_empty() {
@@ -1021,10 +1127,13 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str) -> Vec<
                 }
             }
             match crate::settings::set_value(state, inner, "visual_range.ignore", list.into()) {
-                Ok(()) => vec![format!(
-                    "§b[pp] §fignoring §7{}",
-                    state.cfg().visual_range.ignore.join(", ")
-                )],
+                Ok(()) => {
+                    let list = state.cfg().visual_range.ignore.join(", ");
+                    vec![format!(
+                        "§b[pp] §fignoring §7{}",
+                        if list.is_empty() { "nobody" } else { &list }
+                    )]
+                }
                 Err(e) => vec![format!("§b[pp] §c{e}")],
             }
         }
@@ -1193,6 +1302,74 @@ mod tests {
             assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
         }
         assert!(is_command("vr") && is_command("visualrange"));
+    }
+
+    #[test]
+    fn autolog_shortcuts() {
+        let change = |p: &'static str, v: &str| Command::Change(p, v.to_owned());
+        for (said, want) in [
+            ("pp autolog on", change("auto_disconnect.enabled", "true")),
+            ("pp ad OFF", change("auto_disconnect.enabled", "false")),
+            (
+                "autodisconnect on",
+                change("auto_disconnect.enabled", "true"),
+            ),
+            (
+                "pp ad health off",
+                change("auto_disconnect.health", "false"),
+            ),
+            (
+                "pp ad health 8",
+                change("auto_disconnect.health_below", "8"),
+            ),
+            (
+                "pp ad totem on",
+                change("auto_disconnect.totem_pop", "true"),
+            ),
+            ("pp ad totem 2", change("auto_disconnect.min_totems", "2")),
+            (
+                "pp ad unknown off",
+                change("auto_disconnect.unknown_player", "false"),
+            ),
+            (
+                "pp ad thunder on",
+                change("auto_disconnect.thunder", "true"),
+            ),
+            (
+                "pp ad attached on",
+                change("auto_disconnect.while_attached", "true"),
+            ),
+            (
+                "pp ad reconnect 600",
+                change("auto_disconnect.reconnect", "600"),
+            ),
+            (
+                "pp ad reconnect never",
+                change("auto_disconnect.reconnect", "never"),
+            ),
+            ("pp ad", Command::Settings("auto_disconnect".into())),
+        ] {
+            assert_eq!(parse(said), want, "{said}");
+        }
+        for bad in [
+            "pp ad maybe",
+            "pp ad health",
+            "pp ad health x",
+            "pp ad reconnect soon",
+            "pp ad thunder 3",
+        ] {
+            assert!(matches!(parse(bad), Command::Usage(_)), "{bad}");
+        }
+        assert!(is_command("autolog") && is_command("ad") && is_command("friend"));
+    }
+
+    #[test]
+    fn friend_commands() {
+        let args = |v: &[&str]| Command::Friend(v.iter().map(|s| (*s).to_owned()).collect());
+        assert_eq!(parse("pp friend"), args(&[]));
+        assert_eq!(parse("pp f list"), args(&["list"]));
+        assert_eq!(parse("friend add Steve"), args(&["add", "Steve"]));
+        assert_eq!(parse("f rm Steve"), args(&["rm", "Steve"]), "case kept");
     }
 
     #[test]

@@ -177,6 +177,7 @@ With a `webhooks` list the bot POSTs a JSON message to each URL when something h
 | `detached` | |
 | `player_entered` | `player`, `uuid`, `position` (only with `coords`); needs `visual_range.enabled` |
 | `player_left` | `player`, `uuid` |
+| `auto_disconnect` | `reason` (`health`, `totem_pop`, `unknown_player`, `thunder`), `message`, `reconnect_s` (seconds until it rejoins, null if it stays offline); never has coordinates |
 
 Every JSON message also has `event` (the name above) and `time` (Unix seconds), for example
 `{"event":"pull_done","player":"Notch","uuid":"...","trapdoor":[8,-60,0],"time":1796615074}`.

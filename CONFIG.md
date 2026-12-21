@@ -26,6 +26,8 @@ A JSON file, every field optional:
   "anti_afk": { "enabled": true, "every_s": 60 },
   "auto_look": { "enabled": true, "range": 12.0 },
   "auto_totem": true,
+  "friends": [],
+  "auto_disconnect": { "enabled": false, "health": true, "health_below": 6, "totem_pop": false, "min_totems": 1, "unknown_player": true, "thunder": true, "while_attached": false, "reconnect": 300 },
   "visual_range": { "enabled": false, "enter": true, "leave": true, "ignore": [], "ignore_chamber_owners": true, "cooldown_s": 60 },
   "auto_kill": { "enabled": false, "range": 3.5, "mobs": [], "skip_named": true, "tps_adapt": true },
   "supplies": {
@@ -187,8 +189,28 @@ A JSON file, every field optional:
   told about, and `ignore_chamber_owners` (on by default) also skips everyone who has a
   chamber. `cooldown_s` (at most 86400) is how long before the same player is told about
   again: an enter inside it is silent, and so is its leave. A world change or a reconnect
-  clears who is in range without telling anything. Coordinates go to a webhook only
+  clears who is in range without telling anything; players already in range after a fresh
+  process start are told once, as they come into view. Coordinates go to a webhook only
   with `coords`. Shortcut: `/pp vr`.
+- `friends`: player names or UUIDs. Never alerted about by `visual_range` and never a
+  reason for `auto_disconnect`. Shortcut: `/pp friend`.
+- `auto_disconnect` (off by default, after ZenithProxy's autoDisconnect): the bot leaves the
+  server when one of these happens, and only while it is in the game (never in the queue):
+  - `health` (on) with `health_below` (1 to 20, default 6): health drops to or below it.
+  - `totem_pop` (off) with `min_totems` (0 to 40, default 1): a totem popped and the totems
+    left (inventory and offhand) are `min_totems` or fewer.
+  - `unknown_player` (on): a player comes into view who isn't in `visual_range.ignore`,
+    `friends`, a chamber owner or on the attach allow list. Works with `visual_range` off.
+  - `thunder` (on): it is thundering.
+  - `while_attached` (off): also leave while someone is attached. Off, nothing happens
+    while a pilot is attached.
+
+  Before leaving it saves the chambers, tells the attached player, logs a line and sends
+  the webhook event `auto_disconnect` (reason and message, never coordinates). `reconnect`
+  is `"never"` (stay offline until the bot is restarted) or the seconds to wait before
+  rejoining (1 to 86400, default 300). An autolog that follows another within an hour
+  of being back online doubles the wait each time (up to 6 hours, or the set wait if
+  longer); an hour online without one starts it over. Shortcut: `/pp autolog` (`ad`).
 - `auto_totem` (on by default): keeps a totem of undying in the offhand whenever nobody is
   attached, also during pulls. A totem in the hotbar gets there with the swap-hands key,
   also on the move. One in the main inventory needs a click in the inventory, which the bot

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    autolog::AutoDisconnect,
     chat::ChatConfig,
     idle::{AntiAfk, AutoKill, AutoLook},
     supplies::SuppliesConfig,
@@ -77,6 +78,10 @@ pub struct Config {
     pub auto_kill: AutoKill,
     /// Alerts when a player comes into or leaves the bot's view.
     pub visual_range: VisualRange,
+    /// Leave the server when something dangerous happens.
+    pub auto_disconnect: AutoDisconnect,
+    /// Players the bot never alerts about or leaves for: names or UUIDs.
+    pub friends: Vec<String>,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
     /// The view distance the bot asks the server for, in chunks (2 to 32).
@@ -87,6 +92,13 @@ pub struct Config {
     /// mapped). Not a setting.
     #[serde(skip)]
     pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// Whether players in view are tracked: alerts or autolog want them.
+    pub fn tracks_players(&self) -> bool {
+        self.visual_range.enabled || self.auto_disconnect.watches_players()
+    }
 }
 
 /// The config the bot runs now. Settings commands swap it whole, so a
@@ -283,6 +295,8 @@ impl Default for Config {
             auto_kill: AutoKill::default(),
             chat: ChatConfig::default(),
             visual_range: VisualRange::default(),
+            auto_disconnect: AutoDisconnect::default(),
+            friends: Vec::new(),
             view_distance: 4,
             warnings: Vec::new(),
         }
@@ -511,6 +525,17 @@ impl Config {
             .visual_range
             .check(MAX_SECONDS)
             .map_err(|e| eyre::eyre!(e))?;
+        config
+            .auto_disconnect
+            .check(MAX_SECONDS)
+            .map_err(|e| eyre::eyre!(e))?;
+        if let Some(bad) = config
+            .friends
+            .iter()
+            .find(|e| !crate::visual::valid_entry(e))
+        {
+            eyre::bail!("friends: {bad:?} is not a player name or UUID");
+        }
         for (i, hook) in config.webhooks.iter().enumerate() {
             hook.check()
                 .map_err(|e| eyre::eyre!("webhooks[{i}]: {e}"))?;
@@ -537,6 +562,36 @@ mod tests {
             r#"{"visual_range": {"ignore": ["not a name"]}}"#,
             r#"{"visual_range": {"cooldown_s": 999999}}"#,
             r#"{"visual_range": {"typo": 1}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn auto_disconnect_is_checked() {
+        use crate::autolog::Reconnect;
+        let c = Config::parse(r#"{}"#).unwrap();
+        let a = &c.auto_disconnect;
+        assert!(!a.enabled && a.health && a.health_below == 6);
+        assert_eq!((a.min_totems, a.reconnect), (1, Reconnect::After(300)));
+        assert!(!a.while_attached && c.friends.is_empty());
+        let c = Config::parse(
+            r#"{"auto_disconnect": {"enabled": true, "reconnect": "never", "health_below": 20},
+                "friends": ["Steve", "00000000-0000-0000-0000-000000000001"]}"#,
+        )
+        .unwrap();
+        assert!(c.auto_disconnect.enabled && c.tracks_players());
+        assert_eq!(c.auto_disconnect.reconnect, Reconnect::Never);
+        assert_eq!(c.friends.len(), 2);
+        for bad in [
+            r#"{"auto_disconnect": {"health_below": 0}}"#,
+            r#"{"auto_disconnect": {"health_below": 21}}"#,
+            r#"{"auto_disconnect": {"min_totems": 41}}"#,
+            r#"{"auto_disconnect": {"reconnect": 0}}"#,
+            r#"{"auto_disconnect": {"reconnect": 999999}}"#,
+            r#"{"auto_disconnect": {"reconnect": "later"}}"#,
+            r#"{"auto_disconnect": {"typo": 1}}"#,
+            r#"{"friends": ["not a name"]}"#,
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

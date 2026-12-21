@@ -641,8 +641,12 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     inner
         .replies
         .set_cooldown(Duration::from_secs(live.cooldown_s));
-    state.players.set_enabled(live.visual_range.enabled);
-    if !live.visual_range.enabled {
+    state.players.set_enabled(live.tracks_players());
+    state.events.set(
+        live.auto_disconnect.watches_weather(),
+        live.auto_disconnect.watches_pops(),
+    );
+    if !live.tracks_players() {
         inner.visual.clear();
         state.players.set_live(false);
     }
@@ -1176,6 +1180,51 @@ mod tests {
         assert!(set(&b, &o, "visual_range.ignore", "bad name!").is_err());
         assert!(set(&b, &o, "visual_range.cooldown_s", "-1").is_err());
         assert_eq!(kind("visual_range.enabled"), Kind::Live);
+    }
+
+    #[test]
+    fn auto_disconnect_settings() {
+        use crate::autolog::Reconnect;
+        let b = base(json!({}));
+        let o = Map::new();
+        let get = |path: &str, text: &str| set(&b, &o, path, text).unwrap().live;
+        assert!(get("auto_disconnect.enabled", "on").auto_disconnect.enabled);
+        assert_eq!(
+            get("auto_disconnect.health_below", "8")
+                .auto_disconnect
+                .health_below,
+            8
+        );
+        assert_eq!(
+            get("auto_disconnect.min_totems", "0")
+                .auto_disconnect
+                .min_totems,
+            0
+        );
+        assert_eq!(
+            get("auto_disconnect.reconnect", "never")
+                .auto_disconnect
+                .reconnect,
+            Reconnect::Never
+        );
+        assert_eq!(
+            get("auto_disconnect.reconnect", "600")
+                .auto_disconnect
+                .reconnect,
+            Reconnect::After(600)
+        );
+        assert_eq!(get("friends", "Steve, Alex").friends, ["Steve", "Alex"]);
+        for (path, bad) in [
+            ("auto_disconnect.health_below", "0"),
+            ("auto_disconnect.health_below", "21"),
+            ("auto_disconnect.reconnect", "0"),
+            ("auto_disconnect.reconnect", "soon"),
+            ("friends", "bad name!"),
+        ] {
+            assert!(set(&b, &o, path, bad).is_err(), "{path} {bad}");
+        }
+        assert_eq!(kind("auto_disconnect.thunder"), Kind::Live);
+        assert_eq!(kind("friends"), Kind::Live);
     }
 
     #[test]

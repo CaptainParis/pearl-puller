@@ -46,7 +46,7 @@ impl Default for VisualRange {
 }
 
 /// A UUID or a player name (1 to 16 letters, digits or `_`).
-fn valid_entry(s: &str) -> bool {
+pub fn valid_entry(s: &str) -> bool {
     s.parse::<Uuid>().is_ok()
         || (!s.is_empty()
             && s.len() <= 16
@@ -70,11 +70,16 @@ impl VisualRange {
 
     /// Whether `ignore` lists this player by UUID or name.
     pub fn listed(&self, uuid: Uuid, name: &str) -> bool {
-        self.ignore.iter().any(|e| {
-            e.parse::<Uuid>()
-                .map_or_else(|_| e.eq_ignore_ascii_case(name), |u| u == uuid)
-        })
+        listed(&self.ignore, uuid, name)
     }
+}
+
+/// Whether `list` (names or UUIDs) has this player.
+pub fn listed(list: &[String], uuid: Uuid, name: &str) -> bool {
+    list.iter().any(|e| {
+        e.parse::<Uuid>()
+            .map_or_else(|_| e.eq_ignore_ascii_case(name), |u| u == uuid)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +113,11 @@ impl Range {
     pub fn clear(&mut self) {
         self.present.clear();
         self.by_id.clear();
+    }
+
+    /// Everyone in range, as UUID and name.
+    pub fn players(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.present.iter().map(|(u, p)| (*u, p.name.as_str()))
     }
 
     /// Names of everyone in range, sorted.

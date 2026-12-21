@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::{act, supplies};
 
 /// Player inventory menu slots.
-const OFFHAND: usize = 45;
+pub(crate) const OFFHAND: usize = 45;
 const HOTBAR_START: usize = 36;
 /// The swap target that means the offhand.
 const OFFHAND_SWAP: u8 = 40;
@@ -253,7 +253,7 @@ pub fn look_at_player(bot: &Client, range: f64) {
     }
 }
 
-fn is_totem(s: &ItemStack) -> bool {
+pub(crate) fn is_totem(s: &ItemStack) -> bool {
     s.kind() == ItemKind::TotemOfUndying
 }
 

@@ -13,6 +13,7 @@ use std::sync::{
 
 // `#[derive(Resource)]` writes its paths as `bevy_ecs::…`
 use azalea::ecs as bevy_ecs;
+use azalea::protocol::packets::game::c_game_event::EventType;
 use azalea::{
     app::{App, Plugin, Update},
     core::tick::GameTick,
@@ -97,6 +98,20 @@ impl PlayerFilter {
     }
 }
 
+/// Whether the autolog wants weather and totem pops.
+#[derive(Clone, Default)]
+pub struct EventFilter {
+    weather: Arc<AtomicBool>,
+    pops: Arc<AtomicBool>,
+}
+
+impl EventFilter {
+    pub fn set(&self, weather: bool, pops: bool) {
+        self.weather.store(weather, Ordering::SeqCst);
+        self.pops.store(pops, Ordering::SeqCst);
+    }
+}
+
 /// What the tap passes on beyond the always-read packets.
 #[derive(Clone, Copy, Default)]
 pub struct Want {
@@ -110,6 +125,10 @@ pub struct Want {
     pub players: bool,
     /// A player is tracked or an add is in flight: removals matter.
     pub players_live: bool,
+    /// Thunder changes matter (auto disconnect).
+    pub weather: bool,
+    /// Totem pops matter (auto disconnect).
+    pub pops: bool,
 }
 
 /// Whether the bot's code reads `packet`, given what `want` says is wanted
@@ -129,6 +148,12 @@ pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
         }
         ClientboundGamePacket::TabList(_) | ClientboundGamePacket::SetActionBarText(_) => {
             want.texts
+        }
+        ClientboundGamePacket::GameEvent(p) => {
+            want.weather && p.event == EventType::ThunderLevelChange
+        }
+        ClientboundGamePacket::EntityEvent(p) => {
+            want.pops && p.event_id == crate::autolog::TOTEM_EVENT
         }
         ClientboundGamePacket::AddEntity(p) => match p.entity_type {
             EntityKind::EnderPearl => true,
@@ -150,6 +175,7 @@ pub struct PacketTap {
     watching: Arc<AtomicBool>,
     pearls: PearlFilter,
     players: PlayerFilter,
+    events: EventFilter,
     texts: bool,
 }
 
@@ -166,6 +192,7 @@ impl PacketTap {
                 watching,
                 pearls: PearlFilter::default(),
                 players: PlayerFilter::default(),
+                events: EventFilter::default(),
                 texts,
             },
             rx,
@@ -180,6 +207,11 @@ impl PacketTap {
     /// The visual range gate, set by the config.
     pub fn players(&self) -> PlayerFilter {
         self.players.clone()
+    }
+
+    /// The weather and totem gate, set by the config.
+    pub fn events(&self) -> EventFilter {
+        self.events.clone()
     }
 }
 
@@ -204,6 +236,8 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
         texts: tap.texts,
         players: tap.players.enabled(),
         players_live: tap.players.has_any(),
+        weather: tap.events.weather.load(Ordering::SeqCst),
+        pops: tap.events.pops.load(Ordering::SeqCst),
     };
     for event in packets.read() {
         if relevant(&event.packet, want) {
@@ -253,8 +287,9 @@ mod tests {
         protocol::packets::{
             Packet,
             game::{
-                ClientboundAddEntity, ClientboundBlockUpdate, ClientboundKeepAlive,
-                ClientboundRemoveEntities, ClientboundSetActionBarText, ClientboundSetTime,
+                ClientboundAddEntity, ClientboundBlockUpdate, ClientboundEntityEvent,
+                ClientboundGameEvent, ClientboundKeepAlive, ClientboundRemoveEntities,
+                ClientboundSetActionBarText, ClientboundSetTime,
             },
         },
     };
@@ -294,6 +329,33 @@ mod tests {
         })
     }
 
+    fn game_event(event: EventType) -> ClientboundGamePacket {
+        ClientboundGamePacket::GameEvent(ClientboundGameEvent { event, param: 1.0 })
+    }
+
+    fn thunder() -> ClientboundGamePacket {
+        game_event(EventType::ThunderLevelChange)
+    }
+
+    fn rain() -> ClientboundGamePacket {
+        game_event(EventType::RainLevelChange)
+    }
+
+    fn entity_event(event_id: u8) -> ClientboundGamePacket {
+        ClientboundGamePacket::EntityEvent(ClientboundEntityEvent {
+            entity_id: MinecraftEntityId(7),
+            event_id,
+        })
+    }
+
+    fn pop() -> ClientboundGamePacket {
+        entity_event(crate::autolog::TOTEM_EVENT)
+    }
+
+    fn other_event() -> ClientboundGamePacket {
+        entity_event(2)
+    }
+
     fn add_pearl() -> ClientboundGamePacket {
         add_kind(EntityKind::EnderPearl)
     }
@@ -328,6 +390,8 @@ mod tests {
                             texts,
                             players,
                             players_live: players,
+                            weather: players,
+                            pops: !players,
                         };
                         assert!(relevant(&time(1), w));
                         assert!(relevant(&add_pearl(), w));
@@ -336,6 +400,10 @@ mod tests {
                         assert!(!relevant(&keep_alive(), w));
                         assert_eq!(relevant(&block_update(), w), watching);
                         assert_eq!(relevant(&action_bar(), w), texts);
+                        assert_eq!(relevant(&thunder(), w), players);
+                        assert!(!relevant(&rain(), w));
+                        assert_eq!(relevant(&pop(), w), !players);
+                        assert!(!relevant(&other_event(), w));
                     }
                 }
             }
@@ -350,6 +418,7 @@ mod tests {
         let (tap, mut rx) = PacketTap::new(server.lock().watching_flag(), false);
         let pearls = tap.pearls();
         let tap_players = tap.players();
+        let events = tap.events();
         let mut app = App::new();
         app.add_plugins(tap);
         let send = |app: &mut App, packets: Vec<ClientboundGamePacket>| {
@@ -431,6 +500,25 @@ mod tests {
         send(&mut app, vec![remove()]);
         assert!(rx.try_recv().is_err());
         players.set_enabled(false);
+
+        // weather and pops pass only when the autolog wants them
+        send(&mut app, vec![thunder(), pop(), rain()]);
+        assert!(rx.try_recv().is_err());
+        events.set(true, false);
+        send(&mut app, vec![thunder(), pop(), rain()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::GameEvent(_))
+        ));
+        assert!(rx.try_recv().is_err());
+        events.set(false, true);
+        send(&mut app, vec![thunder(), pop(), other_event()]);
+        assert!(matches!(
+            rx.try_recv().as_deref(),
+            Ok(ClientboundGamePacket::EntityEvent(p)) if p.event_id == 35
+        ));
+        assert!(rx.try_recv().is_err());
+        events.set(false, false);
 
         // while a pull confirms, block changes and removals come through too
         server.lock().set_watch(Watch {

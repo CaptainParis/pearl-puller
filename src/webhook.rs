@@ -46,6 +46,7 @@ pub enum Kind {
     Detached,
     PlayerEntered,
     PlayerLeft,
+    AutoDisconnect,
 }
 
 /// `json` sends the event as it is; `discord` sends a Discord message
@@ -160,6 +161,15 @@ pub enum Event {
         player: String,
         uuid: Uuid,
     },
+    /// The bot left the server by itself.
+    AutoDisconnect {
+        /// `health`, `totem_pop`, `unknown_player` or `thunder`.
+        reason: &'static str,
+        /// The reason in words.
+        message: String,
+        /// Seconds until it rejoins; none if it stays offline.
+        reconnect_s: Option<u64>,
+    },
 }
 
 impl Event {
@@ -176,6 +186,7 @@ impl Event {
             Self::Detached => Kind::Detached,
             Self::PlayerEntered { .. } => Kind::PlayerEntered,
             Self::PlayerLeft { .. } => Kind::PlayerLeft,
+            Self::AutoDisconnect { .. } => Kind::AutoDisconnect,
         }
     }
 
@@ -258,6 +269,14 @@ impl fmt::Display for Text<'_> {
                 player, position, ..
             } => write!(f, "{player} entered visual range{}", at(position)),
             Event::PlayerLeft { player, .. } => write!(f, "{player} left visual range"),
+            Event::AutoDisconnect {
+                message,
+                reconnect_s,
+                ..
+            } => match reconnect_s {
+                Some(s) => write!(f, "auto disconnect: {message}, rejoining in {s}s"),
+                None => write!(f, "auto disconnect: {message}, staying offline"),
+            },
         }
     }
 }
@@ -488,6 +507,34 @@ mod tests {
         assert!(v.get("trapdoor").is_none());
         let d = e.body(Format::Discord, 0, false);
         assert!(!d["content"].as_str().unwrap().contains("64"), "{d}");
+    }
+
+    #[test]
+    fn auto_disconnect_has_a_reason_and_no_coordinates() {
+        let e = Event::AutoDisconnect {
+            reason: "health",
+            message: "health 4 (at or below 6)".into(),
+            reconnect_s: Some(300),
+        };
+        assert_eq!(e.kind(), Kind::AutoDisconnect);
+        for coords in [false, true] {
+            let v = e.body(Format::Json, 9, coords);
+            assert_eq!(v["event"], "auto_disconnect");
+            assert_eq!(v["reason"], "health");
+            assert_eq!(v["reconnect_s"], 300);
+            assert!(
+                v.get("position").is_none() && v.get("trapdoor").is_none(),
+                "{v}"
+            );
+        }
+        let never = Event::AutoDisconnect {
+            reason: "thunder",
+            message: "thunder".into(),
+            reconnect_s: None,
+        };
+        assert!(never.body(Format::Json, 9, false)["reconnect_s"].is_null());
+        let d = never.body(Format::Discord, 1, true);
+        assert!(d["content"].as_str().unwrap().contains("staying offline"));
     }
 
     #[test]
