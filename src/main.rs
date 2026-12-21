@@ -282,6 +282,8 @@ struct Inner {
     station: station::Station,
     /// `load <base name>` pulls the sender's nearest chamber.
     base_name: Option<String>,
+    /// Who may attach, as configured and changed by the admin.
+    attach_allow: HashSet<Uuid>,
     /// The kill aura as configured and changed by the admin.
     auto_kill: idle::AutoKill,
     /// A `/pp reset` or `/pp setup` said once, waiting to be said again.
@@ -454,7 +456,7 @@ struct State {
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
-    /// Who may use the bot; the admin can change it while it runs.
+    /// Who may pull (the config's `whitelist`).
     whitelist: Arc<parking_lot::RwLock<station::Whitelist>>,
 }
 
@@ -604,10 +606,14 @@ async fn main() -> AppExit {
         std::process::exit(0);
     }
     let station = station::Station::load(&cfg.chambers_file);
-    let whitelist = Arc::new(parking_lot::RwLock::new(station.whitelist(&cfg)));
+    let whitelist = Arc::new(parking_lot::RwLock::new(station::Whitelist::from_config(
+        &cfg,
+    )));
+    let attach_allow = station.attach_allow(&cfg);
     let inner = Inner {
         base_name: station.base_name(&cfg),
         auto_kill: station.auto_kill(&cfg),
+        attach_allow: attach_allow.clone(),
         home: station.home.as_ref().map(|h| HomeSpot {
             pos: h.pos,
             dimension: h.dimension.clone(),
@@ -665,6 +671,7 @@ async fn main() -> AppExit {
     };
     if let Some(handle) = &state.attach {
         handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
+        handle.set_allow(attach_allow);
     }
     if let (Some(handle), Some(cfg)) = (&state.attach, &state.cfg.attach) {
         let offline = server_list::Phase::Offline;

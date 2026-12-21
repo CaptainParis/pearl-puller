@@ -54,7 +54,7 @@ pub enum Command {
     Reset,
     /// A new station: base name, home here, chambers forgotten (said twice).
     Setup(String),
-    /// `on`, `off`, `add <name>`, `remove <name>`; nothing shows it.
+    /// Who may attach: `add <name>`, `remove <name>`; nothing shows them.
     Whitelist(Vec<String>),
     /// `on`, `off`, `range <n>`, `mobs <ids>`; nothing shows it.
     Killaura(Vec<String>),
@@ -95,7 +95,7 @@ pub const HELP: &[&str] = &[
     "§b/pp esp [on|off] §7- outlines",
     "§b/pp name [name|off] §7- base name for load",
     "§b/pp home §7- set home where the bot stands",
-    "§b/pp whitelist [on|off|add|rm name]",
+    "§b/pp whitelist [add|rm name] §7- who may join",
     "§b/pp killaura [on|off|range n|mobs ids]",
     "§b/pp setup <name> §7- new station",
     "§b/pp reset §7- forget all chambers",
@@ -496,67 +496,45 @@ fn confirmed(inner: &mut Inner, what: &str) -> bool {
 }
 
 fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
-    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let err = |e: &str| vec![format!("§b[pp] §c{e}")];
-    match lower
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] => {
-            let w = state.whitelist.read().clone();
-            let mut names: Vec<String> = w.players.iter().map(|u| tab_or_short(bot, *u)).collect();
+    let verb = args.first().map(|a| a.to_lowercase());
+    match (verb.as_deref(), args.get(1)) {
+        (None, _) => {
+            let mut names: Vec<String> = inner
+                .attach_allow
+                .iter()
+                .map(|u| tab_or_short(bot, *u))
+                .collect();
             names.sort();
             vec![
-                format!(
-                    "§b[pp] §fwhitelist {} §7({} players)",
-                    if w.on {
-                        "§aon"
-                    } else {
-                        "§coff: anyone may pull their own"
-                    },
-                    names.len()
-                ),
-                format!(
-                    "§f{}",
-                    if names.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        names.join(", ")
-                    }
-                ),
+                format!("§b[pp] §fmay join the bot §7({})", names.len()),
+                format!("§f{}", names.join(", ")),
             ]
         }
-        [on @ ("on" | "off")] => match crate::admin::whitelist_on(state, inner, *on == "on") {
-            Ok(()) if *on == "on" && state.whitelist.read().players.is_empty() => vec![
-                "§b[pp] §fwhitelist §aon§f, but §eempty§f: nobody may pull. \
-                 §b/pp whitelist add <name>"
-                    .to_owned(),
-            ],
-            Ok(()) => whitelist(bot, state, inner, &[]),
-            Err(e) => err(e),
-        },
-        [verb @ ("add" | "remove" | "rm" | "del"), _] => {
-            let add = *verb == "add";
-            let Some(player) = crate::admin::player(bot, inner, &args[1]) else {
-                return err(&format!("{} isn't online here: use their UUID", args[1]));
+        (Some(v @ ("add" | "remove" | "rm" | "del")), Some(name)) if args.len() == 2 => {
+            let add = v == "add";
+            let Some(player) = crate::admin::player(bot, inner, name) else {
+                return err(&format!("{name} isn't online here: use their UUID"));
             };
-            match crate::admin::whitelist_change(state, inner, player, add) {
-                Ok(true) => vec![format!(
-                    "§b[pp] §f{} {}",
-                    args[1],
-                    if add { "added" } else { "removed" }
-                )],
+            let me = state
+                .attach
+                .as_ref()
+                .and_then(|h| h.attached())
+                .map(|a| a.uuid);
+            if !add && me == Some(player) {
+                return err("you can't take yourself off while attached");
+            }
+            match crate::admin::attach_allow(state, inner, player, add) {
+                Ok(true) if add => vec![format!("§b[pp] §f{name} may join the bot")],
+                Ok(true) => vec![format!("§b[pp] §f{name} may no longer join the bot")],
                 Ok(false) => vec![format!(
-                    "§b[pp] §f{} was {}",
-                    args[1],
+                    "§b[pp] §f{name} was {}",
                     if add { "already on it" } else { "not on it" }
                 )],
                 Err(e) => err(e),
             }
         }
-        _ => err("use /pp whitelist [on|off|add <name>|remove <name>]"),
+        _ => err("use /pp whitelist [add <name>|rm <name>]"),
     }
 }
 

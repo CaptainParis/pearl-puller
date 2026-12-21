@@ -1,5 +1,6 @@
 //! What the admin changes while the bot runs (`/pp name`, `/pp home`,
-//! `/pp whitelist`, `/pp killaura`, `POST /base_name`), kept in
+//! `/pp whitelist` for who may attach, `/pp killaura`, `POST /base_name`),
+//! kept in
 //! `station.json` next to the chambers file. Each value set there wins
 //! over the config; one never set comes from the config.
 
@@ -23,11 +24,9 @@ pub struct Station {
     pub base_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<Home>,
-    /// Whitelist on or off.
+    /// Who may attach to the bot (the config's `attach.allow` otherwise).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub whitelist_on: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub whitelist: Option<HashSet<Uuid>>,
+    pub attach_allow: Option<HashSet<Uuid>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killaura: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,15 +71,13 @@ impl Station {
         valid_label(name).then(|| name.to_owned())
     }
 
-    pub fn whitelist(&self, cfg: &Config) -> Whitelist {
-        let players = self
-            .whitelist
-            .clone()
-            .unwrap_or_else(|| cfg.whitelist.clone());
-        Whitelist {
-            on: self.whitelist_on.unwrap_or(!cfg.whitelist.is_empty()),
-            players,
-        }
+    pub fn attach_allow(&self, cfg: &Config) -> HashSet<Uuid> {
+        self.attach_allow.clone().unwrap_or_else(|| {
+            cfg.attach
+                .as_ref()
+                .map(|a| a.allow.iter().copied().collect())
+                .unwrap_or_default()
+        })
     }
 
     /// The config's kill aura with this file's changes (checked).
@@ -103,7 +100,8 @@ impl Station {
     }
 }
 
-/// Who may use the bot. Off: everyone, for their own chambers.
+/// Who may pull: the config's `whitelist` (empty: everyone, for their own
+/// chambers).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Whitelist {
     pub on: bool,
@@ -111,6 +109,13 @@ pub struct Whitelist {
 }
 
 impl Whitelist {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            on: !cfg.whitelist.is_empty(),
+            players: cfg.whitelist.clone(),
+        }
+    }
+
     pub fn allows(&self, player: Uuid) -> bool {
         !self.on || self.players.contains(&player)
     }
@@ -160,11 +165,10 @@ mod tests {
         };
         let s = Station::load(&chambers);
         assert_eq!(s.base_name(&cfg), Some("hogwarts".into()));
-        assert!(s.whitelist(&cfg).on);
-        assert!(!s.whitelist(&cfg).allows(Uuid::from_u128(2)));
+        assert!(s.attach_allow(&cfg).is_empty(), "no attach in the config");
         let s = Station {
             base_name: Some(String::new()),
-            whitelist_on: Some(false),
+            attach_allow: Some(HashSet::from([Uuid::from_u128(2)])),
             killaura: Some(true),
             killaura_range: Some(3.0),
             home: Some(Home {
@@ -177,7 +181,7 @@ mod tests {
         let back = Station::load(&chambers);
         assert_eq!(back, s);
         assert_eq!(back.base_name(&cfg), None, "turned off stays off");
-        assert!(back.whitelist(&cfg).allows(Uuid::from_u128(2)));
+        assert!(back.attach_allow(&cfg).contains(&Uuid::from_u128(2)));
         let k = back.auto_kill(&cfg);
         assert!(k.enabled);
         assert_eq!(k.range, 3.0);

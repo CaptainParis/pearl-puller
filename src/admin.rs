@@ -45,32 +45,34 @@ pub fn reset_chambers(inner: &mut Inner) -> Result<usize, &'static str> {
     Ok(n)
 }
 
-pub fn whitelist_on(state: &State, inner: &mut Inner, on: bool) -> Result<(), &'static str> {
-    inner.station.whitelist_on = Some(on);
-    inner.station.whitelist = Some(state.whitelist.read().players.clone());
-    save_station(state, inner)?;
-    state.whitelist.write().on = on;
-    println!("whitelist {}", if on { "on" } else { "off" });
-    Ok(())
-}
-
-/// Add or remove a player. `true` if it changed anything.
-pub fn whitelist_change(
+/// Let a player attach to the bot, or stop letting them (one attached
+/// now is detached within seconds). `true` if it changed anything.
+pub fn attach_allow(
     state: &State,
     inner: &mut Inner,
     player: Uuid,
     add: bool,
 ) -> Result<bool, &'static str> {
-    let mut players = state.whitelist.read().players.clone();
+    let Some(handle) = &state.attach else {
+        return Err("attaching is off in the config");
+    };
+    let mut players = inner.attach_allow.clone();
     let changed = if add {
         players.insert(player)
     } else {
         players.remove(&player)
     };
-    inner.station.whitelist_on = Some(state.whitelist.read().on);
-    inner.station.whitelist = Some(players.clone());
+    if players.is_empty() {
+        return Err("that would leave nobody able to join");
+    }
+    inner.station.attach_allow = Some(players.clone());
     save_station(state, inner)?;
-    state.whitelist.write().players = players;
+    handle.set_allow(players.iter().copied());
+    println!(
+        "attach list: {} {player}",
+        if add { "added" } else { "removed" }
+    );
+    inner.attach_allow = players;
     Ok(changed)
 }
 

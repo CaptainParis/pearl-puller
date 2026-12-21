@@ -116,7 +116,7 @@ server (a typo like `/ppp` does go to the server).
 | `/pp esp [on\|off]` | the overlay (below) |
 | `/pp name [name\|off]` | show or set the base name: `load <name>` pulls your nearest chamber (`/pp base` too) |
 | `/pp home` | home is where the bot stands now |
-| `/pp whitelist [on\|off\|add <name>\|rm <name>]` | who may use the bot; off lets anyone pull their own (a name must be online, or give a UUID) |
+| `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
 | `/pp killaura [on\|off\|range <n>\|mobs <ids>]` | the kill aura (`auto_kill`); no argument shows it |
 | `/pp setup <name>` | a new station: base name, home where the bot stands, every chamber forgotten (say it twice) |
 | `/pp reset` | forget every chamber (say it twice); the old file is kept as `chambers.json.bak` |
