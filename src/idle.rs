@@ -623,7 +623,18 @@ pub fn best_weapon_of(
 /// How long to hold off after a hit: the weapon's cooldown (`cooldown`
 /// ticks) and `extra` ticks on top.
 pub fn hold_after_hit(cooldown: f32, extra: u32) -> Duration {
-    Duration::from_secs_f64((f64::from(cooldown.max(0.0)) + f64::from(extra)) * 0.05)
+    // a NaN or infinite cooldown (odd attributes) must not panic: cap at a minute
+    let ticks = f64::from(cooldown).clamp(0.0, 1200.0);
+    let ticks = if ticks.is_nan() { 0.0 } else { ticks };
+    Duration::from_secs_f64((ticks + f64::from(extra)) * 0.05)
+}
+
+#[cfg(test)]
+#[test]
+fn odd_cooldowns_dont_panic() {
+    assert_eq!(hold_after_hit(f32::INFINITY, 0), Duration::from_secs(60));
+    assert_eq!(hold_after_hit(f32::NAN, 0), Duration::ZERO);
+    assert_eq!(hold_after_hit(-3.0, 2), Duration::from_millis(100));
 }
 
 /// When the arm swings next: `every` from `now`, give or take a fifth.
