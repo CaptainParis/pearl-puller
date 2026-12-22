@@ -39,7 +39,10 @@ mod webhook;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -85,139 +88,11 @@ const MAX_PULL_STATES: usize = 512;
 /// change: the new world's chunks and name are still coming in.
 const SWEEP_AFTER_WORLD_TICKS: u64 = 200;
 
-/// The wait before the first reconnect (`auto_reconnect.delay_s`), doubled
-/// for each quick disconnect in a row up to [`RECONNECT_MAX`].
-const RECONNECT_BASE: Duration = Duration::from_secs(5);
-const RECONNECT_MAX: Duration = Duration::from_secs(600);
-/// A session this long was a real one: the next wait starts over.
-const STABLE_SESSION: Duration = Duration::from_secs(300);
-
-/// How long to wait before rejoining: short at first, longer while the
-/// server keeps dropping us (a ban, a full queue, a restart loop).
-#[derive(Default)]
-struct Backoff {
-    /// Disconnects in a row after a session shorter than [`STABLE_SESSION`]
-    /// (or no session at all).
-    quick: u32,
-    logged_in: Option<std::time::Instant>,
-}
-
-impl Backoff {
-    fn logged_in(&mut self, now: std::time::Instant) {
-        self.logged_in = Some(now);
-    }
-
-    /// The wait after a disconnect (or a failed connection) at `now`.
-    /// An auto disconnect set the wait: nothing counts as a quick disconnect.
-    fn reset(&mut self) {
-        self.quick = 0;
-        self.logged_in = None;
-    }
-
-    /// `base` is the first wait. `None` once `max_attempts` (0 is no limit)
-    /// quick disconnects came in a row: the bot gives up.
-    fn down(
-        &mut self,
-        now: std::time::Instant,
-        base: Duration,
-        max_attempts: u32,
-    ) -> Option<Duration> {
-        let stable = self
-            .logged_in
-            .take()
-            .is_some_and(|t| now.duration_since(t) >= STABLE_SESSION);
-        self.quick = if stable {
-            1
-        } else {
-            self.quick.saturating_add(1)
-        };
-        if max_attempts > 0 && self.quick > max_attempts {
-            return None;
-        }
-        let shift = (self.quick - 1).min(16);
-        Some((base * 2u32.pow(shift)).min(RECONNECT_MAX.max(base)))
-    }
-}
-
-/// Make azalea's rejoin wait `delay` instead of its fixed one. Two places
-/// are set, because this runs on the disconnect event, which may come
-/// before azalea has set the rejoin up or after: the delay azalea reads
-/// when it sets a rejoin up (app-wide, and this app runs one bot), and the
-/// rejoin that is already pending.
-fn set_reconnect_delay(bot: &Client, delay: Duration) {
-    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
-    let mut ecs = bot.ecs.write();
-    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
-        wait.delay = delay;
-    }
-    if let Some(mut after) = ecs.get_mut::<InternalReconnectAfter>(bot.entity) {
-        after.instant = std::time::Instant::now() + delay;
-    }
-}
-
-/// No rejoin at all: the pending one is dropped and a later one is never
-/// set up. Only `/connect` or a restart connects again. True if a rejoin
-/// was waiting.
-fn park_reconnect(bot: &Client) -> bool {
-    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
-    let mut ecs = bot.ecs.write();
-    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
-        // azalea reads the largest delay as "never"
-        wait.delay = Duration::MAX;
-    }
-    ecs.get_entity_mut(bot.entity)
-        .ok()
-        .and_then(|mut entity| entity.take::<InternalReconnectAfter>())
-        .is_some()
-}
-
-/// The bot stays offline: told in the log and to the webhooks, since nobody
-/// may be looking. `/pp reconnect` (an owner) or the API's /connect rejoins.
-fn gave_up(state: &State, name: String, attempts: u32) {
-    eprintln!(
-        "ERROR: giving up after {attempts} rejoin attempts (auto_reconnect.max_attempts): \
-         staying offline until /pp reconnect, /connect or a restart"
-    );
-    state.hooks.send(Hook::Disconnected {
-        bot: name,
-        reason: Some(format!(
-            "gave up rejoining after {attempts} attempts: the bot stays offline"
-        )),
-    });
-}
-
-/// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting
-/// or parked (the bot is online or joining).
-fn resume_reconnect(bot: &Client) -> bool {
-    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
-    let mut ecs = bot.ecs.write();
-    let parked = match ecs.get_resource_mut::<AutoReconnectDelay>() {
-        Some(mut wait) if wait.delay == Duration::MAX => {
-            wait.delay = RECONNECT_BASE;
-            true
-        }
-        _ => false,
-    };
-    let after = InternalReconnectAfter {
-        instant: std::time::Instant::now(),
-    };
-    let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else {
-        return false;
-    };
-    if let Some(mut waiting) = entity.get_mut::<InternalReconnectAfter>() {
-        // one that is due already was asked for: azalea joins at its next update
-        if waiting.instant <= after.instant {
-            return false;
-        }
-        *waiting = after;
-        true
-    } else if parked {
-        entity.insert(after);
-        true
-    } else {
-        false
-    }
-}
+use life::{
+    Backoff, gave_up, park_reconnect, restore_reconnect_delay, set_reconnect_delay,
+};
+#[cfg(test)]
+use life::{RECONNECT_BASE, RECONNECT_MAX, STABLE_SESSION};
 
 /// Longest wait between restock trips that keep failing or gain nothing.
 const RESTOCK_WAIT_MAX: Duration = Duration::from_secs(3600);
@@ -289,7 +164,7 @@ struct Args {
 /// file and one flag; a second file would be silently ignored otherwise,
 /// and the bot would run with the wrong config.
 fn parse_args(args: impl Iterator<Item = String>) -> Option<Args> {
-    let (flags, mut paths): (Vec<String>, Vec<String>) = args.partition(|a| a.starts_with("--"));
+    let (flags, mut paths): (Vec<String>, Vec<String>) = args.partition(|a| a.starts_with('-'));
     if flags.len() > 1 || paths.len() > 1 {
         return None;
     }
@@ -648,6 +523,7 @@ struct State {
     base: Arc<parking_lot::RwLock<Arc<settings::Base>>>,
     inner: Arc<Mutex<Inner>>,
     server: Arc<Mutex<pull::ServerView>>,
+    watching: Arc<AtomicBool>,
     /// The attach listener, if `attach` is configured.
     attach: Option<AttachHandle>,
     hooks: Webhooks,
@@ -776,12 +652,14 @@ async fn account(cfg: &Config, force: bool) -> eyre::Result<Account> {
     })
 }
 
-/// The first wait before a sign-in is tried again, doubled up to
-/// [`SIGN_IN_WAIT_MAX`].
-const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
-const SIGN_IN_WAIT_MAX: Duration = Duration::from_secs(3600);
-
 use azalea::auth::AuthFailure as Failure;
+
+fn auth_error_summary(e: &eyre::Report) -> String {
+    match e.downcast_ref::<azalea::auth::AuthError>() {
+        Some(ae) => renew::failure_summary(ae.failure()).to_owned(),
+        None => e.to_string(),
+    }
+}
 
 /// How a failed sign-in is handled. Anything that isn't an auth error
 /// (the cache file, say) is permanent, except an old-style 429 text.
@@ -872,7 +750,7 @@ async fn main() -> AppExit {
     let base = Arc::new(base);
     if args.config.is_none() {
         println!(
-            "no config file given: running with the defaults (server {}, offline account {})",
+            "no config file given: running with the defaults (server {}, account {})",
             cfg.server,
             account_label(&cfg)
         );
@@ -911,40 +789,50 @@ async fn main() -> AppExit {
             }
         }
     }
-    let mut wait = SIGN_IN_WAIT;
+    let mut wait = renew::WAIT;
     let account = loop {
-        match account(&cfg, args.login).await {
+        let res = tokio::select! {
+            r = account(&cfg, args.login) => r,
+            _ = stop_signal() => std::process::exit(0),
+        };
+        match res {
             Ok(account) => break account,
             // exiting would make systemd or the panel sign in again in seconds and keep the
             // limit going; the Microsoft sign-in is already cached, so a retry doesn't ask again
             Err(e) => match sign_in_retry(&e, args.login) {
                 None if args.login => {
-                    eprintln!("can't log in as {}: {e}", account_label(&cfg));
+                    eprintln!(
+                        "can't log in as {}: {}",
+                        account_label(&cfg),
+                        auth_error_summary(&e)
+                    );
                     std::process::exit(1);
                 }
                 None => {
                     eprintln!(
-                        "can't log in as {}: {e}\nretrying won't help: sign in again with \
+                        "can't log in as {}: {}\nretrying won't help: sign in again with \
                          `--login`, or check that the account owns Minecraft",
-                        account_label(&cfg)
+                        account_label(&cfg),
+                        auth_error_summary(&e)
                     );
                     std::process::exit(1);
                 }
                 Some(kind) => {
                     eprintln!(
-                        "can't log in as {}: {}({e}); trying again in {} min",
+                        "can't log in as {}: {}({}); trying again in {} min",
                         account_label(&cfg),
                         if kind == Failure::RateLimited {
                             "too many sign-ins from this address "
                         } else {
                             "network or server trouble "
                         },
-                        wait.as_secs() / 60
+                        auth_error_summary(&e),
+                        wait.as_secs().div_ceil(60)
                     );
                     if sleep_or_stop(wait).await {
                         std::process::exit(0);
                     }
-                    wait = (wait * 2).min(SIGN_IN_WAIT_MAX);
+                    wait = (wait * 2).min(renew::WAIT_MAX);
                 }
             },
         }
@@ -1003,8 +891,9 @@ async fn main() -> AppExit {
     let server = cfg.server.clone();
     let attach = cfg.attach.as_ref().map(config::AttachConfig::plugin);
     let view: Arc<Mutex<pull::ServerView>> = Default::default();
+    let watching = view.lock().watching_flag();
     // the queue's texts are only read if something needs them
-    let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), cfg.reads_queue());
+    let (tap, packets) = packets::PacketTap::new(watching.clone(), cfg.reads_queue());
     let texts = tap.texts();
     let clock = tap.clock();
     let pearls = tap.pearls();
@@ -1022,6 +911,7 @@ async fn main() -> AppExit {
         base: Arc::new(parking_lot::RwLock::new(base)),
         inner: Arc::new(Mutex::new(inner)),
         server: view,
+        watching,
         hands: Default::default(),
         pearls,
         players,
@@ -1099,6 +989,10 @@ fn start_shutdown(bot: &Client, state: &State) {
 /// Tell the owners of the pulls that are lost, then exit with `code`
 /// (`/pp restart` exits with [`ops::RESTART_EXIT`]).
 async fn shutdown(bot: Client, state: State, code: i32) {
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     println!("stopping");
     // an attached pilot would hold the bot's chat back
     if let Some(handle) = &state.attach
@@ -1117,18 +1011,20 @@ async fn shutdown(bot: Client, state: State, code: i32) {
     } else {
         Vec::new()
     };
-    let tell = async {
-        for (i, line) in lines.into_iter().enumerate() {
-            if i > 0 {
-                // one line a second
-                tokio::time::sleep(Duration::from_millis(1100)).await;
+    if !lines.is_empty() {
+        let tell = async {
+            for (i, line) in lines.into_iter().enumerate() {
+                if i > 0 {
+                    // one line a second
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                }
+                bot.chat(line);
             }
-            bot.chat(line);
-        }
-        // the last one goes out
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
-    let _ = tokio::time::timeout(SHUTDOWN_TELL, tell).await;
+            // the last one goes out
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        let _ = tokio::time::timeout(SHUTDOWN_TELL, tell).await;
+    }
     std::process::exit(code);
 }
 
@@ -1160,7 +1056,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         Event::Login => {
             state.clock.touch();
             state.auth.logged_in();
-            apply_view_distance(&bot, state.cfg().view_distance);
+            let cfg = state.cfg();
+            apply_view_distance(&bot, cfg.view_distance);
+            restore_reconnect_delay(&bot, cfg.auto_reconnect.base());
             let name = bot.username();
             let now = std::time::Instant::now();
             let mut inner = state.inner.lock();
@@ -1184,15 +1082,27 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::Spawn => try_icon(&bot, &state, &mut state.inner.lock()),
         Event::Disconnect(reason) => {
+            let (session_id, was_online, has_plan) = {
+                let inner = state.inner.lock();
+                (
+                    inner.session_id,
+                    inner.online_since.is_some(),
+                    inner.autolog.pending.is_some(),
+                )
+            };
             // a failed sign-in is read by an ECS system that may run after
-            // this event was sent: give it a moment
-            if !state.auth.pending() {
+            // this event was sent: give it a moment when login failed
+            if !was_online && !has_plan && !state.auth.pending() {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            state.server.lock().reset();
             {
                 let mut inner = state.inner.lock();
+                if inner.session_id != session_id {
+                    return Ok(());
+                }
+                state.server.lock().reset();
                 inner.session_id += 1;
+                inner.death = Default::default();
                 let plan = inner.autolog.pending.take();
                 let name = inner.username.clone().unwrap_or_else(|| bot.username());
                 // a login that failed on the sign-in waits like a sign-in
@@ -1299,6 +1209,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::Tick => on_tick(&bot, &state),
         Event::Chat(chat) => {
+            if matches!(&chat, ChatPacket::System(p) if p.overlay) {
+                return Ok(());
+            }
             let mut text = chat.message().to_string();
             let queue_position = is_server_line(&chat, &text);
             let now = unix_now();
@@ -1328,6 +1241,20 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     Ok(())
 }
 
+fn strip_leading_fmt(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('§') {
+            let mut chars = rest.chars();
+            if chars.next().is_some() {
+                s = chars.as_str();
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
 /// Whether a chat line may tell the queue state (`Position in queue`,
 /// `Connected to the server`): only a system line that isn't a player's
 /// (`<Name> Position in queue: 1`), since anyone can say it in chat. The
@@ -1339,11 +1266,18 @@ fn is_server_line(chat: &ChatPacket, text: &str) -> Option<Option<u32>> {
     if p.overlay {
         return None;
     }
-    let position = server_list::queue_position(text);
-    if position.is_none() && !text.contains("Connected to the server") {
+    if chat::split(chat).0.is_some() {
         return None;
     }
-    (chat.split_sender_and_content().0.is_none()).then_some(position)
+    let clean = strip_leading_fmt(text);
+    let is_queue = clean
+        .get(.."position in queue".len())
+        .is_some_and(|head| head.eq_ignore_ascii_case("position in queue"));
+    let is_connected = clean.starts_with("Connected to the server");
+    if !is_queue && !is_connected {
+        return None;
+    }
+    Some(server_list::queue_position(clean))
 }
 
 /// Whether the world `id` is the dimension written as `text`
@@ -1483,11 +1417,13 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
     let new_world = match packet {
         ClientboundGamePacket::Login(_)
         | ClientboundGamePacket::Respawn(_)
-        | ClientboundGamePacket::SetTime(_)
-        | ClientboundGamePacket::BlockChangedAck(_)
+        | ClientboundGamePacket::SetTime(_) => state.server.lock().on_packet(packet),
+        ClientboundGamePacket::BlockChangedAck(_)
         | ClientboundGamePacket::BlockUpdate(_)
         | ClientboundGamePacket::SectionBlocksUpdate(_)
-        | ClientboundGamePacket::RemoveEntities(_) => state.server.lock().on_packet(packet),
+        | ClientboundGamePacket::RemoveEntities(_) => {
+            state.watching.load(Ordering::Relaxed) && state.server.lock().on_packet(packet)
+        }
         _ => false,
     };
     let is_tab = matches!(packet, ClientboundGamePacket::TabList(_));
@@ -1551,6 +1487,7 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         state.players.set_live(false);
         inner.world_since = tick;
         inner.autolog.new_world();
+        inner.death = Default::default();
         // the client dropped every entity with the old world
         inner.overlay.new_view();
     }
@@ -1602,6 +1539,9 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         }
         ClientboundGamePacket::RemoveEntities(p) => {
             on_players_removed(state, &mut inner, &p.entity_ids);
+            if inner.tracker.is_empty() {
+                return;
+            }
             // read once, and only if a pearl we track is among them (most
             // removals are mobs and items)
             let mut me = None;
@@ -1758,11 +1698,14 @@ fn retry_players(bot: &Client, state: &State, inner: &mut Inner) {
 
 /// Entities were removed: the players among them left.
 fn on_players_removed(state: &State, inner: &mut Inner, ids: &[MinecraftEntityId]) {
+    let before = inner.pending_players.len();
     inner
         .pending_players
         .retain(|p| !ids.iter().any(|id| id.0 == p.seen.id));
     if inner.visual.is_empty() {
-        state.players.set_live(inner.players_live());
+        if inner.pending_players.len() != before {
+            state.players.set_live(inner.players_live());
+        }
         return;
     }
     let cfg = state.cfg();
@@ -1887,6 +1830,95 @@ fn notify_pilot(state: &State, line: &str) {
     }
 }
 
+fn sweep_chambers(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
+    // everything from the bot (its ECS lock) first, the world's lock
+    // last: holding the two the other way round can deadlock with the
+    // ECS writer that takes the world's lock
+    let eligible = tick >= inner.world_since + SWEEP_AFTER_WORLD_TICKS;
+    // nothing on file in this world: nothing to sweep, no locks taken
+    let dimension = eligible
+        .then(|| {
+            // compared in place: the name is only copied when needed
+            let world = bot.component::<azalea::world::WorldName>().ok()?;
+            inner
+                .registry
+                .chambers
+                .iter()
+                .any(|c| same_dimension(&world.0, c.dimension()))
+                .then(|| world.to_string())
+        })
+        .flatten();
+    let mut pending_owners: Vec<Uuid> = Vec::new();
+    if let Some(dim) = dimension.as_deref() {
+        for c in &inner.registry.chambers {
+            if c.removed_at.is_some()
+                && c.dimension() == dim
+                && !pending_owners.contains(&c.owner)
+            {
+                pending_owners.push(c.owner);
+            }
+        }
+    }
+    let online_owners: Vec<Uuid> =
+        if !pending_owners.is_empty() || !state.cfg().api.users.is_empty() {
+            bot.component::<azalea::local_player::TabList>()
+                .map(|tab| {
+                    remember_names(&mut inner.known_names, &state.cfg().api.users, |u| {
+                        tab.get(&u).map(|e| e.profile.name.as_str())
+                    });
+                    pending_owners
+                        .into_iter()
+                        .filter(|u| tab.contains_key(u))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let forgotten = match &dimension {
+        Some(dim) => {
+            let owner_online = |u: Uuid| online_owners.contains(&u);
+            let world = bot.world().ok();
+            // one read lock for the whole sweep, nothing from the bot
+            // under it
+            let world = world.as_ref().map(|w| w.read());
+            let trapdoor_ok = |pos: BlockPos| {
+                let state = world.as_ref()?.get_block_state(pos)?;
+                Some(is_pull_trapdoor(BlockKind::from(state)))
+            };
+            // the running job reports its own chamber (and only that
+            // one: the owner's other chambers are swept as usual)
+            let running = inner.running_job.as_ref().map(|j| j.trapdoor);
+            inner
+                .registry
+                .sweep(tick, (dim, running), trapdoor_ok, owner_online)
+        }
+        None => Vec::new(),
+    };
+    for c in forgotten {
+        let why = if c.removed_at.is_some() {
+            "pearl_gone"
+        } else {
+            "trapdoor_gone"
+        };
+        println!(
+            "forgot chamber{} (owner {}, pearl {}, why {why})",
+            config::at(c.trapdoor),
+            c.owner,
+            c.pearl_uuid
+        );
+        if why == "pearl_gone" && state.whitelist.read().allows(c.owner) {
+            remind_pearl_gone(bot, state, inner, &c);
+        }
+        state.hooks.send(Hook::ChamberForgotten {
+            owner: c.owner,
+            trapdoor: c.trapdoor,
+            label: c.label,
+            why,
+        });
+    }
+}
+
 fn on_tick(bot: &Client, state: &State) {
     // written after the lock is let go: the API waits on it meanwhile. Declared
     // before the lock so that, if this panics, the lock is let go before the
@@ -1925,103 +1957,7 @@ fn on_tick(bot: &Client, state: &State) {
         }
         update_server_list(bot, state, &mut inner);
         try_icon(bot, state, &mut inner);
-        // everything from the bot (its ECS lock) first, the world's lock
-        // last: holding the two the other way round can deadlock with the
-        // ECS writer that takes the world's lock
-        let eligible = tick >= inner.world_since + SWEEP_AFTER_WORLD_TICKS;
-        // nothing on file in this world: nothing to sweep, no locks taken
-        let dimension = eligible
-            .then(|| {
-                // compared in place: the name is only copied when needed
-                let world = bot.component::<azalea::world::WorldName>().ok()?;
-                inner
-                    .registry
-                    .chambers
-                    .iter()
-                    .any(|c| same_dimension(&world.0, c.dimension()))
-                    .then(|| world.to_string())
-            })
-            .flatten();
-        let mut pending_owners: Vec<Uuid> = Vec::new();
-        if let Some(dim) = dimension.as_deref() {
-            for c in &inner.registry.chambers {
-                if c.removed_at.is_some()
-                    && c.dimension() == dim
-                    && !pending_owners.contains(&c.owner)
-                {
-                    pending_owners.push(c.owner);
-                }
-            }
-        }
-        let online_owners: Vec<Uuid> =
-            if !pending_owners.is_empty() || !state.cfg().api.users.is_empty() {
-                bot.component::<azalea::local_player::TabList>()
-                    .map(|tab| {
-                        remember_names(&mut inner.known_names, &state.cfg().api.users, |u| {
-                            tab.get(&u).map(|e| e.profile.name.as_str())
-                        });
-                        pending_owners
-                            .into_iter()
-                            .filter(|u| tab.contains_key(u))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-        let forgotten = match &dimension {
-            Some(dim) => {
-                let owner_online = |u: Uuid| online_owners.contains(&u);
-                let world = bot.world().ok();
-                // one read lock for the whole sweep, nothing from the bot
-                // under it
-                let world = world.as_ref().map(|w| w.read());
-                let trapdoor_ok = |pos: BlockPos| {
-                    let state = world.as_ref()?.get_block_state(pos)?;
-                    Some(is_pull_trapdoor(BlockKind::from(state)))
-                };
-                // the running job reports its own chamber (and only that
-                // one: the owner's other chambers are swept as usual)
-                let running = inner.running_job.as_ref().map(|j| j.trapdoor);
-                inner
-                    .registry
-                    .sweep(tick, (dim, running), trapdoor_ok, owner_online)
-            }
-            None => Vec::new(),
-        };
-        for c in forgotten {
-            let why = if c.removed_at.is_some() {
-                "pearl_gone"
-            } else {
-                "trapdoor_gone"
-            };
-            println!(
-                "forgot chamber{} (owner {}, pearl {}, why {why})",
-                config::at(c.trapdoor),
-                c.owner,
-                c.pearl_uuid
-            );
-            if why == "pearl_gone" && state.whitelist.read().allows(c.owner) {
-                remind_pearl_gone(bot, state, &mut inner, &c);
-            }
-            state.hooks.send(Hook::ChamberForgotten {
-                owner: c.owner,
-                trapdoor: c.trapdoor,
-                label: c.label,
-                why,
-            });
-        }
-        // one write at a time: a slow one isn't overtaken by the next
-        if !inner.saving {
-            let taken = inner.registry.take_save().unwrap_or_else(|e| {
-                eprintln!("couldn't save chambers: {e}");
-                None
-            });
-            if let Some(taken) = taken {
-                inner.saving = true;
-                save = Some((taken, SaveGuard::new(state.inner.clone())));
-            }
-        }
+        sweep_chambers(bot, state, &mut inner, tick);
     }
 
     let active = attach_active(bot, state);
@@ -2098,7 +2034,19 @@ fn on_tick(bot: &Client, state: &State) {
         inner.running_job = Some(job.clone());
         tokio::spawn(run_job(bot.clone(), state.clone(), job));
     } else if !dead && !inner.busy && !active && !leaving && inner.queue.is_empty() {
-        idle_tick(bot, state, &mut inner, tick);
+        idle_tick(bot, state, &cfg, &mut inner, tick);
+    }
+
+    // one write at a time: a slow one isn't overtaken by the next
+    if tick.is_multiple_of(20) && !inner.saving {
+        let taken = inner.registry.take_save().unwrap_or_else(|e| {
+            eprintln!("couldn't save chambers: {e}");
+            None
+        });
+        if let Some(taken) = taken {
+            inner.saving = true;
+            save = Some((taken, SaveGuard::new(state.inner.clone())));
+        }
     }
 
     drop(inner);
@@ -2108,10 +2056,16 @@ fn on_tick(bot: &Client, state: &State) {
     }
 }
 
+/// Zero-alloc lookup of `inner.home` if the bot is currently in its dimension.
+fn home_here(bot: &Client, inner: &Inner) -> Option<BlockPos> {
+    let home = inner.home.as_ref()?;
+    let world = bot.component::<azalea::world::WorldName>().ok()?;
+    same_dimension(&world.0, &home.dimension).then_some(home.pos)
+}
+
 /// One tick with nothing queued, running or attached: fight, eat, restock,
 /// look around, keep from being kicked as AFK.
-fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
-    let cfg = state.cfg();
+fn idle_tick(bot: &Client, state: &State, cfg: &Config, inner: &mut Inner, tick: u64) {
     if inner.auto_kill.enabled {
         // the nearest-entity search is a full scan: 5 times a second is
         // plenty. A mob aimed at is followed up every tick. No new mob
@@ -2127,7 +2081,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
                 &mut attack,
                 (tick, scan, act::stationary(bot)),
                 state.server.lock().tps(),
-                &|uuid, name| !protects(shared, &cfg, uuid, name),
+                &|uuid, name| !protects(shared, cfg, uuid, name),
             );
             inner.attack = attack;
             if fighting {
@@ -2176,9 +2130,8 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     }
     // pushed or knocked away from home while idle: walk back (once a minute)
     if tick.is_multiple_of(DRIFT_CHECK_TICKS)
-        && inner.home.is_some()
         && let Ok(here) = bot.position()
-        && let Some(home) = inner.home_in(bot.world_name().ok().map(|w| w.to_string()).as_deref())
+        && let Some(home) = home_here(bot, inner)
     {
         let away = here.distance_to(home.center());
         if away > cfg.reach && away <= f64::from(HOME_MAX) {
@@ -2189,10 +2142,9 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
         }
     }
     if tick.is_multiple_of(20) && tick >= inner.armor_next {
-        let cfg = &state.cfg().supplies;
         let now = std::time::Instant::now();
         let need = if inner.autolog.health_known && inner.next_eat.is_none_or(|t| now >= t) {
-            supplies::eat_need(bot, cfg)
+            supplies::eat_need(bot, &cfg.supplies)
         } else {
             supplies::Need::No
         };
@@ -2203,7 +2155,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
             inner.busy = true;
             tokio::spawn(eat(bot.clone(), state.clone()));
         } else if inner.next_restock.is_none_or(|t| now >= t)
-            && supplies::wants_restock(bot, cfg, state.cfg().drop_pearls)
+            && supplies::wants_restock(bot, &cfg.supplies, cfg.drop_pearls)
         {
             // the wait before the next trip is set when this one ends
             inner.busy = true;
@@ -2250,8 +2202,7 @@ fn protects(inner: &Inner, cfg: &Config, uuid: Uuid, name: &str) -> bool {
 /// Step from home and back, as an anti-AFK action: false if nothing is
 /// started (no home, too far from it, no safe spot).
 fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
-    let dimension = bot.world_name().ok().map(|w| w.to_string());
-    let Some(home) = inner.home_in(dimension.as_deref()) else {
+    let Some(home) = home_here(bot, inner) else {
         return false;
     };
     let Ok(here) = bot.position() else {
@@ -2291,7 +2242,7 @@ async fn afk_walk_task(bot: Client, state: State, home: BlockPos, target: BlockP
     if walk_home_stoppable(&bot, &state, walk).await == Home::Failed {
         // a failed step leaves the bot where it is: the drift check brings
         // it home
-        println!("anti-AFK walk to {target} failed");
+        println!("anti-AFK walk to{} failed", config::at(target));
     }
 }
 
@@ -2641,8 +2592,14 @@ fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber
             request::PRIO_NORMAL,
         );
     }
-    let (bot, state, owner, trapdoor) = (bot.clone(), state.clone(), c.owner, c.trapdoor);
-    let session = inner.online_since;
+    let (bot, state, owner, trapdoor, dim) = (
+        bot.clone(),
+        state.clone(),
+        c.owner,
+        c.trapdoor,
+        c.dimension().to_owned(),
+    );
+    let session = inner.session_id;
     tokio::spawn(async move {
         tokio::time::sleep(messages::PEARL_GONE_REMINDER).await;
         let Some(name) = pull::name_of(&bot, owner) else {
@@ -2654,8 +2611,8 @@ fn remind_pearl_gone(bot: &Client, state: &State, inner: &mut Inner, c: &Chamber
             .registry
             .chambers
             .iter()
-            .any(|c| c.owner == owner && c.trapdoor == trapdoor);
-        if inner.online_since.is_some() && inner.online_since == session && !refilled {
+            .any(|c| c.owner == owner && c.is_at(trapdoor, Some(&dim)));
+        if inner.online_since.is_some() && inner.session_id == session && !refilled {
             tell_prio(
                 &bot,
                 &mut inner,
@@ -2766,15 +2723,10 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         }
         return;
     };
-    // the bot's own lines echoed back: nothing to log or answer
-    if chat.sender_uuid() == Some(bot.uuid())
-        || is_own_line(chat.sender_uuid(), &name, (bot.uuid(), &bot.username()))
-    {
-        return;
-    }
-    let content = if public {
+    // parse before reading bot ECS components (most chat lines aren't commands)
+    let cmd_text = if public {
         match cfg.chat.public_command(&content) {
-            Some(command) => command.to_owned(),
+            Some(command) => command,
             None => {
                 if !cfg.chat.public_commands && request::parse(&content, words, strict).is_some() {
                     log_ignored(
@@ -2786,11 +2738,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             }
         }
     } else {
-        content
+        content.as_str()
     };
-    let Some(mut cmd) = request::parse(&content, words, strict) else {
+    let Some(cmd) = request::parse(cmd_text, words, strict) else {
         return;
     };
+    // the bot's own lines echoed back: nothing to log or answer
+    if is_own_line(chat.sender_uuid(), &name, (bot.uuid(), &bot.username())) {
+        return;
+    }
     // public chat is for pulling: naming and forgetting chambers are
     // whisper commands (a stray "set"/"name" line must not change anything)
     if public && !matches!(cmd, Command::Pull(_)) {
@@ -2846,12 +2802,45 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         log_ignored(&name, "they are on the ignore list");
         return;
     }
-    let m = &cfg.chat.messages;
-
     let from = bot.position().map(BlockPos::from).unwrap_or_default();
     let dimension = bot.world_name().ok().map(|w| w.to_string());
-    let dim = dimension.as_deref();
-    let mut inner = state.inner.lock();
+    let attached = attach_active(bot, state);
+    let send = {
+        let mut inner = state.inner.lock();
+        dispatch_chat(
+            &mut inner,
+            &cfg,
+            &state.hooks,
+            attached,
+            (uuid, &name),
+            cmd,
+            public,
+            from,
+            dimension.as_deref(),
+            std::time::Instant::now(),
+        )
+    };
+    if let Some(msg) = send {
+        bot.chat(msg);
+    }
+}
+
+/// Apply an authenticated, whitelisted chat command against `inner`, returning
+/// a chat line ready to transmit immediately (if any).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_chat(
+    inner: &mut Inner,
+    cfg: &Config,
+    hooks: &Webhooks,
+    attached: bool,
+    (uuid, name): (Uuid, &str),
+    mut cmd: Command,
+    public: bool,
+    from: BlockPos,
+    dim: Option<&str>,
+    now: std::time::Instant,
+) -> Option<String> {
+    let m = &cfg.chat.messages;
     // the base name means their nearest chamber here, unless one of theirs
     // is named that itself
     let mut base_pull = false;
@@ -2866,33 +2855,29 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // in public chat, someone with no pearls here gets no answer: anyone
     // can say a command word there, and the replies would be spam
     if public && inner.registry.count_in(uuid, dim) == 0 {
-        drop(inner);
-        log_ignored(&name, "said in public chat, and they have no pearls here");
-        return;
+        log_ignored(name, "said in public chat, and they have no pearls here");
+        return None;
     }
     if let Command::Pull(label) = &cmd
         && public
         && !base_pull
         && !public_pull_named(&inner.registry, uuid, label.as_deref(), (from, dim))
     {
-        drop(inner);
         log_ignored(
-            &name,
+            name,
             "a public pull needs the base name or one of their chambers' names",
         );
-        return;
+        return None;
     }
     if matches!(cmd, Command::Pull(_))
         && inner
             .last_done
             .get(&uuid)
-            .is_some_and(|t| t.elapsed() < PULL_LOCKOUT)
+            .is_some_and(|t| now.saturating_duration_since(*t) < PULL_LOCKOUT)
     {
-        drop(inner);
-        log_ignored(&name, "a pull of theirs ended just now");
-        return;
+        log_ignored(name, "a pull of theirs ended just now");
+        return None;
     }
-    let now = std::time::Instant::now();
     let (kind, answer) = match cmd {
         Command::Label(label) => match inner.registry.set_label(uuid, &label, dim) {
             Ok(()) => (
@@ -2905,7 +2890,7 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         Command::Forget(label) => match inner.registry.forget(uuid, label.as_deref(), from, dim) {
             Some(c) => {
                 let answer = m.forgot(c.label.as_deref());
-                state.hooks.send(Hook::ChamberForgotten {
+                hooks.send(Hook::ChamberForgotten {
                     owner: uuid,
                     trapdoor: c.trapdoor,
                     label: c.label,
@@ -2925,12 +2910,11 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             ("refused", m.unknown_chamber.clone())
         }
         Command::Pull(label) => {
-            let inner = &mut *inner;
-            let player = (uuid, name.clone());
+            let player = (uuid, name.to_owned());
             let busy = usize::from(inner.busy);
             // the place in line (a running job counts), and whether it is
             // their own standby or armed pull that was fired
-            let placed = if attach_active(bot, state) {
+            let placed = if attached {
                 Err(Refusal::Busy)
             } else if let Some(held) = held_job(inner, uuid, label.as_deref(), (from, dim)) {
                 match held {
@@ -2959,8 +2943,8 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
             if let Ok((place, false)) = placed {
                 let job = inner.queue.last().cloned();
                 inner.set_pull(uuid, job.as_ref(), "queued");
-                state.hooks.send(Hook::PullQueued {
-                    player: name.clone(),
+                hooks.send(Hook::PullQueued {
+                    player: name.to_owned(),
                     uuid,
                     place,
                     via: if public { "public_chat" } else { "whisper" },
@@ -2988,9 +2972,15 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
         } else {
             request::PRIO_ACK
         };
-        let attached = attach_active(bot, state);
-        tell_prio(bot, &mut inner, attached, (&name, &answer, false), prio);
+        let line = inner.chat.line(name, &answer, false);
+        let tick = inner.tick;
+        let sent = inner.outbox.send_prio(attached, tick, line, prio);
+        if sent.is_none() && inner.outbox.new_dropped() {
+            println!("too many replies waiting to go out: dropped one to {name}");
+        }
+        return sent;
     }
+    None
 }
 
 /// Whether `owner` may save a pearl at `trapdoor` in `dimension`: always

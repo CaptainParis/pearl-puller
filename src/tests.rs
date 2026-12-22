@@ -1448,6 +1448,8 @@ fn the_command_line_takes_one_config_and_one_flag() {
     assert_eq!(parse(&["bot.json", "--check", "other.json"]), None);
     assert_eq!(parse(&["--check", "--login"]), None);
     assert_eq!(parse(&["--chekc"]), None);
+    assert_eq!(parse(&["-h"]), None);
+    assert_eq!(parse(&["-check"]), None);
 }
 
 /// The icon is asked for until the bot's skin is known, then never again;
@@ -1853,6 +1855,21 @@ fn sign_in_failures_are_told_apart() {
         classify("Couldn't refresh access token: Http error: timeout", false),
         Some(Cause::Transient)
     );
+    assert_eq!(
+        classify("Couldn't refresh access token: HTTP 401 Unauthorized", false),
+        Some(Cause::Permanent)
+    );
+    assert_eq!(
+        classify("Couldn't refresh access token: HTTP 404 Not Found", false),
+        Some(Cause::Permanent)
+    );
+    // without refresh prefix, 401/404 aren't classified as sign-in failures
+    assert_eq!(classify("HTTP 401 from proxy", false), None);
+    assert_eq!(classify("HTTP 404", false), None);
+    // summary never echoes raw HTTP bodies
+    assert!(!crate::renew::failure_summary(azalea::auth::AuthFailure::Permanent).contains("token"));
+    assert!(!crate::renew::failure_summary(azalea::auth::AuthFailure::Transient).contains("http"));
+    assert!(crate::renew::failure_summary(azalea::auth::AuthFailure::RateLimited).contains("429"));
     // not about the sign-in: the usual reconnect wait
     assert_eq!(classify("Authenticating took longer than 30s", false), None);
 }
@@ -1901,4 +1918,305 @@ fn token_is_renewed_three_hours_before_it_expires() {
     assert!(!renew_due(now + 3 * 3600 + 1, now));
     assert!(first_check("a@b.c") < CHECK_EVERY);
     assert_ne!(first_check("a@b.c"), first_check("d@e.f"));
+}
+
+#[test]
+fn is_server_line_rejects_spoofed_overlay_and_mid_line_text() {
+    use azalea::{
+        FormattedText,
+        client_chat::ChatPacket,
+        protocol::packets::game::ClientboundSystemChat,
+    };
+    let sys = |s: &str, overlay: bool| {
+        ChatPacket::System(
+            ClientboundSystemChat {
+                content: FormattedText::from(s),
+                overlay,
+            }
+            .into(),
+        )
+    };
+    assert_eq!(
+        is_server_line(&sys("Position in queue: 12", false), "Position in queue: 12"),
+        Some(Some(12))
+    );
+    assert_eq!(
+        is_server_line(
+            &sys("§6§lPosition in queue: 4", false),
+            "§6§lPosition in queue: 4"
+        ),
+        Some(Some(4))
+    );
+    assert_eq!(
+        is_server_line(
+            &sys("Connected to the server", false),
+            "Connected to the server"
+        ),
+        Some(None)
+    );
+    assert_eq!(
+        is_server_line(&sys("Position in queue: 3", true), "Position in queue: 3"),
+        None,
+        "overlay ignored"
+    );
+    assert_eq!(
+        is_server_line(
+            &sys("<Alice> Position in queue: 1", false),
+            "<Alice> Position in queue: 1"
+        ),
+        None,
+        "player prefix ignored"
+    );
+    assert_eq!(
+        is_server_line(
+            &sys("MOTD: Position in queue: 1", false),
+            "MOTD: Position in queue: 1"
+        ),
+        None,
+        "mid-line queue spoof ignored"
+    );
+    assert_eq!(
+        is_server_line(
+            &sys("Notice: Connected to the server soon", false),
+            "Notice: Connected to the server soon"
+        ),
+        None,
+        "mid-line connected spoof ignored"
+    );
+}
+
+#[test]
+fn dispatch_chat_covers_commands_lockout_holds_replies_and_priorities() {
+    let hooks = Webhooks::default();
+    let from = BlockPos::new(0, 64, 0);
+    let dim = Some(registry::DEFAULT_DIMENSION);
+    let alice = Uuid::from_u128(10);
+    let bob = Uuid::from_u128(11);
+    let now = std::time::Instant::now();
+
+    let mut cfg = Config::default();
+    cfg.chat.unknown_label = chat::UnknownLabel::Refuse;
+    let mut inner = Inner::default();
+    inner.base_name = Some("home".to_owned());
+    inner.queue = Queue::new(cfg.queue_cap);
+    inner.replies = Replies::new(Duration::from_secs(60));
+    inner.registry.upsert(chamber_of(alice, 1, None));
+
+    // public chat with 0 pearls is completely silent
+    assert_eq!(
+        dispatch_chat(
+            &mut inner,
+            &cfg,
+            &hooks,
+            false,
+            (bob, "Bob"),
+            Command::Pull(None),
+            true,
+            from,
+            dim,
+            now
+        ),
+        None
+    );
+
+    // public unnamed pull is ignored
+    assert_eq!(
+        dispatch_chat(
+            &mut inner,
+            &cfg,
+            &hooks,
+            false,
+            (alice, "Alice"),
+            Command::Pull(None),
+            true,
+            from,
+            dim,
+            now
+        ),
+        None
+    );
+
+    // public pull with base_name resolves to nearest chamber
+    let sent = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("home".to_owned())),
+        true,
+        from,
+        dim,
+        now,
+    );
+    assert!(sent.is_some());
+    assert_eq!(inner.queue.len(), 1);
+    inner.queue = Queue::new(cfg.queue_cap);
+
+    // PULL_LOCKOUT blocks immediate repeat pull
+    inner.last_done.insert(alice, now);
+    assert_eq!(
+        dispatch_chat(
+            &mut inner,
+            &cfg,
+            &hooks,
+            false,
+            (alice, "Alice"),
+            Command::Pull(None),
+            false,
+            from,
+            dim,
+            now + Duration::from_secs(1)
+        ),
+        None
+    );
+    inner.last_done.clear();
+
+    // Label command names Alice's chamber
+    inner.tick += 200;
+    let labelled = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Label("main".to_owned()),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(120),
+    );
+    assert!(labelled.is_some());
+    assert_eq!(inner.registry.chambers[0].label.as_deref(), Some("main"));
+
+    // UnknownLabel::Refuse refuses unknown label; Nearest queues nearest
+    inner.tick += 200;
+    let refused = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("missing".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(121),
+    );
+    assert!(refused.is_some());
+    assert!(inner.queue.is_empty());
+
+    let mut cfg_nearest = Config::default();
+    cfg_nearest.chat.unknown_label = chat::UnknownLabel::Nearest;
+    inner.tick += 200;
+    let queued = dispatch_chat(
+        &mut inner,
+        &cfg_nearest,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("missing".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(122),
+    );
+    assert!(queued.is_some());
+    assert_eq!(inner.queue.len(), 1);
+
+    // Attached pilot causes refusal (Busy)
+    inner.queue = Queue::new(cfg.queue_cap);
+    inner.replies = Replies::new(Duration::from_secs(0));
+    let busy = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        true,
+        (alice, "Alice"),
+        Command::Pull(None),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(200),
+    );
+    // Outbox holds replies while attached instead of sending immediately
+    assert!(busy.is_none());
+    assert!(inner.outbox.release(false, inner.tick + 100).is_some());
+
+    // Standby hold fires when player sends matching pull
+    inner.tick += 200;
+    let hold = Hold::new(now, Duration::from_secs(600), true);
+    let job = request_pull(
+        &inner.registry,
+        &mut inner.queue,
+        (alice, "Alice".to_owned()),
+        (Some("main"), chat::UnknownLabel::Refuse),
+        (from, dim),
+        Some(hold.clone()),
+        false,
+    );
+    assert!(job.is_ok());
+    let fired = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("main".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(201),
+    );
+    assert!(fired.is_some());
+    assert!(hold.get().fire, "standby hold fired");
+
+    // Outbox priority: refusal (PRIO_OUTCOME) still queues even when acks fill low-prio slots
+    inner.queue = Queue::new(cfg.queue_cap);
+    inner.replies = Replies::new(Duration::from_secs(60));
+    inner.tick += 200;
+    let r1 = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("missing".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(300),
+    );
+    assert!(r1.is_some());
+    // Immediate repeat refusal is suppressed by Replies cooldown
+    let r2 = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Pull(Some("missing".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(301),
+    );
+    assert!(r2.is_none());
+
+    // Forget removes chamber
+    inner.tick += 200;
+    let forgot = dispatch_chat(
+        &mut inner,
+        &cfg,
+        &hooks,
+        false,
+        (alice, "Alice"),
+        Command::Forget(Some("main".to_owned())),
+        false,
+        from,
+        dim,
+        now + Duration::from_secs(400),
+    );
+    assert!(forgot.is_some());
+    assert!(inner.registry.chambers.is_empty());
 }

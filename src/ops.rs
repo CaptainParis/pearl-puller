@@ -512,7 +512,7 @@ pub fn reconnect(
         if !who.owner {
             return err("the bot is offline: only an owner may rejoin it");
         }
-        if !crate::resume_reconnect(bot) {
+        if !crate::life::resume_reconnect(bot, state.cfg().auto_reconnect.base()) {
             return err("the bot isn't offline");
         }
         inner.autolog.pending = None;

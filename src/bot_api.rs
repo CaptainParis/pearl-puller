@@ -403,8 +403,9 @@ impl api::Backend for BotApi {
     }
 
     fn connect(&self) -> bool {
+        let base = self.state.cfg().auto_reconnect.base();
         let mut inner = self.state.inner.lock();
-        if inner.online_since.is_some() || !crate::resume_reconnect(&self.bot) {
+        if inner.online_since.is_some() || !crate::life::resume_reconnect(&self.bot, base) {
             return false;
         }
         // a stop that was to last (autolog "never") is over
@@ -418,7 +419,7 @@ impl api::Backend for BotApi {
         let mut inner = self.state.inner.lock();
         if inner.online_since.is_none() {
             // offline, waiting to rejoin: stay off until /connect
-            let parked = crate::park_reconnect(&self.bot);
+            let parked = crate::life::cancel_pending_reconnect(&self.bot);
             if parked {
                 println!("rejoin cancelled (asked through the API): staying offline");
             }

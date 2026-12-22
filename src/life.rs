@@ -13,6 +13,176 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Inner, State, attach_active, webhook::Event as Hook};
 
+/// The wait before the first reconnect (`auto_reconnect.delay_s`), doubled
+/// for each quick disconnect in a row up to [`RECONNECT_MAX`].
+#[cfg(test)]
+pub(crate) const RECONNECT_BASE: Duration = Duration::from_secs(5);
+pub(crate) const RECONNECT_MAX: Duration = Duration::from_secs(600);
+/// A session this long was a real one: the next wait starts over.
+pub(crate) const STABLE_SESSION: Duration = Duration::from_secs(300);
+
+/// How long to wait before rejoining: short at first, longer while the
+/// server keeps dropping us (a ban, a full queue, a restart loop).
+#[derive(Default)]
+pub(crate) struct Backoff {
+    /// Disconnects in a row after a session shorter than [`STABLE_SESSION`]
+    /// (or no session at all).
+    quick: u32,
+    logged_in: Option<Instant>,
+}
+
+impl Backoff {
+    pub(crate) fn logged_in(&mut self, now: Instant) {
+        self.logged_in = Some(now);
+    }
+
+    /// An auto disconnect or manual reconnect set the wait: nothing counts as
+    /// a quick disconnect.
+    pub(crate) fn reset(&mut self) {
+        self.quick = 0;
+        self.logged_in = None;
+    }
+
+    /// `base` is the first wait. `None` once `max_attempts` (0 is no limit)
+    /// quick disconnects came in a row: the bot gives up.
+    pub(crate) fn down(
+        &mut self,
+        now: Instant,
+        base: Duration,
+        max_attempts: u32,
+    ) -> Option<Duration> {
+        let stable = self
+            .logged_in
+            .take()
+            .is_some_and(|t| now.saturating_duration_since(t) >= STABLE_SESSION);
+        self.quick = if stable {
+            1
+        } else {
+            self.quick.saturating_add(1)
+        };
+        if max_attempts > 0 && self.quick > max_attempts {
+            return None;
+        }
+        let shift = (self.quick - 1).min(16);
+        Some((base * 2u32.pow(shift)).min(RECONNECT_MAX.max(base)))
+    }
+}
+
+/// Make azalea's rejoin wait `delay` instead of its fixed one. Two places
+/// are set, because this runs on the disconnect event, which may come
+/// before azalea has set the rejoin up or after: the delay azalea reads
+/// when it sets a rejoin up (app-wide, and this app runs one bot), and the
+/// rejoin that is already pending (or inserting one if previously parked).
+pub(crate) fn set_reconnect_delay(bot: &Client, delay: Duration) {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    let mut was_parked = false;
+    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
+        was_parked = wait.delay == Duration::MAX;
+        wait.delay = delay;
+    }
+    let after = InternalReconnectAfter {
+        instant: Instant::now() + delay,
+    };
+    let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else {
+        return;
+    };
+    if let Some(mut existing) = entity.get_mut::<InternalReconnectAfter>() {
+        *existing = after;
+    } else if was_parked {
+        entity.insert(after);
+    }
+}
+
+/// Restore azalea's default rejoin delay after a successful login.
+pub(crate) fn restore_reconnect_delay(bot: &Client, base: Duration) {
+    use azalea::auto_reconnect::AutoReconnectDelay;
+    let mut ecs = bot.ecs.write();
+    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
+        wait.delay = base;
+    }
+}
+
+/// No rejoin at all: the pending one is dropped and a later one is never
+/// set up. Only `/connect` or a restart connects again.
+pub(crate) fn park_reconnect(bot: &Client) {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
+        // azalea reads the largest delay as "never"
+        wait.delay = Duration::MAX;
+    }
+    if let Ok(mut entity) = ecs.get_entity_mut(bot.entity) {
+        let _ = entity.take::<InternalReconnectAfter>();
+    }
+}
+
+/// Cancel a pending rejoin without clobbering `AutoReconnectDelay` if no
+/// rejoin was waiting. Returns `true` iff a pending rejoin was cancelled.
+pub(crate) fn cancel_pending_reconnect(bot: &Client) -> bool {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    let cancelled = ecs
+        .get_entity_mut(bot.entity)
+        .ok()
+        .and_then(|mut entity| entity.take::<InternalReconnectAfter>())
+        .is_some();
+    if cancelled
+        && let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>()
+    {
+        wait.delay = Duration::MAX;
+    }
+    cancelled
+}
+
+/// The bot stays offline: told in the log and to the webhooks, since nobody
+/// may be looking. `/pp reconnect` (an owner) or the API's /connect rejoins.
+pub(crate) fn gave_up(state: &State, name: String, attempts: u32) {
+    eprintln!(
+        "ERROR: giving up after {attempts} rejoin attempts (auto_reconnect.max_attempts): \
+         staying offline until /pp reconnect, /connect or a restart"
+    );
+    state.hooks.send(Hook::Disconnected {
+        bot: name,
+        reason: Some(format!(
+            "gave up rejoining after {attempts} attempts: the bot stays offline"
+        )),
+    });
+}
+
+/// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting
+/// or parked (the bot is online or joining).
+pub(crate) fn resume_reconnect(bot: &Client, base: Duration) -> bool {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let mut ecs = bot.ecs.write();
+    let parked = match ecs.get_resource_mut::<AutoReconnectDelay>() {
+        Some(mut wait) if wait.delay == Duration::MAX => {
+            wait.delay = base;
+            true
+        }
+        _ => false,
+    };
+    let after = InternalReconnectAfter {
+        instant: Instant::now(),
+    };
+    let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else {
+        return false;
+    };
+    if let Some(mut waiting) = entity.get_mut::<InternalReconnectAfter>() {
+        // one that is due already was asked for: azalea joins at its next update
+        if waiting.instant <= after.instant {
+            return false;
+        }
+        *waiting = after;
+        true
+    } else if parked {
+        entity.insert(after);
+        true
+    } else {
+        false
+    }
+}
+
 /// The longest respawn wait, in milliseconds.
 const MAX_RESPAWN_MS: u64 = 60_000;
 /// The longest first rejoin wait, in seconds.
@@ -241,5 +411,27 @@ mod tests {
             assert!(c.check().is_err(), "{bad}");
         }
         assert!(serde_json::from_str::<AutoReconnect>(r#"{"delay": 3}"#).is_err());
+    }
+
+    #[test]
+    fn death_resets_cleanly_and_handles_default() {
+        let (mut d, cfg, t0) = (Death::default(), AutoRespawn::default(), Instant::now());
+        assert!(d.step(&cfg, true, false, t0).died);
+        d = Death::default();
+        assert!(d.step(&cfg, true, false, t0 + secs(1)).died);
+        // out-of-order clock doesn't panic
+        assert!(!d.step(&cfg, true, false, t0).died);
+    }
+
+    #[test]
+    fn backoff_resets_and_handles_saturating_clock() {
+        let t0 = Instant::now();
+        let mut b = Backoff::default();
+        assert_eq!(b.down(t0, secs(5), 0), Some(secs(5)));
+        b.logged_in(t0 + secs(10));
+        // clock behind logged_in uses saturating_duration_since
+        assert_eq!(b.down(t0, secs(5), 0), Some(secs(10)));
+        b.reset();
+        assert_eq!(b.down(t0, secs(5), 0), Some(secs(5)));
     }
 }

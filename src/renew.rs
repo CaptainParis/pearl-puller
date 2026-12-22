@@ -52,11 +52,26 @@ pub fn classify(error: &str, rate_limited: bool) -> Option<Cause> {
     if !refresh {
         return None;
     }
-    let permanent = ["sign-in is needed", "invalid_grant", "don't own the game"];
+    let permanent = [
+        "sign-in is needed",
+        "invalid_grant",
+        "don't own the game",
+        "401",
+        "404",
+    ];
     if permanent.iter().any(|p| error.contains(p)) {
         Some(Cause::Permanent)
     } else {
         Some(Cause::Transient)
+    }
+}
+
+/// Short log summary for an `AuthError` failure without raw HTTP bodies.
+pub fn failure_summary(f: azalea::auth::AuthFailure) -> &'static str {
+    match f {
+        azalea::auth::AuthFailure::RateLimited => "HTTP 429 rate limited",
+        azalea::auth::AuthFailure::Transient => "network or server error",
+        azalea::auth::AuthFailure::Permanent => "sign-in rejected",
     }
 }
 
@@ -209,18 +224,19 @@ pub fn start(bot: &Client, state: &State) {
                             };
                             let next = next_wait(cause, wait);
                             wait = Some(next);
+                            sleep = sleep.max(next);
                             eprintln!(
-                                "can't renew the sign-in of {} ({e}): staying online, \
+                                "can't renew the sign-in of {} ({}): staying online, \
                                  trying again in {} min{}",
                                 account_label(&state.cfg()),
-                                next.as_secs() / 60,
+                                failure_summary(e.failure()),
+                                sleep.as_secs().div_ceil(60),
                                 if cause == Cause::Permanent {
                                     "; sign in again with --login"
                                 } else {
                                     ""
                                 }
                             );
-                            sleep = sleep.max(next);
                         }
                     }
                 }
