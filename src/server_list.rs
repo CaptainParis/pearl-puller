@@ -191,12 +191,12 @@ impl Session {
             while q.samples.len() > MAX_SAMPLES
                 || q.samples
                     .front()
-                    .is_some_and(|&(t, _)| now.duration_since(t) > ETA_WINDOW)
+                    .is_some_and(|&(t, _)| now.saturating_duration_since(t) > ETA_WINDOW)
             {
                 q.samples.pop_front();
             }
         } else if text.contains("Connected to the server") {
-            self.queue = None;
+            self.leave_queue();
             self.grace_until = None;
         }
     }
@@ -223,26 +223,19 @@ impl Session {
         self.tab_queue = false;
     }
 
-    pub fn phase(&mut self, now: Instant) -> Phase {
+    pub fn phase(&self, now: Instant) -> Phase {
         let Some(connected) = self.connected_at else {
             return Phase::Offline;
         };
-        let online = now.duration_since(connected);
-        if self
-            .queue
-            .as_ref()
-            .is_some_and(|q| now.duration_since(q.last_update) > QUEUE_STALE)
-        {
-            self.queue = None;
-        }
+        let online = now.saturating_duration_since(connected);
         match &self.queue {
-            Some(q) => Phase::Queue {
+            Some(q) if now.saturating_duration_since(q.last_update) <= QUEUE_STALE => Phase::Queue {
                 position: q.position,
                 eta: q.eta(),
-                queued: now.duration_since(q.since),
+                queued: now.saturating_duration_since(q.since),
                 online,
             },
-            None => Phase::Game { online },
+            _ => Phase::Game { online },
         }
     }
 }
@@ -252,7 +245,7 @@ impl Queue {
     fn eta(&self) -> Option<Duration> {
         let &(t0, p0) = self.samples.front()?;
         let &(t1, p1) = self.samples.back()?;
-        let secs = t1.duration_since(t0).as_secs_f64();
+        let secs = t1.saturating_duration_since(t0).as_secs_f64();
         if p1 >= p0 || secs < 30.0 {
             return None;
         }
@@ -271,29 +264,37 @@ pub fn queue_position(text: &str) -> Option<u32> {
     /// The most characters, formatting codes aside, between the words and
     /// the number (`: `, ` is `).
     const MAX_BETWEEN: usize = 8;
-    let found = text
-        .as_bytes()
-        .windows(KEY.len())
-        .position(|w| matches!(w.first(), Some(b'p' | b'P')) && w.eq_ignore_ascii_case(KEY))?;
-    // the key is ASCII, so its end is a character boundary
-    let mut rest = text.get(found + KEY.len()..)?.chars();
-    let mut between = 0;
-    let first = loop {
-        match rest.next()? {
-            // a formatting code is the sign and the one character after it
-            '§' => {
-                rest.next();
+    let mut offset = 0;
+    while let Some(rel) = text.as_bytes().get(offset..)?.windows(KEY.len()).position(|w| {
+        matches!(w.first(), Some(b'p' | b'P')) && w.eq_ignore_ascii_case(KEY)
+    }) {
+        let start = offset + rel + KEY.len();
+        offset = start;
+        // the key is ASCII, so its end is a character boundary
+        let mut rest = text.get(start..)?.chars();
+        let mut between = 0;
+        let first = loop {
+            match rest.next() {
+                None => return None,
+                // a formatting code is the sign and the one character after it
+                Some('§') => {
+                    rest.next();
+                }
+                Some(c) if c.is_ascii_digit() => break Some(c),
+                Some(_) if between == MAX_BETWEEN => break None,
+                Some(_) => between += 1,
             }
-            c if c.is_ascii_digit() => break c,
-            _ if between == MAX_BETWEEN => return None,
-            _ => between += 1,
+        };
+        let Some(first) = first else {
+            continue;
+        };
+        let mut position = first.to_digit(10)?;
+        for digit in rest.map_while(|c| c.to_digit(10)) {
+            position = position.checked_mul(10)?.checked_add(digit)?;
         }
-    };
-    let mut position = first.to_digit(10)?;
-    for digit in rest.map_while(|c| c.to_digit(10)) {
-        position = position.checked_mul(10)?.checked_add(digit)?;
+        return Some(position);
     }
-    Some(position)
+    None
 }
 
 /// `3d 4h`, `1h 2m`, `5m 6s`, `7s`.
@@ -399,7 +400,12 @@ async fn fetch(url: &str) -> Result<Vec<u8>, String> {
 
 /// RGBA pixels of a PNG, with its width and height.
 fn decode(png_bytes: &[u8]) -> Result<(Vec<Rgba>, u32, u32), String> {
-    let mut d = png::Decoder::new(Cursor::new(png_bytes));
+    let mut d = png::Decoder::new_with_limits(
+        Cursor::new(png_bytes),
+        png::Limits {
+            bytes: 8 * 1024 * 1024,
+        },
+    );
     d.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = d.read_info().map_err(|e| e.to_string())?;
     let (w, h) = (reader.info().width, reader.info().height);
@@ -408,14 +414,12 @@ fn decode(png_bytes: &[u8]) -> Result<(Vec<Rgba>, u32, u32), String> {
     }
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    if info.width != w || info.height != h {
+        return Err("animated/subframe PNG not supported".to_owned());
+    }
     let buf = &buf[..info.buffer_size()];
-    let px = match info.color_type {
-        png::ColorType::Rgba => buf
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| [p[0], p[1], p[2], p[3]])
-            .collect(),
+    let px: Vec<Rgba> = match info.color_type {
+        png::ColorType::Rgba => buf.as_chunks::<4>().0.to_vec(),
         png::ColorType::Rgb => buf
             .as_chunks::<3>()
             .0
@@ -431,6 +435,9 @@ fn decode(png_bytes: &[u8]) -> Result<(Vec<Rgba>, u32, u32), String> {
         png::ColorType::Grayscale => buf.iter().map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return Err("unexpected indexed image".to_owned()),
     };
+    if px.len() != (w as usize).saturating_mul(h as usize) {
+        return Err("image pixel count mismatch".to_owned());
+    }
     Ok((px, w, h))
 }
 
@@ -508,7 +515,15 @@ fn data_url(png_bytes: &[u8]) -> String {
 
 /// The icon from a 64x64 PNG file, as a `data:` URL.
 pub fn icon_from_file(path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("can't read {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SKIN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("can't read {path}: {e}"))?;
+    if bytes.len() > MAX_SKIN {
+        return Err(format!("{path} is too big (at most {MAX_SKIN} bytes)"));
+    }
     let (_, w, h) = decode(&bytes).map_err(|e| format!("{path} isn't a PNG: {e}"))?;
     if (w, h) != (64, 64) {
         return Err(format!("{path} is {w}x{h}, the server list needs 64x64"));
@@ -592,7 +607,10 @@ mod tests {
         s.logged_in(t);
         s.on_text("Position in queue: 1", t);
         let later = t + QUEUE_STALE * 10;
+        assert!(matches!(s.phase(later), Phase::Game { .. }));
         assert!(!s.in_game(later), "waiting at the front for minutes");
+        s.on_text("Position in queue: 1", later + Duration::from_secs(5));
+        assert!(matches!(s.phase(later + Duration::from_secs(5)), Phase::Queue { queued, .. } if queued >= QUEUE_STALE * 10));
         s.on_text("Connected to the server.", later);
         assert!(s.in_game(later));
     }
@@ -768,5 +786,46 @@ mod tests {
         let evil = base64::engine::general_purpose::STANDARD
             .encode(r#"{"textures":{"SKIN":{"url":"http://example.com/x"}}}"#);
         assert_eq!(skin_url(&evil), None);
+    }
+
+    #[test]
+    fn queue_position_handles_earlier_mention_and_out_of_order_instants() {
+        assert_eq!(
+            queue_position("Your position in queue is below\nPosition in queue: 42"),
+            Some(42)
+        );
+        let mut s = Session::default();
+        let t = Instant::now();
+        let later = t + Duration::from_secs(10);
+        s.logged_in(later);
+        let _ = s.phase(t);
+        s.on_text_with("Position in queue: 5", t, Some(5));
+    }
+
+    #[test]
+    fn oversized_icon_file_is_rejected() {
+        let path = std::env::temp_dir().join(format!("pp_big_icon_{}.png", std::process::id()));
+        std::fs::write(&path, vec![0u8; MAX_SKIN + 10]).unwrap();
+        assert!(icon_from_file(path.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn apng_subframe_mismatch_is_rejected_without_panic() {
+        let mut skin = vec![[0u8; 4]; 64 * 64];
+        skin[0] = [255, 0, 0, 255];
+        let mut bytes = Vec::new();
+        let mut e = png::Encoder::new(&mut bytes, 64, 64);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_animated(2, 0).unwrap();
+        let mut w = e.write_header().unwrap();
+        w.set_frame_dimension(1, 1).unwrap();
+        w.write_image_data(&[255, 0, 0, 255]).unwrap();
+        w.set_frame_dimension(64, 64).unwrap();
+        w.write_image_data(&skin.concat()).unwrap();
+        drop(w);
+        assert!(decode(&bytes).is_err());
+        assert!(face_from_skin(&bytes).is_none());
     }
 }

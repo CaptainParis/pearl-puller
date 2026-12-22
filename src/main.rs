@@ -422,6 +422,7 @@ struct Inner {
     /// Since when the bot has been in the game without a break (for the
     /// queue texts, see [`packets::texts_quiet`]).
     game_since: Option<std::time::Instant>,
+    world_gen: u64,
     /// The last chat lines (line number, unix time, text), for the admin
     /// console.
     chat_log: std::collections::VecDeque<(u64, u64, String)>,
@@ -1167,6 +1168,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.online_since = Some(unix_now());
             inner.session.logged_in(now);
             inner.game_since = None;
+            inner.world_gen = state.texts.world_gen();
             state.texts.set_quiet(false);
             // players the packets showed before this event are listed
             inner.reseed = true;
@@ -1217,6 +1219,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.connect_tasks = false;
                 inner.session.disconnected();
                 inner.game_since = None;
+                inner.world_gen = state.texts.world_gen();
                 state.texts.set_quiet(false);
                 // the weather and a pop are the old session's
                 inner.autolog.new_world();
@@ -1543,6 +1546,7 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
         inner.forget_players();
         inner.session.leave_queue();
         inner.game_since = None;
+        inner.world_gen = state.texts.world_gen();
         state.texts.set_quiet(false);
         state.players.set_live(false);
         inner.world_since = tick;
@@ -1786,12 +1790,15 @@ fn watch_tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>) {
     } else {
         inner.game_since = None;
     }
-    state.texts.set_quiet(packets::texts_quiet(
-        inner.game_since,
-        now,
-        cfg.reads_queue_in_game(),
-        inner.session.had_queue(),
-    ));
+    state.texts.set_quiet_if(
+        packets::texts_quiet(
+            inner.game_since,
+            now,
+            cfg.reads_queue_in_game(),
+            inner.session.had_queue(),
+        ),
+        inner.world_gen,
+    );
     let (queue, online) = match phase {
         server_list::Phase::Queue { position, .. } => (Some(position), None),
         server_list::Phase::Game { online } => (None, Some(online)),

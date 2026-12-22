@@ -8,7 +8,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 // `#[derive(Resource)]` writes its paths as `bevy_ecs::…`
@@ -29,39 +29,68 @@ use azalea::{
 };
 use tokio::sync::mpsc;
 
+/// Atomic gate combining `live` (bit 0) and `pending_adds` (upper 63 bits) in
+/// one `AtomicU64` so `has_any()` is a single race-free `Acquire` load.
+#[derive(Clone, Default)]
+struct LiveGate(Arc<AtomicU64>);
+
+impl LiveGate {
+    fn has_any(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    fn set_live(&self, live: bool) {
+        let _ = self.0.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some((v & !1) | u64::from(live))
+        });
+    }
+
+    fn begin_add(&self) {
+        self.0.fetch_add(2, Ordering::Release);
+    }
+
+    fn finish_add(&self, live: bool) {
+        let _ = self.0.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some((v.saturating_sub(2) & !1) | u64::from(live))
+        });
+    }
+
+    fn drop_add(&self) {
+        let _ = self.0.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(2))
+        });
+    }
+}
+
 /// Race-free atomic gate for whether the bot is tracking live pearls or has
 /// forwarded `AddEntity(EnderPearl)` packets not yet processed on the task side.
 #[derive(Clone, Default)]
-pub struct PearlFilter {
-    live: Arc<AtomicBool>,
-    pending_adds: Arc<AtomicU64>,
-}
+pub struct PearlFilter(LiveGate);
 
 impl PearlFilter {
     /// Whether any tracked pearl is live or an add packet is still in flight.
     pub fn has_any(&self) -> bool {
-        self.live.load(Ordering::SeqCst) || self.pending_adds.load(Ordering::SeqCst) > 0
+        self.0.has_any()
     }
 
     pub(crate) fn begin_add(&self) {
-        self.pending_adds.fetch_add(1, Ordering::SeqCst);
+        self.0.begin_add();
     }
 
     /// Record whether `tracker` currently holds any live pearls.
     pub fn set_live(&self, live: bool) {
-        self.live.store(live, Ordering::SeqCst);
+        self.0.set_live(live);
     }
 
     /// Update `live` after processing a forwarded `AddEntity(EnderPearl)` and
     /// release its in-flight token so `RemoveEntities` cannot fall through a gap.
     pub fn finish_add(&self, live: bool) {
-        self.live.store(live, Ordering::SeqCst);
-        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+        self.0.finish_add(live);
     }
 
     /// A forwarded add was dropped before it was handled.
     pub(crate) fn drop_add(&self) {
-        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+        self.0.drop_add();
     }
 }
 
@@ -70,41 +99,39 @@ impl PearlFilter {
 #[derive(Clone, Default)]
 pub struct PlayerFilter {
     enabled: Arc<AtomicBool>,
-    live: Arc<AtomicBool>,
-    pending_adds: Arc<AtomicU64>,
+    gate: LiveGate,
 }
 
 impl PlayerFilter {
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        self.enabled.load(Ordering::Relaxed)
     }
 
     pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::SeqCst);
+        self.enabled.store(on, Ordering::Relaxed);
     }
 
     /// Whether a tracked player or an in-flight add may be removed.
     pub fn has_any(&self) -> bool {
-        self.live.load(Ordering::SeqCst) || self.pending_adds.load(Ordering::SeqCst) > 0
+        self.gate.has_any()
     }
 
     pub fn set_live(&self, live: bool) {
-        self.live.store(live, Ordering::SeqCst);
+        self.gate.set_live(live);
     }
 
     pub(crate) fn begin_add(&self) {
-        self.pending_adds.fetch_add(1, Ordering::SeqCst);
+        self.gate.begin_add();
     }
 
     /// After a forwarded player add was handled.
     pub fn finish_add(&self, live: bool) {
-        self.live.store(live, Ordering::SeqCst);
-        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+        self.gate.finish_add(live);
     }
 
     /// A forwarded add was dropped before it was handled.
     pub(crate) fn drop_add(&self) {
-        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+        self.gate.drop_add();
     }
 }
 
@@ -165,33 +192,69 @@ pub struct EventFilter {
 
 impl EventFilter {
     pub fn set(&self, pops: bool) {
-        self.pops.store(pops, Ordering::SeqCst);
+        self.pops.store(pops, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub fn get(&self) -> bool {
-        self.pops.load(Ordering::SeqCst)
+        self.pops.load(Ordering::Relaxed)
     }
 }
 
 /// Whether the server's queue texts are read (the tab list header and the
 /// action bar): set by the config, so a switch applies at once.
+/// Bit 0 = enabled, bit 1 = quiet. `world_gen` prevents a stale `watch_tick`
+/// from re-quieting a new world before `on_packet` handles `Login`/`Respawn`.
 #[derive(Clone, Default)]
-pub struct TextFilter(Arc<AtomicBool>, Arc<AtomicBool>);
+pub struct TextFilter {
+    flags: Arc<AtomicU8>,
+    world_gen: Arc<AtomicU64>,
+}
 
 impl TextFilter {
+    const ENABLED: u8 = 1;
+    const QUIET: u8 = 2;
+
     pub fn set(&self, on: bool) {
-        self.0.store(on, Ordering::SeqCst);
+        if on {
+            self.flags.fetch_or(Self::ENABLED, Ordering::Relaxed);
+        } else {
+            self.flags.fetch_and(!Self::ENABLED, Ordering::Relaxed);
+        }
     }
 
     /// Hold the texts back though they are wanted: the bot is in the game
     /// for good and nothing reads a queue any more (see [`texts_quiet`]).
     pub fn set_quiet(&self, quiet: bool) {
-        self.1.store(quiet, Ordering::SeqCst);
+        if quiet {
+            self.flags.fetch_or(Self::QUIET, Ordering::Release);
+        } else {
+            self.flags.fetch_and(!Self::QUIET, Ordering::Release);
+        }
+    }
+
+    /// Only apply `quiet` if no `Login`/`Respawn` bumped `world_gen` since `gen`.
+    pub fn set_quiet_if(&self, quiet: bool, expected_gen: u64) {
+        if !quiet || self.world_gen() == expected_gen {
+            self.set_quiet(quiet);
+            if quiet && self.world_gen() != expected_gen {
+                self.set_quiet(false);
+            }
+        }
+    }
+
+    pub fn world_gen(&self) -> u64 {
+        self.world_gen.load(Ordering::Acquire)
+    }
+
+    fn bump_world(&self) {
+        self.world_gen.fetch_add(1, Ordering::Release);
+        self.set_quiet(false);
     }
 
     pub fn get(&self) -> bool {
-        self.0.load(Ordering::SeqCst) && !self.1.load(Ordering::SeqCst)
+        let f = self.flags.load(Ordering::Acquire);
+        (f & Self::ENABLED) != 0 && (f & Self::QUIET) == 0
     }
 }
 
@@ -375,11 +438,11 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
     let watching = tap.watching.load(Ordering::Acquire);
     let mut want = Want {
         watching,
-        pearls: watching || tap.pearls.has_any(),
+        pearls: tap.pearls.has_any(),
         texts: tap.texts.get(),
         players: tap.players.enabled(),
         players_live: tap.players.has_any(),
-        pops: tap.events.pops.load(Ordering::SeqCst),
+        pops: tap.events.pops.load(Ordering::Relaxed),
     };
     for event in packets.read() {
         // a new world may be a queue lobby: its first texts are wanted, so
@@ -388,30 +451,28 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
             &*event.packet,
             ClientboundGamePacket::Login(_) | ClientboundGamePacket::Respawn(_)
         ) {
-            tap.texts.set_quiet(false);
+            tap.texts.bump_world();
             want.texts = tap.texts.get();
         }
         if relevant(&event.packet, want) {
-            if let ClientboundGamePacket::AddEntity(p) = &*event.packet {
-                match p.entity_type {
-                    EntityKind::EnderPearl => {
-                        tap.pearls.begin_add();
-                        want.pearls = true;
-                    }
-                    EntityKind::Player => {
-                        tap.players.begin_add();
-                        want.players_live = true;
-                    }
-                    _ => {}
+            let added = match &*event.packet {
+                ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::EnderPearl => {
+                    tap.pearls.begin_add();
+                    want.pearls = true;
+                    Some(EntityKind::EnderPearl)
                 }
-            }
+                ClientboundGamePacket::AddEntity(p) if p.entity_type == EntityKind::Player => {
+                    tap.players.begin_add();
+                    want.players_live = true;
+                    Some(EntityKind::Player)
+                }
+                _ => None,
+            };
             // the receiver is gone only when the program ends
-            if !tap.forward(event.packet.clone())
-                && let ClientboundGamePacket::AddEntity(p) = &*event.packet
-            {
-                match p.entity_type {
-                    EntityKind::EnderPearl => tap.pearls.drop_add(),
-                    EntityKind::Player => tap.players.drop_add(),
+            if !tap.forward(event.packet.clone()) {
+                match added {
+                    Some(EntityKind::EnderPearl) => tap.pearls.drop_add(),
+                    Some(EntityKind::Player) => tap.players.drop_add(),
                     _ => {}
                 }
             }
@@ -810,5 +871,37 @@ mod tests {
         assert!(clock.idle_at(later) < std::time::Duration::from_secs(1));
         // a touch in the future of `now` is no silence at all
         assert_eq!(clock.idle_at(t0), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn live_gate_tracks_pending_adds_and_drops_atomically() {
+        let pearls = PearlFilter::default();
+        assert!(!pearls.has_any());
+        pearls.begin_add();
+        assert!(pearls.has_any());
+        pearls.finish_add(true);
+        assert!(pearls.has_any());
+        pearls.set_live(false);
+        assert!(!pearls.has_any());
+        pearls.begin_add();
+        pearls.drop_add();
+        assert!(!pearls.has_any());
+        // extra drop_add never underflows
+        pearls.drop_add();
+        assert!(!pearls.has_any());
+    }
+
+    #[test]
+    fn text_filter_world_gen_guards_stale_quiet() {
+        let texts = TextFilter::default();
+        texts.set(true);
+        let gen0 = texts.world_gen();
+        texts.bump_world();
+        assert!(texts.get());
+        texts.set_quiet_if(true, gen0);
+        assert!(texts.get(), "stale gen must not quiet new world");
+        let gen1 = texts.world_gen();
+        texts.set_quiet_if(true, gen1);
+        assert!(!texts.get());
     }
 }

@@ -110,7 +110,7 @@ impl Default for ActionLimiter {
 }
 
 /// An item id as stored: lowercase, without `minecraft:`.
-pub fn item_id(text: &str) -> String {
+fn item_id(text: &str) -> String {
     let t = text.trim().to_ascii_lowercase();
     t.strip_prefix("minecraft:").unwrap_or(&t).to_owned()
 }
@@ -258,7 +258,7 @@ impl CoordObfConfig {
 
 /// A random offset far from spawn: each axis a multiple of 16 between 1 and
 /// 3.5 million blocks out, either way (the library caps offsets near there).
-pub fn random_offsets(mut pick: impl FnMut(std::ops::RangeInclusive<i32>) -> i32) -> (i32, i32) {
+fn random_offsets(mut pick: impl FnMut(std::ops::RangeInclusive<i32>) -> i32) -> (i32, i32) {
     let mut axis = || {
         let chunks = pick(RANDOM_CHUNKS);
         let sign = if pick(0..=1) == 0 { -1 } else { 1 };
@@ -272,8 +272,13 @@ pub fn random_offsets(mut pick: impl FnMut(std::ops::RangeInclusive<i32>) -> i32
 pub struct Guests {
     /// Owners that have a policy of their own for the limiter.
     limit_owners: HashSet<Uuid>,
-    /// Clients that have their own obfuscation policy.
+    /// Last bot home sent to the action limiter.
+    last_home: Option<(f64, f64)>,
+    /// Current owners for obfuscation comparison.
     obf_owners: HashSet<Uuid>,
+    /// Every client ever given a per-client obfuscation policy (never dropped,
+    /// so former owners never get stuck on stale offsets or `Off`).
+    obf_clients: HashSet<Uuid>,
     /// The spectators last seen, for the join and leave events.
     seen: HashMap<Uuid, String>,
     /// A spectator waiting to take control once the pilot has gone.
@@ -313,16 +318,29 @@ pub fn sync(state: &State, inner: &mut Inner, old: Option<&Config>, live: &Confi
     let Some(handle) = &state.attach else {
         return;
     };
-    sync_allow(state, inner, live);
+    if old.is_none_or(|o| o.spectators.enabled != live.spectators.enabled) {
+        sync_allow(state, inner, live);
+        if !live.spectators.enabled {
+            inner.guests.swap = None;
+        }
+    }
     let owners: HashSet<Uuid> = crate::owner::owners(&inner.station, live, &inner.attach_allow)
         .into_iter()
         .collect();
-    handle.set_limits(None, live.action_limiter.limits(bot_home(inner)));
-    for owner in &owners {
-        handle.set_limits(Some(*owner), Limits::unrestricted());
-    }
-    for gone in inner.guests.limit_owners.difference(&owners) {
-        handle.clear_limits(*gone);
+    let home = bot_home(inner);
+    if old.is_none_or(|o| o.action_limiter != live.action_limiter)
+        || inner.guests.limit_owners != owners
+        || inner.guests.last_home != home
+    {
+        handle.set_limits(None, live.action_limiter.limits(home));
+        for owner in &owners {
+            handle.set_limits(Some(*owner), Limits::unrestricted());
+        }
+        for gone in inner.guests.limit_owners.difference(&owners) {
+            handle.clear_limits(*gone);
+        }
+        inner.guests.limit_owners.clone_from(&owners);
+        inner.guests.last_home = home;
     }
     let obf = live.coord_obf.mode();
     let obf_changed = old.is_none_or(|o| o.coord_obf != live.coord_obf);
@@ -333,7 +351,10 @@ pub fn sync(state: &State, inner: &mut Inner, old: Option<&Config>, live: &Confi
     };
     if obf_changed || inner.guests.obf_owners != owners {
         handle.set_coord_obfuscation_experimental(None, obf);
-        for uuid in owners.union(&inner.guests.obf_owners) {
+        if owners_obf != obf {
+            inner.guests.obf_clients.extend(&owners);
+        }
+        for uuid in &inner.guests.obf_clients {
             let mode = if owners.contains(uuid) {
                 owners_obf
             } else {
@@ -341,9 +362,8 @@ pub fn sync(state: &State, inner: &mut Inner, old: Option<&Config>, live: &Confi
             };
             handle.set_coord_obfuscation_experimental(Some(*uuid), mode);
         }
-        inner.guests.obf_owners.clone_from(&owners);
+        inner.guests.obf_owners = owners;
     }
-    inner.guests.limit_owners = owners;
     if old.is_none_or(|o| o.chat_history != live.chat_history) {
         let c = &live.chat_history;
         if c.enabled {
@@ -368,27 +388,31 @@ pub fn watch(state: &State, inner: &mut Inner) {
     let Some(handle) = &state.attach else {
         return;
     };
-    let now: HashMap<Uuid, String> = handle
-        .spectators()
-        .into_iter()
-        .map(|s| (s.uuid, s.name))
-        .collect();
-    if now != inner.guests.seen {
-        let before = std::mem::replace(&mut inner.guests.seen, now.clone());
-        for (uuid, name) in &now {
+    let list = handle.spectators();
+    let unchanged = list.len() == inner.guests.seen.len()
+        && inner
+            .guests
+            .seen
+            .iter()
+            .all(|(u, n)| list.iter().any(|s| s.uuid == *u && s.name == *n));
+    if !unchanged {
+        let now: HashMap<Uuid, String> = list.into_iter().map(|s| (s.uuid, s.name)).collect();
+        let before = std::mem::replace(&mut inner.guests.seen, now);
+        for (uuid, name) in &inner.guests.seen {
             if !before.contains_key(uuid) {
                 spectator_event(state, *uuid, name, true);
             }
         }
         for (uuid, name) in &before {
-            if !now.contains_key(uuid) {
+            if !inner.guests.seen.contains_key(uuid) {
                 spectator_event(state, *uuid, name, false);
             }
         }
     }
     if let Some((uuid, since)) = inner.guests.swap {
+        let still_here = inner.guests.seen.contains_key(&uuid) && inner.attach_allow.contains(&uuid);
         let gone = handle.attached().is_none();
-        if since.elapsed() > SWAP_WAIT || (gone && handle.take_control(uuid)) {
+        if !still_here || since.elapsed() > SWAP_WAIT || (gone && handle.take_control(uuid)) {
             inner.guests.swap = None;
         }
     }
@@ -414,15 +438,10 @@ fn spectator_event(state: &State, uuid: Uuid, name: &str, joined: bool) {
 
 // commands
 
-pub type Lookup<'a> = &'a dyn Fn(&Inner, &str) -> Option<Uuid>;
-pub type NameOf<'a> = &'a dyn Fn(Uuid) -> Option<String>;
+pub use crate::ops::{Lookup, NameOf};
 
 fn onoff(word: &str) -> Option<bool> {
-    match word {
-        "on" | "true" | "yes" | "enable" => Some(true),
-        "off" | "false" | "no" | "disable" => Some(false),
-        _ => None,
-    }
+    crate::pilot::onoff(word).map(|v| v == "true")
 }
 
 fn state_word(on: bool) -> &'static str {
@@ -456,7 +475,8 @@ pub fn swap(state: &State, inner: &mut Inner, who: Who, force: bool) -> Vec<Stri
         return err("you may only watch, not take control");
     }
     match handle.attached() {
-        Some(a) if a.uuid != me => {
+        Some(a) if a.uuid == me => err("you are already in control"),
+        Some(a) => {
             if !force {
                 return err(format!(
                     "{} has control: an owner may say /pp swap force",
@@ -470,8 +490,8 @@ pub fn swap(state: &State, inner: &mut Inner, who: Who, force: bool) -> Vec<Stri
             inner.guests.swap = Some((me, Instant::now()));
             say(format!("{} is dropped and you take control", a.name))
         }
-        _ if handle.take_control(me) => say("taking control"),
-        _ => err("couldn't take control"),
+        None if handle.take_control(me) => say("taking control"),
+        None => err("couldn't take control"),
     }
 }
 
@@ -501,12 +521,11 @@ pub fn playercam(state: &State, inner: &mut crate::Guard<'_>, on: Option<bool>) 
 }
 
 fn spectator_by(handle: &azalea_attach::AttachHandle, word: &str) -> Option<(Uuid, String)> {
+    let want_uuid = word.parse::<Uuid>().ok();
     handle
         .spectators()
         .into_iter()
-        .find(|s| {
-            s.name.eq_ignore_ascii_case(word) || word.parse::<Uuid>().is_ok_and(|u| u == s.uuid)
-        })
+        .find(|s| s.name.eq_ignore_ascii_case(word) || want_uuid == Some(s.uuid))
         .map(|s| (s.uuid, s.name))
 }
 
@@ -533,6 +552,9 @@ fn edit_allow(
     } else {
         list.remove(&player)
     };
+    if !changed {
+        return Ok(false);
+    }
     let mut next = inner.station.clone();
     next.spectator_allow = Some(list.clone());
     crate::admin::commit(state, inner, next)?;
@@ -724,6 +746,13 @@ pub fn limit_edit(args: &[String]) -> Result<LimitEdit, &'static str> {
     }
 }
 
+fn limiter_header(cfg: &Config) -> String {
+    format!(
+        "§b[pp] §faction limiter {} §7(owners are never limited)",
+        state_word(cfg.action_limiter.enabled)
+    )
+}
+
 fn limiter_lines(cfg: &Config) -> Vec<String> {
     let a = &cfg.action_limiter;
     let yes = |b: bool| if b { "§aok" } else { "§cno" };
@@ -732,10 +761,7 @@ fn limiter_lines(cfg: &Config) -> Vec<String> {
         .home
         .map_or_else(|| "bot home".to_owned(), |h| format!("{} {}", h[0], h[1]));
     vec![
-        format!(
-            "§b[pp] §faction limiter {} §7(owners are never limited)",
-            state_word(a.enabled)
-        ),
+        limiter_header(cfg),
         format!(
             "§7movement {} §7· distance §f{} §7from §f{home} §7· miny §f{}",
             yes(a.movement),
@@ -796,23 +822,20 @@ pub fn limiter_with(
                     };
                 }
                 ItemsOp::Clear => items.clear(),
-                ItemsOp::Add if items.contains(&id) => {
+                ItemsOp::Add if items.iter().any(|i| item_id(i) == id) => {
                     return say(format!("{id} is limited already"));
                 }
                 ItemsOp::Add => items.push(id),
-                ItemsOp::Del if !items.contains(&id) => return say(format!("{id} isn't limited")),
-                ItemsOp::Del => items.retain(|i| *i != id),
+                ItemsOp::Del if !items.iter().any(|i| item_id(i) == id) => {
+                    return say(format!("{id} isn't limited"));
+                }
+                ItemsOp::Del => items.retain(|i| item_id(i) != id),
             }
             set(state, inner, "action_limiter.items", json!(items))
         }
     };
     match result {
-        Ok(()) => {
-            let mut lines = limiter_lines(&state.cfg());
-            lines.truncate(1);
-            lines.insert(0, "§b[pp] §fsaved".to_owned());
-            lines
-        }
+        Ok(()) => vec!["§b[pp] §fsaved".to_owned(), limiter_header(&state.cfg())],
         Err(e) => err(e),
     }
 }
@@ -827,7 +850,7 @@ pub fn limiter(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: 
 pub fn history(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let l: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let l: Vec<&str> = l.iter().map(String::as_str).collect();
-    let usage = err("use /pp chathistory [on|off|seconds <n>|max <n>|spectators on|off]");
+    let usage = || err("use /pp chathistory [on|off|seconds <n>|max <n>|spectators on|off]");
     let edit = match l.as_slice() {
         [] => {
             let c = state.cfg().chat_history.clone();
@@ -842,14 +865,14 @@ pub fn history(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> 
         [w] if onoff(w).is_some() => ("chat_history.enabled", json!(onoff(w))),
         ["seconds", n] => match n.parse::<u32>() {
             Ok(n) => ("chat_history.seconds", json!(n)),
-            Err(_) => return usage,
+            Err(_) => return usage(),
         },
         ["max", n] => match n.parse::<usize>() {
             Ok(n) => ("chat_history.max", json!(n)),
-            Err(_) => return usage,
+            Err(_) => return usage(),
         },
         ["spectators", w] if onoff(w).is_some() => ("chat_history.spectators", json!(onoff(w))),
-        _ => return usage,
+        _ => return usage(),
     };
     match set(state, inner, edit.0, edit.1) {
         Ok(()) => say("saved"),
@@ -1488,6 +1511,68 @@ mod tests {
         assert!(said(playercam(&state, &mut inner, Some(false))).contains("fly free"));
         assert!(said(playercam(&state, &mut inner, Some(false))).contains("fly free"));
         assert!(!state.cfg().spectators.follow);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn former_owner_gets_updated_coord_obf() {
+        let (state, mut inner, dir) = setup("obf_former", json!({}));
+        let h = handle(&state);
+        inner.station.owners = Some(vec![u(ALEX), u(BOB)]);
+        sync(&state, &mut inner, None, &state.cfg());
+        // remove Bob from owners
+        inner.station.owners = Some(vec![u(ALEX)]);
+        sync(&state, &mut inner, None, &state.cfg());
+        // enable coord_obf for non-owners
+        crate::settings::set_raw(
+            &state,
+            &mut inner,
+            "coord_obf",
+            json!({"mode": "constant", "offset_x": 1600, "offset_z": -320, "owners": false}),
+        )
+        .unwrap();
+        let expected = CoordObf::constant(1600, -320).unwrap();
+        assert_eq!(h.port().obf_for(u(BOB)), expected);
+        assert_eq!(h.port().obf_for(u(ALEX)), CoordObf::Off);
+        // turning off updates Bob too
+        crate::settings::set_raw(&state, &mut inner, "coord_obf.mode", json!("off")).unwrap();
+        assert_eq!(h.port().obf_for(u(BOB)), CoordObf::Off);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn limiter_items_normalizes_config_prefixed_entries() {
+        let (state, mut inner, dir) = setup(
+            "limiter_norm",
+            json!({"action_limiter": {"items": ["minecraft:TNT"]}}),
+        );
+        let add = said(limiter_with(
+            &state,
+            &mut inner,
+            &["items".into(), "add".into(), "tnt".into()],
+            None,
+        ));
+        assert!(add.contains("already"), "{add}");
+        let rm = said(limiter_with(
+            &state,
+            &mut inner,
+            &["items".into(), "rm".into(), "tnt".into()],
+            None,
+        ));
+        assert!(rm.contains("saved"), "{rm}");
+        assert!(state.cfg().action_limiter.items.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edit_allow_noop_leaves_station_unset_and_watch_clears_stale_swap() {
+        let (state, mut inner, dir) = setup("edit_noop", json!({}));
+        assert_eq!(edit_allow(&state, &mut inner, u(99), false), Ok(false));
+        assert_eq!(inner.station.spectator_allow, None);
+        // forced swap for a spectator who is not watching clears immediately
+        inner.guests.swap = Some((u(BOB), Instant::now()));
+        watch(&state, &mut inner);
+        assert!(inner.guests.swap.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
