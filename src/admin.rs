@@ -63,6 +63,8 @@ pub fn set_home_here(
     next.home = Some(home.clone());
     commit(state, inner, next)?;
     apply_home(inner, &home);
+    let cfg = state.cfg();
+    crate::guest::sync(state, inner, Some(&cfg), &cfg);
     println!("home set{}", crate::config::at(home.pos));
     Ok(home.pos)
 }
@@ -78,16 +80,33 @@ fn reset_blocked(inner: &Inner) -> Option<&'static str> {
         .then_some("the chambers are being saved: try again in a moment")
 }
 
-/// Forget every chamber. The backup file's name, if there were any.
-pub fn reset_chambers(state: &State, inner: &mut Inner) -> Result<Option<String>, &'static str> {
-    if let Some(why) = reset_blocked(inner) {
-        return Err(why);
-    }
-    let n = inner.registry.chambers.len();
-    let backup = inner.registry.reset(unix_now()).map_err(|e| {
+/// Write the planned chambers backup with `inner` unlocked while holding `inner.saving`.
+fn write_backup_unlocked(
+    inner: &mut Guard<'_>,
+    now: u64,
+) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let plan = inner.registry.backup_plan(now).map_err(|e| {
         eprintln!("can't back up the chambers: {e}");
         "couldn't back up the chambers, nothing changed"
     })?;
+    let Some((path, bytes)) = plan else {
+        return Ok(None);
+    };
+    inner.saving = true;
+    let res = parking_lot::MutexGuard::unlocked(inner, || {
+        crate::registry::write_private(&path, &bytes)
+    });
+    inner.saving = false;
+    res.map_err(|e| {
+        eprintln!("can't back up the chambers: {e}");
+        "couldn't back up the chambers, nothing changed"
+    })?;
+    Ok(Some(path))
+}
+
+fn clear_chambers(state: &State, inner: &mut Inner, backup: Option<std::path::PathBuf>) -> Option<String> {
+    let n = inner.registry.chambers.len();
+    inner.registry.clear_all();
     inner.known_trapdoors.clear();
     inner.tracker.clear();
     state.pearls.set_live(false);
@@ -96,16 +115,35 @@ pub fn reset_chambers(state: &State, inner: &mut Inner) -> Result<Option<String>
         "chambers reset: {n} forgotten (backup {})",
         backup.as_deref().unwrap_or("none")
     );
-    Ok(backup)
+    backup
+}
+
+/// Forget every chamber. The backup file's name, if there were any.
+pub fn reset_chambers(state: &State, inner: &mut Guard<'_>) -> Result<Option<String>, &'static str> {
+    if let Some(why) = reset_blocked(inner) {
+        return Err(why);
+    }
+    let backup = write_backup_unlocked(inner, unix_now())?;
+    Ok(clear_chambers(state, inner, backup))
 }
 
 /// A new station: base name, home where the bot stands, chambers
-/// forgotten. Everything is checked and saved before anything is wiped.
+/// forgotten. Everything is checked and backed up before station.json is written.
 pub fn setup(
     bot: &Client,
     state: &State,
     inner: &mut crate::Guard<'_>,
     name: &str,
+) -> Result<(BlockPos, Option<String>), &'static str> {
+    let home = here(bot)?;
+    setup_at(state, inner, name, home)
+}
+
+fn setup_at(
+    state: &State,
+    inner: &mut Guard<'_>,
+    name: &str,
+    home: station::Home,
 ) -> Result<(BlockPos, Option<String>), &'static str> {
     let name = station::parse_name(name)
         .ok()
@@ -114,7 +152,6 @@ pub fn setup(
     if let Some(why) = reset_blocked(inner) {
         return Err(why);
     }
-    let home = here(bot)?;
     let change = crate::settings::plan_value(
         &state.base(),
         &inner.station.settings,
@@ -125,13 +162,17 @@ pub fn setup(
         eprintln!("can't set the base name: {e}");
         "couldn't set the base name, nothing changed"
     })?;
+    let backup = write_backup_unlocked(inner, unix_now())?;
+    if inner.busy || !inner.queue.is_empty() {
+        return Err("pulls are waiting: try again once the queue is empty");
+    }
     let mut next = inner.station.clone();
     next.settings = change.over;
     next.home = Some(home.clone());
     commit(state, inner, next)?;
-    crate::settings::apply(state, inner, change.live);
     apply_home(inner, &home);
-    let backup = reset_chambers(state, inner)?;
+    crate::settings::apply(state, inner, change.live);
+    let backup = clear_chambers(state, inner, backup);
     Ok((home.pos, backup))
 }
 
@@ -152,6 +193,9 @@ pub fn attach_allow(
     } else {
         players.remove(&player)
     };
+    if !changed {
+        return Ok(false);
+    }
     if players.is_empty() {
         return Err("that would leave nobody able to join");
     }
@@ -164,8 +208,9 @@ pub fn attach_allow(
         if add { "added" } else { "removed" }
     );
     inner.attach_allow = players;
-    crate::guest::sync_allow(state, inner, &state.cfg());
-    Ok(changed)
+    let cfg = state.cfg();
+    crate::guest::sync(state, inner, Some(&cfg), &cfg);
+    Ok(true)
 }
 
 /// A player by tab-list name or UUID.
@@ -222,6 +267,68 @@ mod tests {
         let e = commit(&state, &mut inner, n).unwrap_err();
         assert!(e.contains("another change"), "{e}");
         assert_eq!(inner.station, station::Station::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reset_chambers_blocks_when_busy_or_saving_and_backs_up() {
+        let (state, mut inner, dir) = state_in("admin_reset", json!({}));
+        inner.registry = crate::registry::Registry::load(state.cfg().chambers_file.clone()).unwrap();
+        assert_eq!(reset_chambers(&state, &mut inner).unwrap(), None);
+        inner.registry.upsert(crate::registry::Chamber {
+            pos: BlockPos::new(0, 64, 0),
+            trapdoor: BlockPos::new(0, 65, 0),
+            owner: Uuid::from_u128(1),
+            pearl_uuid: Uuid::from_u128(2),
+            label: None,
+            owner_name: None,
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        });
+        inner.busy = true;
+        assert!(reset_chambers(&state, &mut inner).is_err());
+        inner.busy = false;
+        inner.saving = true;
+        assert!(reset_chambers(&state, &mut inner).is_err());
+        inner.saving = false;
+        let backup = reset_chambers(&state, &mut inner).unwrap().unwrap();
+        assert!(std::path::Path::new(&backup).exists());
+        assert!(inner.registry.chambers.is_empty());
+        assert!(!inner.saving);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn attach_allow_noop_does_not_write_station_and_keeps_one() {
+        let (mut state, mut inner, dir) = state_in("admin_allow", json!({}));
+        assert!(attach_allow(&state, &mut inner, Uuid::from_u128(1), true).is_err());
+        let handle = azalea_attach::AttachPlugin::new("127.0.0.1:25570".parse().unwrap()).handle();
+        state.attach = Some(handle);
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        inner.attach_allow.insert(a);
+        assert_eq!(attach_allow(&state, &mut inner, a, true), Ok(false));
+        assert_eq!(inner.station.attach_allow, None, "no-op must not freeze");
+        assert_eq!(attach_allow(&state, &mut inner, a, false).unwrap_err(), "that would leave nobody able to join");
+        assert_eq!(attach_allow(&state, &mut inner, b, true), Ok(true));
+        assert_eq!(attach_allow(&state, &mut inner, a, false), Ok(true));
+        assert!(inner.attach_allow.contains(&b) && !inner.attach_allow.contains(&a));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn setup_at_updates_base_name_home_and_clears_chambers() {
+        let (state, mut inner, dir) = state_in("admin_setup", json!({}));
+        let home = station::Home {
+            pos: BlockPos::new(10, 64, -20),
+            dimension: "minecraft:overworld".into(),
+        };
+        assert!(setup_at(&state, &mut inner, "bad name", home.clone()).is_err());
+        let (pos, backup) = setup_at(&state, &mut inner, "base1", home.clone()).unwrap();
+        assert_eq!(pos, home.pos);
+        assert!(backup.is_none());
+        assert_eq!(state.cfg().base_name, "base1");
+        assert_eq!(inner.home.as_ref().map(|h| h.pos), Some(home.pos));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -26,24 +26,28 @@ const ATTACH_LIVE: &[&str] = &["commands", "chat_prefix", "allow", "spectator_al
 
 pub fn start(state: State, path: PathBuf) {
     tokio::spawn(async move {
-        let mut seen = modified(&path);
+        let mut seen = modified(&path).await;
         loop {
             tokio::time::sleep(EVERY).await;
-            let now = modified(&path);
+            let now = modified(&path).await;
             if now.is_none() || now == seen {
                 continue;
             }
             seen = now;
             // an editor may still be writing it
             tokio::time::sleep(Duration::from_millis(300)).await;
-            seen = modified(&path).or(seen);
-            reload(&state, &path);
+            seen = modified(&path).await.or(seen);
+            let (state, path) = (state.clone(), path.clone());
+            let _ = tokio::task::spawn_blocking(move || reload(&state, &path)).await;
         }
     });
 }
 
-fn modified(path: &PathBuf) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+async fn modified(path: &PathBuf) -> Option<SystemTime> {
+    tokio::fs::metadata(path)
+        .await
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 fn reload(state: &State, path: &PathBuf) {
@@ -57,6 +61,10 @@ fn reload(state: &State, path: &PathBuf) {
             return println!("config.json changed but isn't valid JSON, kept the old one: {e}");
         }
     };
+    if !new.is_object() {
+        return println!("config.json changed but isn't a JSON object, kept the old one");
+    }
+    let _tx = state.station_tx.lock();
     let old = state.base();
     if new == old.file {
         return;
@@ -66,13 +74,14 @@ fn reload(state: &State, path: &PathBuf) {
         file,
         boot: old.boot.clone(),
     });
-    let mut inner = state.inner.lock();
-    let live = match settings::check(&base, &inner.station.settings) {
+    let over = state.inner.lock().station.settings.clone();
+    let live = match settings::check(&base, &over) {
         Ok(live) => live,
         Err(e) => return println!("config.json not applied, kept the old one: {e}"),
     };
+    let mut inner = state.inner.lock();
     if inner.station.attach_allow.is_none() {
-        let allow = crate::station::Station::default().attach_allow(&live);
+        let allow = inner.station.attach_allow(&live);
         if allow != inner.attach_allow {
             if let Some(handle) = &state.attach {
                 handle.set_allow(allow.iter().copied());
@@ -81,7 +90,7 @@ fn reload(state: &State, path: &PathBuf) {
         }
     }
     if inner.station.spectator_allow.is_none() {
-        inner.spectator_allow = crate::station::Station::default().spectator_allow(&live);
+        inner.spectator_allow = inner.station.spectator_allow(&live);
     }
     for w in &live.warnings {
         println!("warning: config: {w}");
@@ -210,5 +219,34 @@ mod tests {
             "max_spectators": 4, "spectator_allow": []}}),
         );
         assert!(waiting.is_empty());
+    }
+
+    #[test]
+    fn reload_applies_live_changes_and_rejects_bad_or_non_object_json() {
+        let (state, _unused, dir) = crate::settings::tests::state_in(
+            "reload_live",
+            json!({"reach": 4.0, "whitelist": ["00000000-0000-0000-0000-000000000001"]}),
+        );
+        crate::settings::set_override(
+            &mut state.inner.lock().station.settings,
+            "base_name",
+            json!("kept"),
+        );
+        let path = std::path::Path::new(&dir).join("config.json");
+        for bad in ["{oops", "null", "[]", "42", "\"hi\""] {
+            std::fs::write(&path, bad).unwrap();
+            super::reload(&state, &path);
+            assert_eq!(state.cfg().reach, 4.0, "{bad}");
+            assert!(!state.cfg().whitelist.is_empty(), "{bad}");
+        }
+        std::fs::write(
+            &path,
+            json!({"reach": 3.5, "whitelist": ["00000000-0000-0000-0000-000000000001"]}).to_string(),
+        )
+        .unwrap();
+        super::reload(&state, &path);
+        assert_eq!(state.cfg().reach, 3.5);
+        assert_eq!(state.cfg().base_name, "kept");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

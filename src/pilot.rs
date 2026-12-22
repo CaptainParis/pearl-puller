@@ -1610,10 +1610,7 @@ fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<
                 && matches!(e.kind, Kind::Locked | Kind::Secret)
                 && !matches!(e.path.as_str(), "chambers_file" | "api.users" | "webhooks");
             let tag = match e.kind {
-                Kind::Restart | Kind::Locked | Kind::Secret if owned && e.pending => {
-                    " §c(after restart)"
-                }
-                Kind::Restart => " §8restart",
+                Kind::Locked | Kind::Secret if owned && e.pending => " §c(after restart)",
                 _ if owned => " §8restart",
                 Kind::Login => " §8login",
                 Kind::Locked => " §8file",

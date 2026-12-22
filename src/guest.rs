@@ -1206,11 +1206,12 @@ mod tests {
         // it is on disk, and the owner-only section can't be set by a pilot
         let back = crate::station::Station::load(&state.cfg().chambers_file).unwrap();
         assert!(crate::settings::get_override(&back.settings, "action_limiter.enabled").is_some());
-        let e = crate::settings::plan_set(
+        let e = crate::settings::plan_set_as(
             &state.base(),
             &inner.station.settings,
             "action_limiter.enabled",
             "off",
+            false,
         )
         .err()
         .unwrap();

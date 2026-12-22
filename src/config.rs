@@ -110,6 +110,7 @@ pub struct Config {
     /// The server's session time limit, for warnings before it.
     pub session_limit: SessionLimit,
     /// Commands run after a delay, every so often or on an event.
+    #[serde(skip_serializing)]
     pub tasks: Vec<Task>,
     /// Command words, public chat commands, anti-spam.
     pub chat: ChatConfig,
@@ -137,9 +138,7 @@ impl Config {
         self.visual_range.enabled || self.auto_disconnect.watches_players()
     }
 
-    /// Whether the server's queue texts (tab list header, action bar) are
-    /// read: something shows them, or alerts and the autolog must not fire
-    /// while the bot waits in the queue.
+    /// Whether totem pops are watched: autolog or pop alerts want them.
     pub fn watches_pops(&self) -> bool {
         self.auto_disconnect.watches_pops() || self.totem.watches_pops()
     }
@@ -153,15 +152,15 @@ impl Config {
             || self.session_limit.minutes > 0
     }
 
+    /// Whether the server's queue texts (tab list header, action bar) are
+    /// read: something shows them, or alerts and the autolog must not fire
+    /// while the bot waits in the queue.
     pub fn reads_queue(&self) -> bool {
         self.attach.is_some()
             || self.api.enabled
             || self.visual_range.enabled
             || self.auto_disconnect.enabled
-            || !self.queue_warning.is_empty()
-            || !self.stalk.is_empty()
-            || !self.tasks.is_empty()
-            || self.session_limit.minutes > 0
+            || self.reads_queue_in_game()
     }
 }
 
@@ -182,7 +181,7 @@ pub fn scrub(error: &str) -> String {
     }
     // `unknown variant `x`, expected one of ...`
     if let Some(i) = out.find("unknown variant `")
-        && let Some(j) = out[i..].find("`, expected ")
+        && let Some(j) = out[i..].rfind("`, expected ")
     {
         out.replace_range(i..i + j + 1, "unknown value");
     }
@@ -270,8 +269,10 @@ pub struct AttachConfig {
     pub server_list: crate::server_list::ServerListConfig,
 }
 
+pub const DEFAULT_MAX_SPECTATORS: usize = 4;
+
 fn default_max_spectators() -> usize {
-    4
+    DEFAULT_MAX_SPECTATORS
 }
 
 fn default_commands() -> Vec<String> {
@@ -510,24 +511,23 @@ fn migrate_old_keys(root: &mut serde_json::Value) -> Vec<String> {
 }
 
 impl Config {
-    /// The config in `path`, or the defaults without one. Errors name the
-    /// file.
-    pub fn load(path: Option<&str>) -> eyre::Result<Self> {
+    /// The config in `path` and its parsed JSON object (defaults/`{}` without
+    /// a path), read once from disk. Errors name the file.
+    pub fn load_with_value(path: Option<&str>) -> eyre::Result<(Self, serde_json::Value)> {
         let Some(path) = path else {
-            return Ok(Self::default());
+            return Ok((Self::default(), serde_json::json!({})));
         };
         let json = fs::read_to_string(path).map_err(|e| eyre::eyre!("can't read {path}: {e}"))?;
-        Self::parse(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
+        let value = serde_json::from_str(&json).map_err(|e| eyre::eyre!("{path}: {e}"))?;
+        let cfg = Self::parse(&json).map_err(|e| eyre::eyre!("{path}: {e}"))?;
+        Ok((cfg, value))
     }
 
-    /// The config file as JSON, `{}` without one. What settings are
-    /// merged over.
-    pub fn read_value(path: Option<&str>) -> eyre::Result<serde_json::Value> {
-        let Some(path) = path else {
-            return Ok(serde_json::json!({}));
-        };
-        let json = fs::read_to_string(path).map_err(|e| eyre::eyre!("can't read {path}: {e}"))?;
-        serde_json::from_str(&json).map_err(|e| eyre::eyre!("{path}: {e}"))
+    /// The config in `path`, or the defaults without one. Errors name the
+    /// file.
+    #[cfg(test)]
+    pub fn load(path: Option<&str>) -> eyre::Result<Self> {
+        Self::load_with_value(path).map(|(cfg, _)| cfg)
     }
 
     pub fn parse(json: &str) -> eyre::Result<Self> {
@@ -567,8 +567,19 @@ impl Config {
         {
             eyre::bail!("base_name must be 1 to 32 letters, digits, _ or -");
         }
-        if config.chambers_file.file_name() == Some("station.json".as_ref()) {
-            eyre::bail!("chambers_file can't be station.json: the admin's changes go there");
+        let same_ci = |a: &std::path::Path, b: &std::path::Path| {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        };
+        if same_ci(&config.chambers_file, std::path::Path::new("config.json"))
+            || config.chambers_file.file_name().is_some_and(|n| {
+                let s = n.to_string_lossy();
+                s.eq_ignore_ascii_case("station.json") || s.eq_ignore_ascii_case("station")
+            })
+        {
+            eyre::bail!(
+                "chambers_file can't be station.json or config.json: other settings live there"
+            );
         }
         if !(1..=4).contains(&config.max_clicks) {
             eyre::bail!("max_clicks must be 1 to 4");
@@ -641,8 +652,11 @@ impl Config {
             ("chambers_file", &config.chambers_file),
         ] {
             let plain = |p: &std::path::Path| {
-                p.components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                let raw = p.to_string_lossy();
+                !raw.ends_with('/')
+                    && !raw.ends_with(std::path::MAIN_SEPARATOR)
+                    && p.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
             };
             // tests keep their files in the temp folder
             let temp = cfg!(test)
@@ -687,7 +701,7 @@ impl Config {
             if !tailscale_ip(addr.ip()) {
                 eyre::bail!("api.peer_bind must be a Tailscale address (100.64.0.0/10)");
             }
-            if api.peer_password.len() < 16 {
+            if api.peer_password.chars().count() < 16 {
                 eyre::bail!("api.peer_password must be at least 16 characters");
             }
         }
@@ -723,10 +737,7 @@ impl Config {
             .auto_disconnect
             .check(MAX_SECONDS)
             .map_err(|e| eyre::eyre!(e))?;
-        if config.friends.iter().any(|e| !crate::visual::valid_entry(e)) {
-            eyre::bail!("friends: an entry is not a player name or UUID");
-        }
-        crate::watch::check_names("ignore", &config.ignore).map_err(|e| eyre::eyre!(e))?;
+        crate::watch::check_names("friends", &config.friends).map_err(|e| eyre::eyre!(e))?;
         // one list: what visual_range.ignore holds is ignored everywhere
         let old: Vec<String> = config
             .visual_range
@@ -741,6 +752,7 @@ impl Config {
             .cloned()
             .collect();
         config.ignore.extend(old);
+        crate::watch::check_names("ignore", &config.ignore).map_err(|e| eyre::eyre!(e))?;
         crate::watch::check_names("stalk", &config.stalk).map_err(|e| eyre::eyre!(e))?;
         crate::watch::check_positions(&config.queue_warning).map_err(|e| eyre::eyre!(e))?;
         config.session_limit.check().map_err(|e| eyre::eyre!(e))?;
@@ -1287,5 +1299,33 @@ mod tests {
         for name in ["webhook", "webhooks", "hook", "apiuser", "owner", "owners"] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
+    }
+
+    #[test]
+    fn chambers_file_collisions_and_peer_password_chars_are_checked() {
+        for bad in [
+            r#"{"chambers_file": "config.json"}"#,
+            r#"{"chambers_file": "Station.JSON"}"#,
+            r#"{"chambers_file": "station"}"#,
+            r#"{"chambers_file": "data/"}"#,
+            r#"{"api": {"peer_bind": "100.64.0.1:8096", "peer_password": "éééééééé"}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let many_a: Vec<String> = (0..150).map(|i| format!("p{i}")).collect();
+        let many_b: Vec<String> = (150..300).map(|i| format!("p{i}")).collect();
+        let json = serde_json::json!({
+            "ignore": many_a,
+            "visual_range": {"ignore": many_b},
+        })
+        .to_string();
+        assert!(Config::parse(&json).is_err(), "combined ignore > 256");
+    }
+
+    #[test]
+    fn scrub_handles_expected_marker_inside_unknown_variant() {
+        let s = scrub("unknown variant `a`, expected secret`, expected `online` or `offline`");
+        assert!(!s.contains("secret"), "{s}");
+        assert_eq!(s, "unknown value, expected `online` or `offline`");
     }
 }

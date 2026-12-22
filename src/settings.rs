@@ -26,8 +26,6 @@ pub enum Kind {
     Live,
     /// Applies at the next login.
     Login,
-    /// Applies after a restart.
-    Restart,
     /// Never shown or set here.
     Secret,
     /// Only config.json can set it.
@@ -51,9 +49,6 @@ const LOCKED: &[&str] = &[
     "attach",
     "home",
 ];
-/// Applies at the next start. Nothing now: what needs one is locked. Old
-/// station.json files may still hold such values; they apply at the start.
-const RESTART: &[&str] = &[];
 const LIVE_IN_RESTART: &[&str] = &["attach.commands", "attach.chat_prefix"];
 /// The webhooks: a secret that applies at once (`/pp webhook`).
 pub const WEBHOOKS: &str = "webhooks";
@@ -95,8 +90,6 @@ fn kind_of(path: &str, groups: bool) -> Kind {
         Kind::Live
     } else if any(LOCKED) {
         Kind::Locked
-    } else if any(RESTART) {
-        Kind::Restart
     } else if any(LOGIN) {
         Kind::Login
     } else {
@@ -108,7 +101,7 @@ impl Kind {
     /// Whether a change of this kind waits for a restart (the ones an owner
     /// may set but a pilot may not are the locked and secret ones).
     pub fn waits(self) -> bool {
-        matches!(self, Self::Restart | Self::Locked | Self::Secret)
+        matches!(self, Self::Locked | Self::Secret)
     }
 }
 
@@ -198,9 +191,15 @@ fn parse(v: &Value) -> Result<Config, String> {
 /// Parse config.json with `over` on top, both as it will be at the next
 /// start and as it is now. The live config if both are fine.
 pub fn check(base: &Base, over: &Overrides) -> Result<Config, String> {
+    if !base.file.is_object() {
+        return Err("config must be a JSON object".to_owned());
+    }
     let mut full = base.file.clone();
     merge(&mut full, &Value::Object(over.clone()));
-    parse(&full)?;
+    let cfg = parse(&full)?;
+    if pick(over, "", false) == pick(&base.boot, "", false) {
+        return Ok(cfg);
+    }
     parse(&live_value(base, over))
 }
 
@@ -224,10 +223,17 @@ pub fn boot(
         file,
         boot: station.settings.clone(),
     };
+    let fallback = check(
+        &Base {
+            file: base.file.clone(),
+            boot: Map::new(),
+        },
+        &Map::new(),
+    )?;
     match check(&base, &base.boot) {
         Ok(cfg) => Ok((base, cfg)),
         Err(e) if base.boot.is_empty() => Err(e),
-        Err(e) if unknown_key(&e).is_some() && check(&base, &Map::new()).is_ok() => Err(format!(
+        Err(e) if unknown_key(&e).is_some() => Err(format!(
             "{} has a setting that doesn't exist: `{}` (fix or delete it)",
             station::file(chambers_file).display(),
             unknown_key(&e).unwrap_or_default()
@@ -236,18 +242,17 @@ pub fn boot(
             eprintln!("ERROR: bad settings in station.json: {e}");
             let path = station::file(chambers_file);
             let bad = path.with_file_name(format!("station.json.bad-{}", crate::unix_now()));
-            match std::fs::copy(&path, &bad) {
-                Ok(_) => eprintln!("ERROR: the file is kept as {}", bad.display()),
+            match std::fs::read(&path).and_then(|b| crate::registry::write_private(&bad, &b)) {
+                Ok(()) => eprintln!("ERROR: the file is kept as {}", bad.display()),
                 Err(e) => eprintln!("ERROR: can't keep a copy of station.json: {e}"),
             }
             eprintln!("ERROR: starting with config.json only: the settings are dropped");
             station.settings = Map::new();
             base.boot = Map::new();
-            let cfg = check(&base, &base.boot)?;
             if let Err(e) = station.save(chambers_file) {
                 eprintln!("ERROR: can't rewrite station.json: {e}");
             }
-            Ok((base, cfg))
+            Ok((base, fallback))
         }
     }
 }
@@ -325,6 +330,7 @@ fn schema() -> &'static Value {
             o.insert("attach".into(), attach_stub());
             o.insert("account".into(), json!(""));
             o.insert("webhooks".into(), json!({}));
+            o.insert("tasks".into(), json!({}));
             if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
                 api.insert("users".into(), json!({}));
                 api.insert("admin_password".into(), json!(""));
@@ -342,7 +348,7 @@ fn attach_stub() -> Value {
         "client_auth": "online",
         "allow": [],
         "spectator_allow": [],
-        "max_spectators": 4,
+        "max_spectators": crate::config::DEFAULT_MAX_SPECTATORS,
         "allow_public_bind": false,
         "commands": defaults.0,
         "chat_prefix": defaults.1,
@@ -409,9 +415,10 @@ pub fn resolve(path: &str) -> Result<String, String> {
     if path.is_empty() || exists(&path) {
         return Ok(path);
     }
+    let suffix = format!(".{path}");
     let ends: Vec<&String> = all_paths()
         .iter()
-        .filter(|p| p.ends_with(&format!(".{path}")))
+        .filter(|p| p.ends_with(&suffix))
         .collect();
     match ends.as_slice() {
         [one] => Ok((*one).clone()),
@@ -655,7 +662,7 @@ fn plan_checked(
     set_override(&mut next, &path, value.clone());
     let live = check(base, &next).map_err(|e| {
         let e = format!("{path}: {e}");
-        if kind_of(&path, false) == Kind::Secret {
+        if kind_of(&path, false) == Kind::Secret || HIDDEN.contains(&path.as_str()) {
             redact(e, &path, &value)
         } else {
             e
@@ -670,13 +677,23 @@ fn plan_checked(
     })
 }
 
+fn contains_secret_leaf(error: &str, value: &Value) -> bool {
+    match value {
+        Value::String(s) if !s.is_empty() => {
+            error.contains(s.as_str()) || error.contains(&format!("{s:?}"))
+        }
+        Value::Number(n) => error.contains(&n.to_string()),
+        Value::Array(items) => items.iter().any(|v| contains_secret_leaf(error, v)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| (!k.is_empty() && error.contains(k.as_str())) || contains_secret_leaf(error, v)),
+        _ => false,
+    }
+}
+
 /// An error about a secret's value that holds the value says nothing of it.
 fn redact(error: String, path: &str, value: &Value) -> String {
-    let text = match value {
-        Value::String(s) => s.clone(),
-        v => v.to_string(),
-    };
-    if !text.is_empty() && error.contains(&text) {
+    if contains_secret_leaf(&error, value) {
         format!("{path}: that value isn't accepted")
     } else {
         error
@@ -720,13 +737,6 @@ fn class(v: &Value) -> Class {
     }
 }
 
-/// `plan_value` with `text` read as a value: the first reading that makes
-/// a good config.
-#[cfg(test)]
-pub fn plan_set(base: &Base, over: &Overrides, path: &str, text: &str) -> Result<Change, String> {
-    plan_set_as(base, over, path, text, false)
-}
-
 /// [`plan_set`], for an owner if `owner`.
 pub fn plan_set_as(
     base: &Base,
@@ -751,12 +761,6 @@ pub fn plan_set_as(
         }
     }
     Err(first_err.unwrap_or_else(|| "give a value".to_owned()))
-}
-
-/// `path` back to config.json. `None` if it wasn't overridden.
-#[cfg(test)]
-pub fn plan_unset(base: &Base, over: &Overrides, path: &str) -> Result<Option<Change>, String> {
-    plan_unset_as(base, over, path, false)
 }
 
 /// [`plan_unset`], for an owner if `owner`.
@@ -802,16 +806,23 @@ pub fn commit(state: &State, inner: &mut crate::Guard<'_>, change: Change) -> Re
     Ok(())
 }
 
-/// Set a setting from text (`/pp set`) and keep it. The path it was, what it
-/// was set to, and when it applies.
 #[cfg(test)]
-pub fn set(
+fn set(
     state: &State,
     inner: &mut crate::Guard<'_>,
     path: &str,
     text: &str,
 ) -> Result<(String, String, Kind), String> {
     set_as(state, inner, path, text, false)
+}
+
+#[cfg(test)]
+fn unset(
+    state: &State,
+    inner: &mut crate::Guard<'_>,
+    path: &str,
+) -> Result<(String, Option<Kind>), String> {
+    unset_as(state, inner, path, false)
 }
 
 /// [`set`], for an owner if `owner`.
@@ -848,16 +859,6 @@ pub fn unset_raw(state: &State, inner: &mut crate::Guard<'_>, path: &str) -> Res
 pub fn set_value(state: &State, inner: &mut crate::Guard<'_>, path: &str, value: Value) -> Result<(), String> {
     let change = plan_value(&state.base(), &inner.station.settings, path, value)?;
     commit(state, inner, change).map_err(str::to_owned)
-}
-
-/// Back to config.json. Whether there was a change, and when it applies.
-#[cfg(test)]
-pub fn unset(
-    state: &State,
-    inner: &mut crate::Guard<'_>,
-    path: &str,
-) -> Result<(String, Option<Kind>), String> {
-    unset_as(state, inner, path, false)
 }
 
 /// [`unset`], for an owner if `owner`.
@@ -951,10 +952,14 @@ pub struct Entry {
 /// file, webhooks as a count.
 pub fn tree(base: &Base, over: &Overrides, cfg: &Config) -> Value {
     let mut t = serde_json::to_value(cfg).unwrap_or_default();
-    let mut full = base.file.clone();
-    merge(&mut full, &Value::Object(over.clone()));
     let mut attach = attach_stub();
-    if let Some(raw) = full.get("attach") {
+    if let Some(raw) = base.file.get("attach") {
+        merge(&mut attach, raw);
+    }
+    if let Some(raw) = pick(&base.boot, "", false).get("attach") {
+        merge(&mut attach, raw);
+    }
+    if let Some(raw) = pick(over, "", true).get("attach") {
         merge(&mut attach, raw);
     }
     if let Some(o) = t.as_object_mut() {
@@ -965,6 +970,10 @@ pub fn tree(base: &Base, over: &Overrides, cfg: &Config) -> Value {
         );
         o.insert("webhooks".into(), json!(vec!["hidden"; cfg.webhooks.len()]));
         o.insert("tasks".into(), json!(vec!["hidden"; cfg.tasks.len()]));
+        if let Some(obf) = o.get_mut("coord_obf").and_then(Value::as_object_mut) {
+            obf.insert("offset_x".into(), json!("hidden"));
+            obf.insert("offset_z".into(), json!("hidden"));
+        }
         if let Some(api) = o.get_mut("api").and_then(Value::as_object_mut) {
             let text = |s: &str| if s.is_empty() { "" } else { "hidden" };
             api.insert("users".into(), json!(vec!["hidden"; cfg.api.users.len()]));
@@ -1002,12 +1011,13 @@ fn entry(over: &Overrides, boot: &Overrides, path: &str, v: &Value) -> Entry {
     } else {
         shown(path, v)
     };
+    let kind = kind_of(path, false);
     Entry {
         path: path.to_owned(),
         value,
-        kind: kind_of(path, false),
+        kind,
         overridden: get_override(over, path).is_some(),
-        pending: get_override(over, path) != get_override(boot, path),
+        pending: kind.waits() && get_override(over, path) != get_override(boot, path),
         group,
     }
 }
@@ -1076,7 +1086,11 @@ pub(crate) mod tests {
     }
 
     fn set(b: &Base, o: &Overrides, path: &str, text: &str) -> Result<Change, String> {
-        plan_set(b, o, path, text)
+        plan_set_as(b, o, path, text, false)
+    }
+
+    fn plan_unset(b: &Base, o: &Overrides, path: &str) -> Result<Option<Change>, String> {
+        plan_unset_as(b, o, path, false)
     }
 
     fn set_owner(b: &Base, o: &Overrides, path: &str, text: &str) -> Result<Change, String> {
@@ -2240,5 +2254,92 @@ pub(crate) mod tests {
             scrub("unknown field `rangee`, expected one of `range`"),
             "unknown field `rangee`, expected one of `range`"
         );
+    }
+
+    #[test]
+    fn non_object_base_file_is_rejected() {
+        for bad in [json!(null), json!([]), json!(42), json!("x")] {
+            assert!(check(&base(bad), &Map::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn tasks_are_skipped_from_cfg_json_and_hidden_in_entries() {
+        let mut cfg = Config::default();
+        cfg.tasks = serde_json::from_str(
+            r#"[{"when": {"kind": "interval", "every_s": 60}, "command": "say secret-cmd"}]"#,
+        )
+        .unwrap();
+        let dumped = serde_json::to_string(&cfg).unwrap();
+        assert!(!dumped.contains("secret-cmd"), "{dumped}");
+        let b = base(json!({}));
+        let o = Map::new();
+        let t = tree(&b, &o, &cfg);
+        let e = entries(&t, &o, &o, "tasks.0").unwrap();
+        assert_eq!(e[0].value, "hidden");
+        assert_eq!(e[0].kind, Kind::Secret);
+    }
+
+    #[test]
+    fn coord_obf_offsets_masked_in_tree_and_nested_secrets_redacted() {
+        let b = base(json!({
+            "coord_obf": {"mode": "constant", "offset_x": 160000, "offset_z": -320000}
+        }));
+        let o = Map::new();
+        let cfg = check(&b, &o).unwrap();
+        let t = tree(&b, &o, &cfg);
+        let s = t.to_string();
+        assert!(!s.contains("160000") && !s.contains("-320000"), "{s}");
+        let nested = json!([{"url": "https://discord.com/api/webhooks/1/topsecret"}]);
+        let r = redact(
+            "webhooks: bad https://discord.com/api/webhooks/1/topsecret".to_owned(),
+            "webhooks",
+            &nested,
+        );
+        assert!(!r.contains("topsecret"), "{r}");
+    }
+
+    #[test]
+    fn tree_shows_running_attach_and_pending_only_for_waiting_kinds() {
+        let b = Base {
+            file: json!({"attach": {"bind": "127.0.0.1:25570"}}),
+            boot: over(json!({"attach": {"bind": "127.0.0.1:25570"}})),
+        };
+        let o = over(json!({"attach": {"bind": "127.0.0.1:25571"}, "reach": 5.0}));
+        let cfg = check(&b, &o).unwrap();
+        let t = tree(&b, &o, &cfg);
+        assert_eq!(t["attach"]["bind"], "127.0.0.1:25570");
+        let bind_e = entries(&t, &o, &b.boot, "attach.bind").unwrap();
+        assert!(bind_e[0].pending);
+        let reach_e = entries(&t, &o, &b.boot, "reach").unwrap();
+        assert!(!reach_e[0].pending);
+    }
+
+    #[test]
+    fn boot_bad_config_preserves_station_and_backup_is_private() {
+        let (dir, chambers) = boot_files("bad_cfg_keep_station", r#"{"settings": {"reach": 4.0}}"#);
+        let mut st = station::Station::load(&chambers).unwrap();
+        assert!(boot(json!({"reach": "nope"}), &mut st, &chambers).is_err());
+        assert!(!st.settings.is_empty());
+        let has_bad = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| {
+            e.file_name().to_string_lossy().starts_with("station.json.bad-")
+        });
+        assert!(!has_bad);
+        let _ = std::fs::remove_dir_all(dir);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (dir, chambers) = boot_files("bad_priv", r#"{"settings": {"auth_cache": "station.json"}}"#);
+            let mut st = station::Station::load(&chambers).unwrap();
+            let _ = boot(json!({}), &mut st, &chambers).unwrap();
+            let kept = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().starts_with("station.json.bad-"))
+                .unwrap();
+            assert_eq!(std::fs::metadata(kept.path()).unwrap().permissions().mode() & 0o777, 0o600);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

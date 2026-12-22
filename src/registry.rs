@@ -480,6 +480,7 @@ impl Registry {
     /// Forget every chamber (a new station). The chambers are written to a
     /// backup first (`chambers.json.bak-<unix time>`, never overwritten), so
     /// a reset can be undone by putting it back. The backup's name, if any.
+    #[cfg(test)]
     pub fn reset(&mut self, now: u64) -> io::Result<Option<PathBuf>> {
         let backup = self.backup_plan(now)?;
         let path = backup.as_ref().map(|(p, _)| p.clone());

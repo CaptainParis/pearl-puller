@@ -17,7 +17,7 @@ mod job;
 mod life;
 mod messages;
 mod ops;
-mod owner;
+pub use station::owner;
 mod packets;
 mod pilot;
 mod pull;
@@ -854,11 +854,7 @@ async fn main() -> AppExit {
     if let Some(path) = &args.config {
         let _ = CONFIG_PATH.set(path.clone());
     }
-    let file_cfg = Config::load(args.config.as_deref()).unwrap_or_else(|e| {
-        eprintln!("bad config: {e}");
-        std::process::exit(1);
-    });
-    let file_value = Config::read_value(args.config.as_deref()).unwrap_or_else(|e| {
+    let (file_cfg, file_value) = Config::load_with_value(args.config.as_deref()).unwrap_or_else(|e| {
         eprintln!("bad config: {e}");
         std::process::exit(1);
     });
@@ -2228,7 +2224,7 @@ fn protects(inner: &Inner, cfg: &Config, uuid: Uuid, name: &str) -> bool {
         || cfg.whitelist.contains(&uuid)
         || inner.attach_allow.contains(&uuid)
         || inner.spectator_allow.contains(&uuid)
-        || owner::owners(&inner.station, cfg, &inner.attach_allow).contains(&uuid)
+        || owner::is_owner(&inner.station, cfg, &inner.attach_allow, uuid)
         || inner.pulls(uuid)
         || inner.visual.is_puller(uuid)
         || inner.queue.jobs().any(|j| j.uuid == uuid)
