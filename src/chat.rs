@@ -15,10 +15,10 @@ pub const MAX_CHAT: usize = 256;
 /// the line to the message.
 const MAX_TAG_FORMAT: usize = 32;
 
-/// What no chat template may hold: a line break ends the chat line (the
-/// server kicks for it), and `§` is an illegal character in chat.
+/// What no chat template may hold: control characters (a line break ends the
+/// chat line and servers kick for them) and `§` (illegal in chat).
 fn illegal_in_chat(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '§')
+    c.is_control() || c == '§'
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -49,12 +49,10 @@ pub struct ChatConfig {
     /// What a public command must start with (e.g. `!` for `!load base`).
     /// Whispers never need it.
     pub prefix: String,
-    /// Where answers to commands go: `"whisper"` (default), `"same"` (where
-    /// the command came from) or `"public"`.
+    /// Accepted for config compatibility; command replies always go by `/msg`.
     pub reply_to: Target,
-    /// Where messages the bot sends unasked go (pearl saved, pull result):
-    /// `"whisper"` (default), `"same"` (where the player's last command came
-    /// from, else a whisper) or `"public"`.
+    /// Accepted for config compatibility; notifications go by `/msg` (except
+    /// successful public-chat pulls, which reply in global chat).
     pub notify_to: Target,
     /// How a whisper is sent, e.g. `/w {player} {message}`.
     pub whisper_format: String,
@@ -109,19 +107,6 @@ pub enum UnknownLabel {
     #[default]
     Nearest,
     Refuse,
-}
-
-impl Target {
-    /// Whether to answer in public chat, for a player whose command (or
-    /// last command) came from public chat or not.
-    #[cfg(test)]
-    pub fn public(self, asked_in_public: bool) -> bool {
-        match self {
-            Target::Same => asked_in_public,
-            Target::Whisper => false,
-            Target::Public => true,
-        }
-    }
 }
 
 impl Default for ChatConfig {
@@ -325,8 +310,10 @@ impl ChatConfig {
         }
         let mut rest = text.strip_prefix('<')?;
         // a rank before the name: `<[VIP] Bob> text`
-        if rest.starts_with('[')
-            && let Some((_, after_rank)) = rest.split_once("] ")
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some((rank, after_rank)) = after_open.split_once("] ")
+            && !rank.is_empty()
+            && !rank.contains(['[', ']', '<', '>'])
         {
             rest = after_rank;
         }
@@ -346,9 +333,8 @@ impl ChatConfig {
         };
         let room = MAX_CHAT.saturating_sub(tag.chars().count());
         let mut out = String::with_capacity(MAX_CHAT);
-        push_truncated(&mut out, text, room);
-        let room = MAX_CHAT.saturating_sub(out.chars().count());
-        push_truncated(&mut out, &tag, room);
+        let pushed = push_truncated(&mut out, text, room);
+        push_truncated(&mut out, &tag, MAX_CHAT.saturating_sub(pushed));
         out
     }
 
@@ -555,8 +541,6 @@ mod tests {
 
     #[test]
     fn targets_and_whisper_format() {
-        assert!(Target::Same.public(true) && !Target::Same.public(false));
-        assert!(!Target::Whisper.public(true) && Target::Public.public(false));
         let d = ChatConfig::default();
         assert_eq!(
             (d.reply_to, d.notify_to),
@@ -741,5 +725,60 @@ mod tests {
         c.anti_spam.format = format!("{}[{{}}]", "z".repeat(300));
         assert!(c.line("8th", "hi", true).chars().count() <= MAX_CHAT);
         assert!(c.announce("hi").chars().count() <= MAX_CHAT);
+    }
+
+    #[test]
+    fn control_chars_rejected_in_templates() {
+        for bad in ['\0', '\t', '\x1b', '\x7f', '\n', '\r', '§'] {
+            let mut c = ChatConfig::default();
+            c.whisper_format = format!("/msg {{player}} {{message}}{bad}");
+            assert!(c.check().is_err(), "{bad:?}");
+            let mut c = ChatConfig::default();
+            c.public_format = format!("{{message}}{bad}");
+            assert!(c.check().is_err(), "{bad:?}");
+            let mut c = ChatConfig::default();
+            c.anti_spam.format = format!("{bad}{{}}");
+            assert!(c.check().is_err(), "{bad:?}");
+            let mut c = ChatConfig::default();
+            c.anti_spam.chars = format!("ab{bad}");
+            assert!(c.check().is_err(), "{bad:?}");
+            let mut c = ChatConfig::default();
+            c.messages.saved = format!("saved{bad}");
+            assert!(c.check().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn system_sender_rejects_empty_or_injected_ranks() {
+        let mut c = ChatConfig::default();
+        c.public_system_chat = true;
+        assert_eq!(c.system_sender("<[Notice> foo] Bob> load"), None);
+        assert_eq!(c.system_sender("<[] Bob> load"), None);
+        assert_eq!(c.system_sender("<[VIP] Bob> load"), Some("Bob"));
+    }
+
+    #[test]
+    fn overlay_system_chat_ignores_extra_whisper_forms() {
+        let overlay = |text: &str| {
+            let pkt = ChatPacket::System(
+                azalea::protocol::packets::game::ClientboundSystemChat {
+                    content: text.into(),
+                    overlay: true,
+                }
+                .into(),
+            );
+            split(&pkt)
+        };
+        assert_eq!(overlay("Bob -> me: load").0, None);
+        assert_eq!(overlay("Bob whispers: load").0, None);
+    }
+
+    #[test]
+    fn multibyte_lines_truncate_cleanly_to_max_chat() {
+        let mut c = ChatConfig::default();
+        c.anti_spam.enabled = true;
+        let line = c.line("ééé", &"😀".repeat(400), false);
+        assert!(line.chars().count() <= MAX_CHAT);
+        assert!(line.starts_with("/msg ééé "));
     }
 }

@@ -171,20 +171,7 @@ pub(super) fn cancel(inner: &mut Inner, hooks: &Webhooks, player: Uuid) -> bool 
     // never started: report it here as the job would have
     let outcome = Outcome::Failed(pull::Reason::Cancelled);
     println!("pull for {}: {outcome:?} (queued)", job.player);
-    inner.set_pull(player, None, "failed");
-    if let Some(p) = inner.pull_states.get_mut(&player) {
-        p.reason = Some(pull::Reason::Cancelled);
-    }
-    if let Some(waiter) = inner.waiters.remove(&player) {
-        let _ = waiter.send(outcome);
-    }
-    hooks.send(Hook::PullFailed {
-        player: job.player,
-        uuid: player,
-        trapdoor: job.trapdoor,
-        reason: pull::Reason::Cancelled.key(),
-        message: outcome.text(),
-    });
+    crate::job::conclude(hooks, inner, &job, outcome, None);
     true
 }
 
@@ -343,21 +330,39 @@ impl api::Backend for BotApi {
     fn info(&self) -> Value {
         let bot = &self.bot;
         let connected = bot.logged_in();
-        let inner = self.state.inner.lock();
+        let attached = attach_active(bot, &self.state);
+        let server = self.state.cfg().server.clone();
+        let fallback_name = connected.then(|| bot.username());
+        let (username, busy, queue_len) = {
+            let inner = self.state.inner.lock();
+            (
+                connected.then(|| inner.username.clone().or(fallback_name)).flatten(),
+                inner.busy,
+                inner.queue.len(),
+            )
+        };
         json!({
-            "bot": connected.then(|| inner.username.clone().unwrap_or_else(|| bot.username())),
-            "server": self.state.cfg().server,
+            "bot": username,
+            "server": server,
             "connected": connected,
-            "attached": attach_active(bot, &self.state),
-            "busy": inner.busy,
-            "queue_len": inner.queue.len(),
+            "attached": attached,
+            "busy": busy,
+            "queue_len": queue_len,
         })
     }
 
     fn admin_status(&self) -> Value {
         let view = self.view();
-        let name_of = |uuid| pull::name_of(&self.bot, uuid);
         let now = std::time::Instant::now();
+        let running_uuid = self.state.inner.lock().running_job.as_ref().map(|j| j.uuid);
+        let running_name = running_uuid.and_then(|u| pull::name_of(&self.bot, u));
+        let name_of = |uuid| {
+            if Some(uuid) == running_uuid {
+                running_name.clone()
+            } else {
+                pull::name_of(&self.bot, uuid)
+            }
+        };
         admin_status(&mut self.state.inner.lock(), view, name_of, now)
     }
 
@@ -410,7 +415,7 @@ impl api::Backend for BotApi {
     }
 
     fn disconnect(&self) -> bool {
-        let inner = &mut *self.state.inner.lock();
+        let mut inner = self.state.inner.lock();
         if inner.online_since.is_none() {
             // offline, waiting to rejoin: stay off until /connect
             let parked = crate::park_reconnect(&self.bot);
@@ -419,7 +424,7 @@ impl api::Backend for BotApi {
             }
             return parked;
         }
-        match &mut inner.autolog.pending {
+        let spawn = match &mut inner.autolog.pending {
             None => {
                 // like an autolog that never rejoins: only /connect (or a
                 // restart) brings the bot back
@@ -428,20 +433,25 @@ impl api::Backend for BotApi {
                     wait: None,
                 });
                 println!("disconnecting (asked through the API): staying offline");
-                let attached = attach_active(&self.bot, &self.state);
-                tokio::spawn(crate::autolog::leave(
-                    self.bot.clone(),
-                    self.state.clone(),
-                    attached,
-                    inner.session_id,
-                ));
+                Some(inner.session_id)
             }
             // an autolog with a wait is under way: the stop is for good now
             Some(plan) if plan.wait.is_some() => {
                 plan.wait = None;
                 println!("auto disconnect under way: staying offline (asked through the API)");
+                None
             }
-            Some(_) => {}
+            Some(_) => None,
+        };
+        drop(inner);
+        if let Some(session_id) = spawn {
+            let attached = attach_active(&self.bot, &self.state);
+            tokio::spawn(crate::autolog::leave(
+                self.bot.clone(),
+                self.state.clone(),
+                attached,
+                session_id,
+            ));
         }
         true
     }
@@ -465,7 +475,7 @@ impl api::Backend for BotApi {
         crate::set_base_name(&self.state, &mut inner, text)
     }
 
-    fn send_chat(&self, text: &str) -> Result<(), &'static str> {
+    fn send_chat(&self, text: &str) -> Result<(), api::ChatError> {
         let prefix = self
             .state
             .cfg()
@@ -496,18 +506,23 @@ impl api::Backend for BotApi {
             return Ok(());
         }
         if !self.bot.logged_in() {
-            return Err("the bot isn't online");
+            return Err(api::ChatError::Offline("the bot isn't online"));
         }
         println!("console: {text}");
         let attached = attach_active(&self.bot, &self.state);
-        let mut inner = self.state.inner.lock();
-        let tick = inner.tick;
-        match inner.outbox.send(attached, tick, text.to_owned()) {
-            Some(line) => self.bot.chat(line),
-            None if inner.outbox.new_dropped() => {
-                return Err("too much chat is waiting to go out");
+        let out = {
+            let mut inner = self.state.inner.lock();
+            let tick = inner.tick;
+            match inner.outbox.send(attached, tick, text.to_owned()) {
+                Some(line) => Some(line),
+                None if inner.outbox.new_dropped() => {
+                    return Err(api::ChatError::Full("too much chat is waiting to go out"));
+                }
+                None => None,
             }
-            None => {}
+        };
+        if let Some(line) = out {
+            self.bot.chat(line);
         }
         Ok(())
     }
@@ -530,11 +545,11 @@ fn console_command<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     if lower.starts_with("/pp ") {
         return Some(text[4..].trim());
     }
-    if !prefix.is_empty() {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            let rest = rest.trim();
-            return Some(if rest.is_empty() { "help" } else { rest });
-        }
+    if !prefix.is_empty()
+        && let Some(rest) = text.strip_prefix(prefix)
+    {
+        let rest = rest.trim();
+        return Some(if rest.is_empty() { "help" } else { rest });
     }
     None
 }
@@ -573,5 +588,42 @@ mod console_tests {
     #[test]
     fn codes_are_stripped() {
         assert_eq!(strip_codes("\u{a7}b[pp] \u{a7}cno"), "[pp] no");
+        assert_eq!(strip_codes("abc\u{a7}"), "abc");
+        assert_eq!(strip_codes("\u{a7}\u{a7}aok"), "aok");
+    }
+
+    #[test]
+    fn queued_cancel_records_failure_like_running_cancel() {
+        let player = uuid::Uuid::from_u128(1);
+        let hooks = crate::webhook::Webhooks::default();
+        let mut inner = super::Inner {
+            queue: crate::request::Queue::new(4),
+            ..Default::default()
+        };
+        let hold = crate::request::Hold::new(std::time::Instant::now(), crate::ARM_WINDOW, false);
+        inner
+            .queue
+            .push(crate::request::Job {
+                player: "Alice".into(),
+                uuid: player,
+                trapdoor: azalea::BlockPos::new(0, 65, 0),
+                pearl_uuid: uuid::Uuid::from_u128(99),
+                label: None,
+                hold: Some(hold),
+                from_public: false,
+            })
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        inner.waiters.insert(player, tx);
+        assert!(super::cancel(&mut inner, &hooks, player));
+        assert_eq!(
+            rx.blocking_recv().unwrap(),
+            crate::pull::Outcome::Failed(crate::pull::Reason::Cancelled)
+        );
+        assert_eq!(inner.last_failure.get(&player), Some(&crate::pull::Reason::Cancelled));
+        assert_eq!(inner.pulls, (0, 1));
+        assert!(inner.last_pull.is_some());
+        assert_eq!(inner.pull_states[&player].state, "failed");
+        assert_eq!(inner.pull_states[&player].reason, Some(crate::pull::Reason::Cancelled));
     }
 }

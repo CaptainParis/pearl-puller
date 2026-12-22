@@ -43,9 +43,6 @@ pub fn parse(content: &str, words_for: &Commands, strict: bool) -> Option<Comman
     }
 }
 
-/// An empty whitelist lets everyone pull their own chambers; otherwise only
-/// the listed players may use the bot at all.
-
 #[derive(Debug, PartialEq)]
 pub enum Deny {
     AlreadyQueued,
@@ -184,8 +181,10 @@ pub fn request_pull(
 pub const MAX_PULL_DISTANCE: i32 = 300;
 
 fn too_far(from: BlockPos, trapdoor: BlockPos) -> bool {
-    let (dx, dz) = (i64::from(from.x - trapdoor.x), i64::from(from.z - trapdoor.z));
-    dx * dx + dz * dz > i64::from(MAX_PULL_DISTANCE).pow(2)
+    let dx = i64::from(from.x) - i64::from(trapdoor.x);
+    let dz = i64::from(from.z) - i64::from(trapdoor.z);
+    let lim = i64::from(MAX_PULL_DISTANCE);
+    dx.abs() > lim || dz.abs() > lim || dx * dx + dz * dz > lim * lim
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -451,7 +450,15 @@ impl Replies {
 
     /// Whether `player` gets an answer of this `kind` now.
     pub fn reply(&mut self, player: Uuid, kind: &'static str, now: Instant) -> bool {
-        if self.last.len() >= PRUNE_AT {
+        let key = (player, kind);
+        if self
+            .last
+            .get(&key)
+            .is_some_and(|&last| now < last + self.cooldown)
+        {
+            return false;
+        }
+        if !self.last.contains_key(&key) && self.last.len() >= PRUNE_AT {
             let cooldown = self.cooldown;
             self.last.retain(|_, t| now < *t + cooldown);
             // all still in their cooldown (a long one): the oldest goes, so
@@ -461,14 +468,6 @@ impl Replies {
             {
                 self.last.remove(&oldest);
             }
-        }
-        let key = (player, kind);
-        if self
-            .last
-            .get(&key)
-            .is_some_and(|&last| now < last + self.cooldown)
-        {
-            return false;
         }
         self.last.insert(key, now);
         true
@@ -1132,5 +1131,39 @@ mod tests {
         );
         assert_eq!(r, Err(Refusal::OtherWorld));
         assert_eq!(r.unwrap_err().status(), 404);
+    }
+
+    #[test]
+    fn too_far_handles_extreme_coordinates() {
+        let a = BlockPos::new(i32::MAX, 64, 0);
+        let b = BlockPos::new(i32::MIN, 64, 0);
+        assert!(too_far(a, b));
+        assert!(!too_far(BlockPos::new(0, 64, 0), BlockPos::new(300, 64, 0)));
+        assert!(too_far(BlockPos::new(0, 64, 0), BlockPos::new(301, 64, 0)));
+    }
+
+    #[test]
+    fn full_reply_table_does_not_evict_others_on_spam() {
+        let t0 = Instant::now();
+        let mut replies = Replies::new(Duration::from_secs(60));
+        for i in 0..PRUNE_AT {
+            assert!(replies.reply(Uuid::from_u128(i as u128), "refused", t0));
+        }
+        let spammer = Uuid::from_u128(0);
+        assert!(!replies.reply(spammer, "refused", t0 + Duration::from_secs(1)));
+        assert_eq!(replies.last.len(), PRUNE_AT);
+        for i in 1..PRUNE_AT {
+            assert!(!replies.reply(Uuid::from_u128(i as u128), "refused", t0 + Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn outbox_due_guards_backward_tick_and_exact_gap() {
+        let mut ob = Outbox::default();
+        assert_eq!(ob.send(false, 100, "a".into()), Some("a".into()));
+        assert_eq!(ob.send(false, 100, "b".into()), None);
+        assert!(ob.due(50), "backward tick");
+        assert!(!ob.due(100 + OUTBOX_GAP - 1));
+        assert!(ob.due(100 + OUTBOX_GAP));
     }
 }

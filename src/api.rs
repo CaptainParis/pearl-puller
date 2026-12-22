@@ -93,9 +93,15 @@ pub trait Backend: Send + Sync {
     /// Chat lines the bot saw after line number `after` (admin console).
     fn chat_log(&self, after: u64) -> Value;
     /// Say something in chat as the bot (a `/command` too). Err: why not.
-    fn send_chat(&self, text: &str) -> Result<(), &'static str>;
+    fn send_chat(&self, text: &str) -> Result<(), ChatError>;
     /// Set the base name (`off` or empty clears it): the name now in use.
     fn set_base_name(&self, text: &str) -> Result<Option<String>, BaseNameError>;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ChatError {
+    Offline(&'static str),
+    Full(&'static str),
 }
 
 /// The admin console's text: 1 to 256 characters, no control characters.
@@ -335,7 +341,9 @@ pub fn authenticate(
         };
     }
     let player: Option<Uuid> = user.parse().ok().or_else(|| uuid_of(user));
-    let expected = player.and_then(|p| auth.users.get(&p));
+    let expected = player
+        .and_then(|p| auth.users.get(&p))
+        .filter(|e| !e.is_empty());
     // an unknown user costs one comparison too, like a wrong password
     let matches = same(
         expected.map_or(&[][..], |e| e.as_bytes()),
@@ -364,43 +372,60 @@ pub struct Request {
 /// Errors are HTTP status codes.
 pub async fn read_request<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Request, u16> {
     let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
-        let room = (MAX_HEAD + 1 - head.len()) as u64;
-        let n = (&mut *r).take(room).read_until(b'\n', &mut head).await;
-        match n {
+    loop {
+        let start = head.len();
+        let room = (MAX_HEAD + 1 - start) as u64;
+        match (&mut *r).take(room).read_until(b'\n', &mut head).await {
             Ok(0) | Err(_) => return Err(400),
             Ok(_) if head.len() > MAX_HEAD => return Err(431),
             Ok(_) => {}
         }
+        let line = &head[start..];
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
     }
     let head = std::str::from_utf8(&head).map_err(|_| 400u16)?;
     let mut lines = head.lines();
-    let mut start = lines.next().unwrap_or_default().split(' ');
+    let request_line = lines.next().unwrap_or_default();
+    if request_line.contains('\r') {
+        return Err(400);
+    }
+    let mut start = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (start.next(), start.next(), start.next(), start.next())
     else {
         return Err(400);
     };
-    if !version.starts_with("HTTP/1.") {
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(400);
     }
     let (mut authorization, mut length, mut browser) = (None, None::<usize>, false);
     for line in lines.take_while(|l| !l.is_empty()) {
+        if line.contains('\r') {
+            return Err(400);
+        }
         let (name, value) = line.split_once(':').ok_or(400u16)?;
-        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+            return Err(400);
+        }
         let sec_fetch = name
             .as_bytes()
             .get(..10)
             .is_some_and(|start| start.eq_ignore_ascii_case(b"sec-fetch-"));
         if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(value.trim().to_owned());
+            authorization = Some(value.trim_matches([' ', '\t']).to_owned());
         } else if name.eq_ignore_ascii_case("content-length") {
             // two lengths (even equal ones) are how requests get smuggled
             // past a proxy that reads the other one
             if length.is_some() {
                 return Err(400);
             }
-            length = Some(value.trim().parse().map_err(|_| 400u16)?);
+            let v = value.trim_matches([' ', '\t']);
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
+            length = Some(v.parse().map_err(|_| 400u16)?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(501);
         } else if name.eq_ignore_ascii_case("origin") || sec_fetch {
@@ -562,8 +587,8 @@ fn route_admin(
             };
             match backend.send_chat(text) {
                 Ok(()) => (200, json!({"result": "sent"}).to_string()),
-                Err(why) if why.contains("waiting") => (409, failed("chat_full", why)),
-                Err(why) => (409, failed("bot_offline", why)),
+                Err(ChatError::Full(why)) => (409, failed("chat_full", why)),
+                Err(ChatError::Offline(why)) => (409, failed("bot_offline", why)),
             }
         }
         ("POST", "/base_name") => {
@@ -916,7 +941,7 @@ mod tests {
         fn chat_log(&self, after: u64) -> Value {
             json!({"after": after})
         }
-        fn send_chat(&self, text: &str) -> Result<(), &'static str> {
+        fn send_chat(&self, text: &str) -> Result<(), ChatError> {
             self.said.lock().push(text.to_owned());
             Ok(())
         }
@@ -1768,5 +1793,85 @@ mod tests {
         drop(held);
         assert!(per_ip.take(ip(1)).is_some());
         assert!(per_ip.0.lock().get(&ip(1)).is_none_or(|n| *n <= 1));
+    }
+
+    #[tokio::test]
+    async fn base_name_route_validates_and_clears() {
+        let (a, b) = (auth(), Fake::default());
+        let admin = || basic("admin", "adminpw");
+        let post = |body: &[u8]| {
+            let mut raw = format!(
+                "POST /base_name HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+                admin(),
+                body.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            raw
+        };
+        let (code, body) = exchange_from(&post(b"hogwarts"), None, &a, &b).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"base_name\":\"hogwarts\""), "{body}");
+        let (code, body) = exchange_from(&post(b"off"), None, &a, &b).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"base_name\":null"), "{body}");
+        let (code, body) = exchange_from(&post(b""), None, &a, &b).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"base_name\":null"), "{body}");
+        let (code, body) = exchange_from(&post(b"bad name"), None, &a, &b).await;
+        assert_eq!(code, 400);
+        assert!(body.contains("bad_base_name"), "{body}");
+        let (code, _) = exchange_from(&post(&[0xff]), None, &a, &b).await;
+        assert_eq!(code, 400);
+        let get = format!("GET /base_name HTTP/1.1\r\nAuthorization: {}\r\n\r\n", admin());
+        assert_eq!(exchange_from(get.as_bytes(), None, &a, &b).await.0, 405);
+        let alice = format!("POST /base_name HTTP/1.1\r\nAuthorization: {}\r\n\r\n", basic("alice", "pw"));
+        assert_eq!(exchange_from(alice.as_bytes(), None, &a, &b).await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn read_request_rejects_smuggling_forms() {
+        for raw in [
+            b"GET / HTTP/1.1\r\nContent-Length : 0\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\n: val\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nContent-Length: +2\r\n\r\nhi".as_slice(),
+            b"GET / HTTP/1.1\r\nX-A: 1\rOrigin: http://evil\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi".as_slice(),
+            b"GET / HTTP/1.999\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nX-Bad: \xff\r\n\r\n".as_slice(),
+        ] {
+            let mut r = tokio::io::BufReader::new(raw);
+            assert_eq!(read_request(&mut r).await, Err(400), "{:?}", String::from_utf8_lossy(raw));
+        }
+        let mut mixed = tokio::io::BufReader::new(b"GET / HTTP/1.0\nHost: a\n\r\n".as_slice());
+        assert_eq!(read_request(&mut mixed).await.unwrap().method, "GET");
+    }
+
+    #[test]
+    fn empty_password_in_users_is_rejected() {
+        let mut a = auth();
+        a.users.insert(ALICE, String::new());
+        let h = basic(&ALICE.to_string(), "");
+        assert_eq!(authenticate(Some(&h), &a, |_| None), Err(401));
+    }
+
+    #[test]
+    fn acts_table_prunes_and_caps() {
+        let mut acts = Acts::default();
+        let t0 = Instant::now();
+        for i in 0..MAX_TRACKED_PLAYERS {
+            assert!(acts.allow(Uuid::from_u128(i as u128), t0));
+        }
+        assert!(!acts.allow(Uuid::from_u128(99_999), t0));
+        assert!(acts.allow(Uuid::from_u128(99_999), t0 + ACT_WINDOW));
+    }
+
+    #[test]
+    fn chat_text_handles_utf8_and_controls() {
+        assert!(chat_text(&"😀".repeat(256).into_bytes()).is_some());
+        assert!(chat_text(&"😀".repeat(257).into_bytes()).is_none());
+        assert!(chat_text(b"hi\0").is_none());
+        assert!(chat_text(b"hi\x7f").is_none());
+        assert!(chat_text("hi§a".as_bytes()).is_none());
     }
 }

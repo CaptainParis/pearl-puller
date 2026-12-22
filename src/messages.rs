@@ -180,7 +180,7 @@ impl Messages {
     /// Every template the bot may say, with its config key (the two unused
     /// ones too: they are checked like the rest).
     pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let own: [(&'static str, &str); 25] = [
+        let own: [(&'static str, &str); 26] = [
             ("saved", &self.saved),
             ("limit_reached", &self.limit_reached),
             ("on_my_way", &self.on_my_way),
@@ -204,12 +204,11 @@ impl Messages {
             ("reply_cooldown", &self.reply_cooldown),
             ("pulled", &self.pulled),
             ("pulled_unseen", &self.pulled_unseen),
+            ("pulled_public", &self.pulled_public),
             ("failed", &self.failed),
             ("restarting", &self.restarting),
         ];
-        own.into_iter()
-            .chain([("pulled_public", self.pulled_public.as_str())])
-            .chain(self.reasons.all())
+        own.into_iter().chain(self.reasons.all())
     }
 
     /// Format `template` filling optional `{label}` (collapsing empty parens or
@@ -441,5 +440,34 @@ mod tests {
             m.outcome_for(Outcome::Pulled, Some("base")),
             "pulled (base)"
         );
+        let labelled = Messages {
+            pulled: s("pulled {label}"),
+            failed: s("failed {label}: {reason}"),
+            ..Messages::default()
+        };
+        assert_eq!(labelled.outcome_for(Outcome::Pulled, Some("base")), "pulled base");
+        assert_eq!(
+            labelled.outcome_for(Outcome::Failed(Reason::Stuck), Some("base")),
+            "failed base: server didn't answer in time"
+        );
+        let silent = Messages {
+            pulled: s(""),
+            failed: s(""),
+            ..Messages::default()
+        };
+        assert_eq!(silent.outcome_for(Outcome::Pulled, Some("base")), "");
+        assert_eq!(
+            silent.outcome_for(Outcome::Failed(Reason::Stuck), Some("base")),
+            ""
+        );
+    }
+
+    #[test]
+    fn refusal_covers_hold_and_away_variants() {
+        let m = Messages::default();
+        assert_eq!(m.refusal(&Refusal::Away), m.away);
+        assert_eq!(m.refusal(&Refusal::Denied(Deny::TooManyArmed)), m.queue_full);
+        assert_eq!(m.refusal(&Refusal::Denied(Deny::TooSoon)), Deny::TooSoon.to_string());
+        assert_eq!(m.refusal(&Refusal::Denied(Deny::HoldLimit)), Deny::HoldLimit.to_string());
     }
 }
