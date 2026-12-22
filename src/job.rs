@@ -78,7 +78,7 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
             crate::config::at(job.trapdoor)
         );
     }
-    {
+    let next_waiting = {
         let attached = attach_active(&bot, &state);
         let mut inner = state.inner.lock();
         finish(
@@ -97,10 +97,10 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         // the job is over for the player (the walk home isn't theirs): a new
         // request may queue, and /status no longer says in_queue
         inner.running_job = None;
-    }
+        !inner.queue.is_empty()
+    };
     // no pearls to hand over (no supply barrel, or it ran dry): no wait;
     // someone else waiting goes first too: their pull beats a courtesy
-    let next_waiting = !state.inner.lock().queue.is_empty();
     let drop_n = state.cfg().drop_pearls;
     if outcome == Outcome::Pulled
         && arrived
@@ -304,7 +304,7 @@ pub(super) fn drop_stale_on_disconnect(hooks: &Webhooks, inner: &mut Inner) {
 }
 
 fn near_xz(a: BlockPos, b: BlockPos) -> bool {
-    (a.x - b.x).abs() <= HOME_MAX && (a.z - b.z).abs() <= HOME_MAX
+    a.x.abs_diff(b.x) <= HOME_MAX as u32 && a.z.abs_diff(b.z) <= HOME_MAX as u32
 }
 
 /// Settles home once, near chambers, on first job/restock out.
@@ -315,12 +315,13 @@ pub(super) fn settle_home_here(bot: &Client, state: &State) {
     }
     let Ok(here) = bot.position() else { return };
     let dim = bot.world_name().ok().map(|w| w.to_string());
-    settle_home(
-        &mut state.inner.lock(),
-        state.cfg().home,
-        BlockPos::from(here),
-        dim.as_deref(),
-    );
+    let cfg = state.cfg();
+    let mut inner = state.inner.lock();
+    let had = inner.home.is_some();
+    settle_home(&mut inner, cfg.home, BlockPos::from(here), dim.as_deref());
+    if !had && inner.home.is_some() {
+        crate::guest::sync(state, &mut inner, Some(&cfg), &cfg);
+    }
 }
 
 pub(super) fn settle_home(
@@ -424,35 +425,185 @@ pub(super) async fn walk_home_stoppable(
 
 fn log_missing_pearl(bot: &Client, job: &Job) {
     let trapdoor = job.trapdoor.center();
+    let in_index = bot.entity_by_uuid(job.pearl_uuid).is_some();
+    let mut ecs = bot.ecs.write();
+    let mut query = ecs.query_filtered::<(
+        &azalea::entity::Position,
+        &azalea::entity::EntityUuid,
+        &azalea::core::entity_id::MinecraftEntityId,
+    ), azalea::ecs::prelude::With<azalea::entity::metadata::EnderPearl>>();
+    let close = query
+        .iter(&ecs)
+        .filter(|(pos, _, _)| (**pos).distance_to(trapdoor) <= 6.0);
+    if !crate::config::log_coords() {
+        let count = close.count();
+        println!(
+            "missing pearl {} (in_index {in_index}, nearby_pearls {count})",
+            job.pearl_uuid
+        );
+        return;
+    }
+    let nearby: Vec<_> = close
+        .map(|(pos, uuid, id)| (**uuid, id.0, BlockPos::from(**pos)))
+        .collect();
+    drop(ecs);
     let dist_str = bot.position().ok().map_or_else(
         || "?".to_owned(),
         |p| format!("{:.1}", p.distance_to(trapdoor)),
     );
-    let in_index = bot.entity_by_uuid(job.pearl_uuid).is_some();
-    let nearby: Vec<_> = {
-        let mut ecs = bot.ecs.write();
-        let mut query = ecs.query_filtered::<(
-            &azalea::entity::Position,
-            &azalea::entity::EntityUuid,
-            &azalea::core::entity_id::MinecraftEntityId,
-        ), azalea::ecs::prelude::With<azalea::entity::metadata::EnderPearl>>(
-        );
-        query
-            .iter(&ecs)
-            .filter(|(pos, _, _)| (**pos).distance_to(trapdoor) <= 6.0)
-            .map(|(pos, uuid, id)| (**uuid, id.0, BlockPos::from(**pos)))
-            .collect()
-    };
-    if !crate::config::log_coords() {
-        println!(
-            "missing pearl {} (in_index {in_index}, nearby_pearls {})",
-            job.pearl_uuid,
-            nearby.len()
-        );
-        return;
-    }
     println!(
         "missing pearl {} at {} (bot dist {}, in_index {}, nearby_pearls {:?})",
         job.pearl_uuid, job.trapdoor, dist_str, in_index, nearby
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::pull::Reason;
+    use crate::registry::Chamber;
+
+    fn test_job(uuid: Uuid, trapdoor: BlockPos) -> Job {
+        Job {
+            player: "Steve".into(),
+            uuid,
+            trapdoor,
+            pearl_uuid: Uuid::from_u128(99),
+            label: None,
+            hold: None,
+            from_public: false,
+        }
+    }
+
+    fn test_chamber(uuid: Uuid, trapdoor: BlockPos, dim: &str) -> Chamber {
+        Chamber {
+            pos: trapdoor.down(1),
+            trapdoor,
+            owner: uuid,
+            pearl_uuid: Uuid::from_u128(99),
+            label: None,
+            owner_name: None,
+            seen_at: 0,
+            dimension: Some(dim.to_owned()),
+            removed_at: None,
+        }
+    }
+
+    #[test]
+    fn conclude_marks_expired_failed_and_pulled() {
+        let me = Uuid::from_u128(1);
+        let td = BlockPos::new(0, 65, 0);
+        let job = test_job(me, td);
+        let hooks = Webhooks::default();
+        let mut inner = Inner::default();
+        inner
+            .registry
+            .upsert(test_chamber(me, td, "minecraft:overworld"));
+        inner
+            .registry
+            .upsert(test_chamber(me, td, "minecraft:the_nether"));
+
+        for reason in [Reason::Expired, Reason::StandbyExpired] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            inner.waiters.insert(me, tx);
+            conclude(&hooks, &mut inner, &job, Outcome::Failed(reason), None);
+            assert_eq!(inner.pull_states[&me].state, "expired");
+            assert_eq!(inner.pull_states[&me].reason, Some(reason));
+            assert_eq!(inner.last_failure.get(&me), Some(&reason));
+            assert_eq!(rx.blocking_recv().unwrap(), Outcome::Failed(reason));
+        }
+        assert_eq!(inner.pulls, (0, 2));
+        assert_eq!(inner.registry.chambers.len(), 2);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        inner.waiters.insert(me, tx);
+        conclude(
+            &hooks,
+            &mut inner,
+            &job,
+            Outcome::Pulled,
+            Some("minecraft:overworld"),
+        );
+        assert_eq!(inner.pull_states[&me].state, "pulled");
+        assert_eq!(inner.pull_states[&me].reason, None);
+        assert!(!inner.last_failure.contains_key(&me));
+        assert_eq!(inner.pulls, (1, 2));
+        assert_eq!(rx.blocking_recv().unwrap(), Outcome::Pulled);
+        assert_eq!(inner.registry.chambers.len(), 1);
+        assert_eq!(inner.registry.chambers[0].dimension(), "minecraft:the_nether");
+    }
+
+    #[test]
+    fn near_xz_boundaries_and_extreme_coords() {
+        let origin = BlockPos::new(0, 64, 0);
+        assert!(near_xz(origin, BlockPos::new(HOME_MAX, 0, -HOME_MAX)));
+        assert!(!near_xz(origin, BlockPos::new(HOME_MAX + 1, 0, 0)));
+        assert!(!near_xz(origin, BlockPos::new(0, 0, -(HOME_MAX + 1))));
+        assert!(!near_xz(
+            BlockPos::new(i32::MIN, 64, 0),
+            BlockPos::new(0, 64, 0)
+        ));
+        assert!(!near_xz(
+            BlockPos::new(i32::MIN, 64, i32::MAX),
+            BlockPos::new(i32::MAX, 64, i32::MIN)
+        ));
+    }
+
+    #[test]
+    fn home_to_walk_skips_only_when_attached_or_more_jobs() {
+        let home = Some(BlockPos::new(1, 64, 1));
+        assert_eq!(
+            home_to_walk(Outcome::Failed(Reason::Attached), home, false),
+            None
+        );
+        assert_eq!(home_to_walk(Outcome::Pulled, home, true), None);
+        assert_eq!(
+            home_to_walk(Outcome::Failed(Reason::Flipped), home, false),
+            home
+        );
+        assert_eq!(
+            home_to_walk(Outcome::Failed(Reason::Unreachable), home, false),
+            home
+        );
+        assert_eq!(
+            home_to_walk(Outcome::Failed(Reason::Cancelled), home, false),
+            home
+        );
+    }
+
+    #[tokio::test]
+    async fn walk_home_prefers_attached_then_new_job() {
+        let stopped = std::cell::Cell::new(false);
+        let res = walk_home(
+            std::future::ready(true),
+            std::future::ready(()),
+            std::future::ready(()),
+            || stopped.set(true),
+        )
+        .await;
+        assert_eq!(res, Home::Attached);
+        assert!(stopped.get());
+
+        let stopped = std::cell::Cell::new(false);
+        let res = walk_home(
+            std::future::ready(true),
+            std::future::pending(),
+            std::future::ready(()),
+            || stopped.set(true),
+        )
+        .await;
+        assert_eq!(res, Home::NewJob);
+        assert!(stopped.get());
+
+        let res = walk_home(
+            std::future::ready(true),
+            std::future::pending(),
+            std::future::pending(),
+            || {},
+        )
+        .await;
+        assert_eq!(res, Home::Arrived);
+    }
 }

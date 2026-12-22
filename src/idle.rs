@@ -28,11 +28,13 @@ use azalea_registry::builtin::{EntityKind, ItemKind};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{act, supplies};
+use crate::{
+    act,
+    supplies::{self, HOTBAR_START},
+};
 
 /// Player inventory menu slots.
 pub(crate) const OFFHAND: usize = 45;
-const HOTBAR_START: usize = 36;
 /// The swap target that means the offhand.
 const OFFHAND_SWAP: u8 = 40;
 /// The hotbar slot a weapon from the main inventory is moved to.
@@ -602,9 +604,7 @@ pub fn best_weapon_of(
     material: WeaponMaterial,
 ) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
-    for slot in (HOTBAR_START..=*supplies::INVENTORY.end())
-        .chain(*supplies::INVENTORY.start()..HOTBAR_START)
-    {
+    for slot in supplies::slots_hotbar_first() {
         let Some(item) = slots.at(slot) else { continue };
         let Some(rank) = WEAPONS.iter().position(|(w, t, m)| {
             *w == item.kind()
@@ -813,9 +813,7 @@ pub fn armor_step(slots: &(impl supplies::Slots + ?Sized)) -> Option<ArmorMove> 
             _ => 0,
         };
         let mut best: Option<(usize, usize)> = None;
-        for slot in (HOTBAR_START..=*supplies::INVENTORY.end())
-            .chain(*supplies::INVENTORY.start()..HOTBAR_START)
-        {
+        for slot in supplies::slots_hotbar_first() {
             let rank = slots
                 .at(slot)
                 .and_then(|item| armor_rank(part, item.kind()))

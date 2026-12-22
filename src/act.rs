@@ -235,5 +235,9 @@ mod tests {
         assert!(!standing(Vec3::new(0.0, -0.0784, -0.02)));
         assert!(!standing(Vec3::new(0.0, -0.5, 0.0)), "falling");
         assert!(!standing(Vec3::new(0.0, 0.42, 0.0)), "jumping");
+        assert!(!standing(Vec3::new(f64::NAN, 0.0, 0.0)), "NaN");
+        assert!(!standing(Vec3::new(0.003, 0.0, 0.0)));
+        assert!(!standing(Vec3::new(0.0, -0.1, 0.0)));
+        assert!(standing(Vec3::new(0.0029, -0.099, -0.0029)));
     }
 }

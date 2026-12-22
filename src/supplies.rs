@@ -22,7 +22,12 @@ use crate::act;
 
 /// Player inventory menu slots: main inventory then hotbar.
 pub(crate) const INVENTORY: std::ops::RangeInclusive<usize> = 9..=44;
-const HOTBAR_START: usize = 36;
+pub(crate) const HOTBAR_START: usize = 36;
+
+/// Inventory slot indices with the hotbar first (no swap needed), then main inventory.
+pub(crate) fn slots_hotbar_first() -> impl Iterator<Item = usize> {
+    (HOTBAR_START..=*INVENTORY.end()).chain(*INVENTORY.start()..HOTBAR_START)
+}
 /// The hotbar slot food is moved to for eating, when none is in the hotbar.
 const EAT_SLOT: u8 = 8;
 /// The longest to wait for the food bar to go up. Eating takes 32 server
@@ -155,7 +160,7 @@ pub fn hungry(cfg: &SuppliesConfig, food: u32, hp: f32) -> bool {
 }
 
 pub fn is_pearl(item: &ItemStack) -> bool {
-    item.kind() == ItemKind::EnderPearl
+    !item.is_empty() && item.kind() == ItemKind::EnderPearl
 }
 
 /// Anything with a food component: [`SuppliesConfig::is_food`] says which
@@ -187,15 +192,13 @@ pub fn count(slots: &(impl Slots + ?Sized), want: impl Fn(&ItemStack) -> bool) -
         .filter_map(|i| slots.at(i))
         .filter(|s| want(s))
         .map(|s| s.count().max(0) as u32)
-        .sum()
+        .fold(0u32, u32::saturating_add)
 }
 
 /// The inventory slot to use an item from: the hotbar first (no swap
 /// needed), else the main inventory.
 pub fn find(slots: &(impl Slots + ?Sized), want: impl Fn(&ItemStack) -> bool) -> Option<usize> {
-    let hotbar = HOTBAR_START..=*INVENTORY.end();
-    let main = *INVENTORY.start()..HOTBAR_START;
-    hotbar.chain(main).find(|&i| slots.at(i).is_some_and(&want))
+    slots_hotbar_first().find(|&i| slots.at(i).is_some_and(&want))
 }
 
 /// The barrel slots to shift-click so the bot has at least `want` pearls
@@ -211,10 +214,10 @@ pub fn plan_take(
     for (i, item) in barrel.iter().enumerate() {
         let n = item.count().max(0) as u32;
         if is_pearl(item) && pearls < want_pearls {
-            pearls += n;
+            pearls = pearls.saturating_add(n);
             take.push(i);
         } else if is_food(item) && food < want_food {
-            food += n;
+            food = food.saturating_add(n);
             take.push(i);
         }
     }
@@ -280,10 +283,13 @@ pub fn eat_need(bot: &Client, cfg: &SuppliesConfig) -> Need {
         return Need::No;
     }
     // a container is open: the slots are its, and a meal would fail
-    if !bot.component::<Inventory>().is_ok_and(|i| i.id == 0) {
+    let Ok(inv) = bot.component::<Inventory>() else {
+        return Need::No;
+    };
+    if inv.id != 0 {
         return Need::No;
     }
-    if with_inventory(bot, |m| find(m, |s| cfg.is_food(s)).is_some()) {
+    if find(&*inv.inventory_menu, |s| cfg.is_food(s)).is_some() {
         Need::Food
     } else {
         Need::NoFood(h.food)
@@ -333,11 +339,20 @@ pub async fn eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
         bot.wait_ticks(2).await;
         EAT_SLOT
     };
-    let food = |bot: &Client| bot.hunger().map(|h| h.food).unwrap_or_default();
-    let before = food(bot);
+    let Ok(before) = bot.hunger().map(|h| h.food) else {
+        return false;
+    };
     bot.set_selected_hotbar_slot(hotbar);
     // the server must have the new slot before the item in it is used
     bot.wait_ticks(act::AIM_TICKS).await;
+    if !bot.logged_in()
+        || !with_inventory(bot, |m| {
+            m.slot(HOTBAR_START + usize::from(hotbar))
+                .is_some_and(|s| cfg.is_food(s))
+        })
+    {
+        return false;
+    }
     if !act::use_item(bot) {
         return false;
     }
@@ -345,17 +360,22 @@ pub async fn eat(bot: &Client, cfg: &SuppliesConfig) -> bool {
     let mut min_food = before;
     let bar_went_up = async {
         loop {
-            let now = food(bot);
+            if !bot.logged_in() {
+                return false;
+            }
+            let Ok(now) = bot.hunger().map(|h| h.food) else {
+                return false;
+            };
             if now > min_food {
-                break;
+                return true;
             }
             min_food = min_food.min(now);
             bot.wait_ticks(1).await;
         }
     };
-    let ate = tokio::time::timeout(EAT_WAIT, bar_went_up).await.is_ok();
-    if ate {
-        // the server ended the meal itself: nothing to let go
+    let ate = matches!(tokio::time::timeout(EAT_WAIT, bar_went_up).await, Ok(true));
+    if ate || !bot.logged_in() {
+        // the server ended the meal itself (or dropped us): nothing to let go
         release.disarm();
     }
     ate
@@ -380,6 +400,9 @@ pub async fn drop_pearls(bot: &Client, player: Uuid, n: u32) -> u32 {
     };
     let mut dropped = 0;
     while dropped < n {
+        if !bot.logged_in() {
+            break;
+        }
         let Some(slot) = find_to_click(bot, |m| find(m, is_pearl)) else {
             break;
         };
@@ -610,5 +633,31 @@ mod tests {
         assert_eq!(c.barrel, Some(BlockPos::new(1, 64, 2)));
         assert_eq!((c.keep_pearls, c.keep_food, c.eat_below), (16, 16, 14));
         assert!(serde_json::from_str::<SuppliesConfig>(r#"{"typo": 1}"#).is_err());
+    }
+
+    #[test]
+    fn huge_counts_saturate_and_empty_pearl_is_ignored() {
+        let slots = inventory_with(&[
+            (10, ItemKind::EnderPearl, i32::MAX),
+            (11, ItemKind::EnderPearl, i32::MAX),
+            (12, ItemKind::EnderPearl, i32::MAX),
+        ]);
+        assert_eq!(count(&slots[..], is_pearl), u32::MAX);
+        let take = plan_take(&slots[10..13], (0, u32::MAX), (0, 0), |_| false);
+        assert_eq!(take, [0, 1, 2]);
+        let zero = ItemStack::new(ItemKind::EnderPearl, 0);
+        assert!(!is_pearl(&zero));
+    }
+
+    #[test]
+    fn food_checks_bounds_dups_chorus_and_nan() {
+        let mut over: SuppliesConfig = serde_json::from_str(r#"{"eat_below": 21}"#).unwrap();
+        assert!(over.check().is_err());
+        let dup = checked(r#"{"food_mode": "whitelist", "food_list": ["bread", "minecraft:bread"]}"#);
+        assert_eq!(dup.food_kinds.len(), 1);
+        let chorus = checked(r#"{"food_mode": "whitelist", "food_list": ["chorus_fruit"]}"#);
+        assert!(!chorus.is_food(&stack(ItemKind::ChorusFruit, 1)));
+        let hp_only = checked(r#"{"eat_below": 0, "eat_health": 10}"#);
+        assert!(!hungry(&hp_only, 15, f32::NAN));
     }
 }

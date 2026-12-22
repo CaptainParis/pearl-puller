@@ -163,25 +163,23 @@ impl Tracker {
         if self.pending_ids.is_empty() {
             return;
         }
-        let mut resolved = Vec::new();
-        for &id in &self.pending_ids {
+        self.pending_ids.retain(|&id| {
             let Some(pearl) = self.pearls.get_mut(&id) else {
-                continue;
+                return false;
             };
-            if let Owner::Pending(thrower) = pearl.owner {
-                if let Some(uuid) = lookup(thrower) {
-                    pearl.owner = Owner::Known(uuid);
-                } else if tick.saturating_sub(pearl.first_seen) >= OWNER_LOOKUP_TICKS {
-                    pearl.owner = Owner::Unknown;
-                } else {
-                    continue;
-                }
-                resolved.push(id);
+            let Owner::Pending(thrower) = pearl.owner else {
+                return false;
+            };
+            if let Some(uuid) = lookup(thrower) {
+                pearl.owner = Owner::Known(uuid);
+                false
+            } else if tick.saturating_sub(pearl.first_seen) >= OWNER_LOOKUP_TICKS {
+                pearl.owner = Owner::Unknown;
+                false
+            } else {
+                true
             }
-        }
-        for id in resolved {
-            self.pending_ids.remove(&id);
-        }
+        });
     }
 
     /// Whether any pearl is currently tracked.
@@ -206,12 +204,13 @@ impl Tracker {
             };
             let age = tick.saturating_sub(pearl.first_seen);
             if age > SETTLE_GIVE_UP_TICKS {
+                pearl.ignored = true;
                 return false;
             }
             let pending = matches!(pearl.owner, Owner::Pending(_));
             let due = pearl
                 .last_try
-                .is_none_or(|t| tick >= t + SETTLE_RETRY_TICKS);
+                .is_none_or(|t| tick >= t.saturating_add(SETTLE_RETRY_TICKS));
             if (SETTLE_TICKS..=SETTLE_GIVE_UP_TICKS).contains(&age)
                 && due
                 && pearl.loose()
@@ -306,6 +305,16 @@ const THIN: [BlockKind; 3] = [
 /// water when waterlogged, else air.
 pub fn column_cell(state: BlockState) -> Cell {
     let kind = BlockKind::from(state);
+    match kind {
+        BlockKind::Air | BlockKind::CaveAir | BlockKind::VoidAir => return Cell::Air,
+        BlockKind::Water
+        | BlockKind::BubbleColumn
+        | BlockKind::Kelp
+        | BlockKind::KelpPlant
+        | BlockKind::Seagrass
+        | BlockKind::TallSeagrass => return Cell::Water,
+        _ => {}
+    }
     let waterlogged = state.property::<Waterlogged>().unwrap_or_default();
     if is_pull_trapdoor(kind) {
         return Cell::Trapdoor { waterlogged };
@@ -316,18 +325,11 @@ pub fn column_cell(state: BlockState) -> Cell {
         || WOOL_CARPETS.contains(&kind)
         || THIN.contains(&kind)
         || open_gate();
-    match kind {
-        BlockKind::Air | BlockKind::CaveAir | BlockKind::VoidAir => Cell::Air,
-        BlockKind::Water
-        | BlockKind::BubbleColumn
-        | BlockKind::Kelp
-        | BlockKind::KelpPlant
-        | BlockKind::Seagrass
-        | BlockKind::TallSeagrass => Cell::Water,
-        _ if passable && waterlogged => Cell::Water,
-        _ if passable => Cell::Air,
-        _ if waterlogged => Cell::Waterlogged,
-        _ => Cell::Solid,
+    match (passable, waterlogged) {
+        (true, true) => Cell::Water,
+        (true, false) => Cell::Air,
+        (false, true) => Cell::Waterlogged,
+        (false, false) => Cell::Solid,
     }
 }
 
@@ -786,5 +788,29 @@ mod tests {
         assert!(t.take_settled(10 + SETTLE_GIVE_UP_TICKS + 1).is_empty());
         assert!(t.loose_ids.is_empty());
         assert_eq!(t.next_scan, u64::MAX);
+        counts_hold(&t);
+    }
+
+    #[test]
+    fn pending_pearl_waits_past_settle_ticks_then_resolves() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |_| None);
+        assert!(t.take_settled(SETTLE_TICKS).is_empty());
+        assert_eq!(t.next_scan, SETTLE_TICKS + 1);
+        t.resolve_owners(SETTLE_TICKS + 1, |id| (id == 7).then_some(uuid(1)));
+        assert_eq!(t.take_settled(SETTLE_TICKS + 1), vec![(1, uuid(100))]);
+        counts_hold(&t);
+    }
+
+    #[test]
+    fn re_adding_existing_id_keeps_counts_consistent() {
+        let mut t = Tracker::default();
+        t.add(1, uuid(100), 7, None, 0, |_| None);
+        t.set_trapdoor(1, BlockPos::new(0, 65, 0));
+        t.add(1, uuid(101), 8, None, 5, |_| Some(uuid(2)));
+        counts_hold(&t);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.pending_ids.len(), 0);
+        assert_eq!(t.loose_ids.len(), 1);
     }
 }

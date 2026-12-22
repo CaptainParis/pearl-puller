@@ -180,10 +180,11 @@ impl Registry {
     pub fn upsert(&mut self, mut c: Chamber) -> bool {
         // the same pearl saved under another trapdoor (the chamber got a
         // second trapdoor since) is this chamber now, label and all
-        if let Some(i) = self
-            .chambers
-            .iter()
-            .position(|old| old.pearl_uuid == c.pearl_uuid && old.trapdoor != c.trapdoor)
+        if !c.pearl_uuid.is_nil()
+            && let Some(i) = self
+                .chambers
+                .iter()
+                .position(|old| old.pearl_uuid == c.pearl_uuid && old.trapdoor != c.trapdoor)
         {
             let old = self.chambers.remove(i);
             if old.owner == c.owner {
@@ -219,7 +220,9 @@ impl Registry {
             }
             Some(old) => {
                 if old.owner == c.owner {
-                    c.label = old.label.take();
+                    if c.label.is_none() {
+                        c.label = old.label.take();
+                    }
                     if c.owner_name.is_none() {
                         c.owner_name = old.owner_name.take();
                     }
@@ -333,13 +336,6 @@ impl Registry {
         {
             c.removed_at.get_or_insert(tick);
         }
-    }
-
-    /// Whether a sweep of `dimension` could drop anything or has a removal
-    /// to decide, so an idle bot with no chambers there skips it (and the
-    /// world lock it takes).
-    pub fn has_any_in(&self, dimension: &str) -> bool {
-        self.chambers.iter().any(|c| c.dimension() == dimension)
     }
 
     /// Drop chambers in `dimension` whose trapdoor is gone, or whose pearl was removed long ago with owner online.
@@ -457,25 +453,45 @@ impl Registry {
         self.chambers.iter().any(|c| c.owner == owner)
     }
 
-    /// Label the owner's newest chamber in `dimension`. Fails if the label
-    /// isn't one the API takes ([`valid_label`]) or the owner has none there.
-    /// Forget every chamber (a new station). The chambers are written to a
-    /// backup first (`chambers.json.bak-<unix time>`, never overwritten), so
-    /// a reset can be undone by putting it back. The backup's name, if any.
-    pub fn reset(&mut self, now: u64) -> io::Result<Option<PathBuf>> {
-        let backup = (!self.chambers.is_empty())
-            .then(|| self.path.with_extension(format!("json.bak-{now}")));
-        if let Some(b) = &backup {
-            let bytes = serde_json::to_vec_pretty(&self.chambers).map_err(io::Error::other)?;
-            write_private(b, &bytes)?;
+    /// Plan a backup of the chambers before clearing them (`chambers.json.bak-<unix time>`,
+    /// never overwriting an existing backup). Returns `None` if there are no chambers.
+    pub fn backup_plan(&self, now: u64) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
+        if self.chambers.is_empty() {
+            return Ok(None);
         }
+        let mut path = self.path.with_extension(format!("json.bak-{now}"));
+        let mut n = 1u32;
+        while path.exists() {
+            path = self.path.with_extension(format!("json.bak-{now}-{n}"));
+            n += 1;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.chambers).map_err(io::Error::other)?;
+        Ok(Some((path, bytes)))
+    }
+
+    /// Clear every chamber and pending label/removal state.
+    pub fn clear_all(&mut self) {
         self.chambers.clear();
         self.used_labels.clear();
         self.gone.clear();
         self.dirty = true;
-        Ok(backup)
     }
 
+    /// Forget every chamber (a new station). The chambers are written to a
+    /// backup first (`chambers.json.bak-<unix time>`, never overwritten), so
+    /// a reset can be undone by putting it back. The backup's name, if any.
+    pub fn reset(&mut self, now: u64) -> io::Result<Option<PathBuf>> {
+        let backup = self.backup_plan(now)?;
+        let path = backup.as_ref().map(|(p, _)| p.clone());
+        if let Some((b, bytes)) = backup {
+            write_private(&b, &bytes)?;
+        }
+        self.clear_all();
+        Ok(path)
+    }
+
+    /// Label the owner's newest chamber in `dimension`. Fails if the label
+    /// isn't one the API takes ([`valid_label`]) or the owner has none there.
     pub fn set_label(
         &mut self,
         owner: Uuid,
@@ -531,32 +547,36 @@ impl Save {
 /// Write `bytes` to `path` atomically (a temp file, synced, renamed), never
 /// readable by others: the files hold coordinates.
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    {
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        if let Some(dir) = dir {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // never readable by others, not even before the first byte
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // also a temp file left over from before, with other modes
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        File::open(dir.unwrap_or(".".as_ref()))?.sync_all()
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir)?;
     }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // never readable by others, not even before the first byte
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let cleanup = crate::act::OnDrop::new(|| {
+        let _ = fs::remove_file(&tmp);
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // also a temp file left over from before, with other modes
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    cleanup.disarm();
+    File::open(dir.unwrap_or(".".as_ref()))?.sync_all()
 }
 
 /// Keep a used chamber's label (the chamber stays, a new pearl may come).
@@ -590,8 +610,8 @@ fn keep_gone(gone: &mut std::collections::VecDeque<Chamber>, c: &Chamber) {
     });
 }
 
-fn dist2(a: BlockPos, b: BlockPos) -> i64 {
-    let d = |a: i32, b: i32| (i64::from(a) - i64::from(b)).pow(2);
+fn dist2(a: BlockPos, b: BlockPos) -> u128 {
+    let d = |a: i32, b: i32| u128::from(a.abs_diff(b)).pow(2);
     d(a.x, b.x) + d(a.y, b.y) + d(a.z, b.z)
 }
 
@@ -967,13 +987,10 @@ mod tests {
         let broken = |_| Some(false);
         // in the end, the same coordinates mean nothing
         let end = ("minecraft:the_end", None);
-        assert!(!r.has_any_in(end.0));
         assert!(r.sweep(0, end, broken, |_| true).is_empty());
         let gone = r.sweep(0, (DEFAULT_DIMENSION, None), broken, |_| true);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].trapdoor.x, 5);
-        assert!(!r.has_any_in(DEFAULT_DIMENSION));
-        assert!(r.has_any_in("minecraft:the_nether"));
         let gone = r.sweep(0, ("minecraft:the_nether", None), broken, |_| true);
         assert_eq!(gone.len(), 1);
         assert!(r.chambers.is_empty());
@@ -1307,5 +1324,94 @@ mod tests {
             c.dimension = Some(dim.to_owned());
             assert_eq!(c.dimension_tag(), tag);
         }
+    }
+
+    #[test]
+    fn reset_backs_up_privately_without_overwriting() {
+        let mut r = registry("reset_backup");
+        let dir = r.path.parent().unwrap().to_path_buf();
+        assert_eq!(r.reset(100).unwrap(), None);
+        r.upsert(chamber(1, 1, 10));
+        let b1 = r.reset(100).unwrap().unwrap();
+        assert!(b1.exists());
+        assert!(r.chambers.is_empty());
+        assert!(r.dirty);
+        assert!(!b1.with_file_name(format!("{}.tmp", b1.file_name().unwrap().to_string_lossy())).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&b1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        r.upsert(chamber(2, 1, 11));
+        let b2 = r.reset(100).unwrap().unwrap();
+        assert_ne!(b1, b2);
+        assert!(b1.exists() && b2.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_keeps_explicit_label_and_ignores_nil_pearl_collision() {
+        let mut r = registry("upsert_label_nil");
+        let mut imported = chamber(0, 1, 0);
+        imported.pearl_uuid = Uuid::nil();
+        r.upsert(imported);
+        let mut other = chamber(5, 2, 0);
+        other.pearl_uuid = Uuid::nil();
+        r.upsert(other);
+        assert_eq!(r.chambers.len(), 2, "nil UUID must not collide");
+
+        let mut moved = chamber(5, 2, 200);
+        moved.label = Some("stash".into());
+        r.upsert(moved);
+        let mut dest = chamber(10, 2, 300);
+        dest.label = None;
+        r.upsert(dest);
+        let mut moving_in = chamber(10, 2, 200);
+        moving_in.label = None;
+        r.upsert(moving_in);
+        let c = r
+            .chambers
+            .iter()
+            .find(|c| c.pearl_uuid == Uuid::from_u128(200))
+            .unwrap();
+        assert_eq!(c.label.as_deref(), Some("stash"));
+    }
+
+    #[test]
+    fn choose_handles_extreme_coords_and_prefers_live_chambers() {
+        let mut r = registry("extreme_dist");
+        let me = Uuid::from_u128(1);
+        let mut far = chamber(i32::MAX, 1, 10);
+        far.trapdoor = BlockPos::new(i32::MAX, 65, i32::MAX);
+        let mut near = chamber(0, 1, 11);
+        near.trapdoor = BlockPos::new(10, 65, 0);
+        r.upsert(far);
+        r.upsert(near);
+        let from = BlockPos::new(i32::MIN, 65, i32::MIN);
+        assert_eq!(
+            r.choose(me, None, from, None).unwrap().pearl_uuid,
+            Uuid::from_u128(11)
+        );
+        r.pearl_removed(Uuid::from_u128(11), 1, |_| true);
+        assert_eq!(
+            r.choose(me, None, BlockPos::new(0, 65, 0), None)
+                .unwrap()
+                .pearl_uuid,
+            Uuid::from_u128(10)
+        );
+    }
+
+    #[test]
+    fn used_labels_and_gone_evict_past_cap() {
+        let mut r = registry("caps");
+        for i in 0..(USED_LABELS_CAP + 5) as i32 {
+            let mut c = chamber(i, 1, i as u128 + 1);
+            c.label = Some(format!("l{i}"));
+            r.upsert(c);
+            r.used(BlockPos::new(i, 65, 0), None);
+        }
+        assert_eq!(r.used_labels.len(), USED_LABELS_CAP);
+        assert_eq!(r.gone.len(), GONE_CAP.min(USED_LABELS_CAP + 5));
     }
 }

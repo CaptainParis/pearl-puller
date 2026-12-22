@@ -282,6 +282,13 @@ impl<S: PartialEq + Copy> Verify<S> {
     }
 
     pub fn poll(&self, elapsed: Duration) -> Step {
+        if self.owner_left {
+            return Step::Done(Outcome::Failed(if self.clicks == 0 {
+                Reason::OwnerOffline
+            } else {
+                Reason::OwnerLeft
+            }));
+        }
         if self.pearl_gone {
             // a pull only if the owner is still online about 20 server ticks
             // later (counted from the first time update after the removal);
@@ -291,9 +298,8 @@ impl<S: PartialEq + Copy> Verify<S> {
                 .zip(self.server_time)
                 .is_some_and(|(r, now)| now - r >= OWNER_CONFIRM_TICKS)
                 || self.ticks_since_removal >= OWNER_CONFIRM_CLIENT_TICKS;
-            return match (self.clicks, self.owner_left) {
-                (0, _) => Step::Done(Outcome::Failed(Reason::PearlMissing)),
-                (_, true) => Step::Done(Outcome::Failed(Reason::OwnerLeft)),
+            return match self.clicks {
+                0 => Step::Done(Outcome::Failed(Reason::PearlMissing)),
                 _ if confirmed || elapsed >= WALL_CAP => Step::Done(Outcome::Pulled),
                 _ => Step::Wait,
             };
@@ -648,13 +654,10 @@ async fn wait_for_owner(
             }
             s.game_time
         };
+        if let Some(reason) = hold_end(hold, std::time::Instant::now()) {
+            return Err(reason);
+        }
         let h = hold.get();
-        if h.cancelled {
-            return Err(Reason::Cancelled);
-        }
-        if std::time::Instant::now() >= h.until {
-            return Err(Reason::ran_out(h.standby));
-        }
         let online = online(bot, job.uuid);
         if h.standby && !online {
             hold.to_arm();
@@ -739,7 +742,6 @@ pub async fn before_attach<T>(
 }
 
 /// Run one job; a held job holds at the chamber until owner/pearl/fire allow the click.
-#[allow(clippy::too_many_arguments)]
 pub async fn run(
     bot: &Client,
     job: &Job,
@@ -752,13 +754,8 @@ pub async fn run(
     let generation = server.lock().generation;
     let online = |bot: &Client| online(bot, job.uuid);
     let hold = job.hold.as_deref();
-    let expired = |h: &Hold| std::time::Instant::now() >= h.get().until;
-    if hold.is_some_and(|h| h.get().cancelled) {
-        return Failed(Reason::Cancelled);
-    }
-    let ran_out = |h: &Hold| Reason::ran_out(h.get().standby);
-    if let Some(h) = hold.filter(|h| expired(h)) {
-        return Failed(ran_out(h));
+    if let Some(reason) = hold.and_then(|h| hold_end(h, std::time::Instant::now())) {
+        return Failed(reason);
     }
     if hold.is_none() && !online(bot) {
         return Failed(Reason::OwnerOffline);
@@ -775,9 +772,10 @@ pub async fn run(
         None => walk(bot, server, job.trapdoor, generation, opts.reach, deadline).await,
     };
     if let Err(reason) = walked {
-        let lost = reason == Reason::Stuck || reason == Reason::Unreachable;
-        if let Some(h) = hold.filter(|h| lost && expired(h)) {
-            return Failed(ran_out(h));
+        if reason == Reason::Unreachable
+            && let Some(end) = hold.and_then(|h| hold_end(h, std::time::Instant::now()))
+        {
+            return Failed(end);
         }
         return Failed(reason);
     }
@@ -1355,5 +1353,107 @@ mod tests {
         }
         assert!(!watching.load(Ordering::Relaxed));
         assert!(server.lock().watch.is_none());
+    }
+
+    #[test]
+    fn owner_leaving_before_click_fails_without_clicking() {
+        let mut v = Verify::new(CLOSED, 3, 40);
+        v.on_owner_online(false);
+        assert_eq!(v.poll(Duration::ZERO), failed(Reason::OwnerOffline));
+        assert_eq!(v.clicks(), 0);
+        v.on_pearl_removed();
+        assert_eq!(v.poll(Duration::ZERO), failed(Reason::OwnerOffline));
+    }
+
+    #[test]
+    fn owner_leaving_between_clicks_stops_retrying() {
+        let mut v = Verify::new(CLOSED, 3, 40);
+        v.on_server_time(100);
+        v.clicked(1);
+        v.on_ack(1);
+        v.on_owner_online(false);
+        v.on_server_time(140);
+        assert_eq!(v.poll(secs(2)), failed(Reason::OwnerLeft));
+        assert_eq!(v.clicks(), 1);
+    }
+
+    #[test]
+    fn pearl_gone_confirms_at_wall_cap() {
+        let mut v = Verify::new(CLOSED, 2, 40);
+        v.clicked(1);
+        v.on_pearl_removed();
+        assert_eq!(v.poll(secs(1)), Step::Wait);
+        assert_eq!(v.poll(WALL_CAP), Step::Done(Outcome::Pulled));
+    }
+
+    #[test]
+    fn server_view_reads_block_updates_for_watched_trapdoor() {
+        use azalea::core::position::{ChunkSectionBlockPos, ChunkSectionPos};
+        use azalea::protocol::packets::game::{
+            ClientboundBlockUpdate, ClientboundSectionBlocksUpdate,
+            c_section_blocks_update::BlockStateWithPosition,
+        };
+        use azalea::registry::builtin::BlockKind;
+        let mut s = watching();
+        let td = BlockPos::new(0, 65, 0);
+        let stone: BlockState = BlockKind::Stone.into();
+        let open: BlockState = BlockKind::OakTrapdoor.into();
+        s.on_packet(&ClientboundGamePacket::BlockUpdate(
+            ClientboundBlockUpdate {
+                pos: BlockPos::new(1, 65, 0),
+                block_state: stone,
+            },
+        ));
+        assert_eq!(s.watch.as_ref().unwrap().state, None);
+        s.on_packet(&ClientboundGamePacket::BlockUpdate(
+            ClientboundBlockUpdate {
+                pos: td,
+                block_state: stone,
+            },
+        ));
+        assert_eq!(s.watch.as_ref().unwrap().state, Some(stone));
+        let mut s = watching();
+        s.on_packet(&ClientboundGamePacket::SectionBlocksUpdate(
+            ClientboundSectionBlocksUpdate {
+                section_pos: ChunkSectionPos::new(0, 4, 0),
+                states: vec![BlockStateWithPosition {
+                    pos: ChunkSectionBlockPos::new(0, 1, 0),
+                    state: open,
+                }],
+            },
+        ));
+        assert_eq!(s.watch.as_ref().unwrap().state, Some(open));
+    }
+
+    #[test]
+    fn tps_waits_for_span_clamps_and_evicts() {
+        let mut s = ServerView::default();
+        let t0 = std::time::Instant::now();
+        s.time_sample(0, t0);
+        s.time_sample(20, t0 + Duration::from_secs(2));
+        assert_eq!(s.tps(), None, "under 3s span");
+        s.time_sample(40, t0 + Duration::from_secs(3));
+        assert!((s.tps().unwrap() - 40.0 / 3.0).abs() < 1e-9);
+        let mut slow = ServerView::default();
+        slow.time_sample(0, t0);
+        slow.time_sample(1, t0 + Duration::from_secs(10));
+        assert_eq!(slow.tps(), Some(1.0));
+        let mut fast = ServerView::default();
+        fast.time_sample(0, t0);
+        fast.time_sample(1000, t0 + Duration::from_secs(10));
+        assert_eq!(fast.tps(), Some(20.0));
+        for i in 1..=20u64 {
+            fast.time_sample(1000 + i * 20, t0 + Duration::from_secs(10 + i));
+        }
+        assert!(fast.time_samples.len() <= TPS_SAMPLES);
+    }
+
+    #[test]
+    fn arrival_wait_without_initial_time_starts_on_first_update() {
+        let mut w = ArrivalWait::new(None);
+        assert_eq!(w.step(false, None), Arrival::Wait);
+        assert_eq!(w.step(false, Some(500)), Arrival::Wait);
+        assert_eq!(w.step(false, Some(539)), Arrival::Wait);
+        assert_eq!(w.step(false, Some(540)), Arrival::Missing);
     }
 }
