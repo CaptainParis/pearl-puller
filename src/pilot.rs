@@ -320,7 +320,7 @@ pub fn is_command(word: &str) -> bool {
 }
 
 /// A switch word as the JSON it means.
-fn onoff(w: &str) -> Option<String> {
+pub(crate) fn onoff(w: &str) -> Option<String> {
     match w {
         "on" | "true" | "yes" | "enable" => Some("true".to_owned()),
         "off" | "false" | "no" | "disable" => Some("false".to_owned()),
@@ -541,10 +541,14 @@ fn afk(l: &[&str]) -> Command {
         ["jump", "liquid" | "onlyinliquid", w] | ["onlyinliquid", w] => {
             sw("anti_afk.only_in_liquid", w)
         }
-        [a, w] if action(a).is_some() => sw(action(a).map_or("", |p| p.0), w),
-        [a, "delay", n] if action(a).is_some() => number(n).map_or(Command::Usage(USAGE), |n| {
-            Command::Change(action(a).map_or("", |p| p.1), n)
-        }),
+        [a, w] => match action(a) {
+            Some((flag, _)) => sw(flag, w),
+            None => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", l),
+        },
+        [a, "delay", n] => match action(a) {
+            Some((_, delay)) => number(n).map_or(Command::Usage(USAGE), |n| Command::Change(delay, n)),
+            None => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", l),
+        },
         _ => timed("anti_afk", "anti_afk.enabled", "anti_afk.every_s", l),
     }
 }
@@ -836,13 +840,11 @@ pub fn parse(command: &str) -> Command {
         "reset" if args.is_empty() => Command::Reset,
         "reset" => Command::Usage("reset"),
         "setup" => Command::Setup(args.join(" ")),
-        "whitelist" | "wl" => Command::Whitelist(args.iter().map(|a| (*a).to_owned()).collect()),
+        "whitelist" | "wl" => Command::Whitelist(owned(&args)),
         "killaura" | "ka" => killaura(&l),
         "visualrange" | "vr" => visual(&l, &args),
         "autolog" | "autodisconnect" | "ad" => autolog(&l),
-        "friend" | "friends" | "f" => {
-            Command::Friend(args.iter().map(|a| (*a).to_owned()).collect())
-        }
+        "friend" | "friends" | "f" => Command::Friend(owned(&args)),
         "autoeat" | "eat" => eat(&l),
         "autototem" | "totem" => totem(&l),
         "autoarmor" | "armor" => switch(
@@ -1218,26 +1220,20 @@ pub fn tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, redraw: b
     let human = info.as_ref().filter(|a| a.phase == AttachPhase::Human);
     if info.is_none() {
         inner.overlay.clear();
-        inner.confirm = None;
+        if let Some((Some(u), _, _)) = &inner.confirm
+            && !handle.spectators().iter().any(|s| s.uuid == *u)
+        {
+            inner.confirm = None;
+        }
     }
     if let Some(a) = human
         && inner.overlay.attach_since != Some(a.since)
     {
         inner.overlay.new_pilot(a.since);
-        // the last pilot's half-said reset isn't this one's
-        inner.confirm = None;
         claim_owner(state, inner, a.uuid);
         handle.notice("§b[pp] §7/pp help");
     }
     for c in handle.take_app_commands() {
-        if parse(&c.text) == Command::Leave {
-            if c.spectator {
-                handle.detach_spectator(c.uuid);
-            } else {
-                handle.detach();
-            }
-            continue;
-        }
         let who = Who {
             uuid: Some(c.uuid),
             owner: crate::owner::is_owner(
@@ -1297,68 +1293,61 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
     };
     let dim = Some(dimension.as_str());
     let world = bot.world().ok();
+    let world_guard = world.as_ref().map(|w| w.read());
     let block_at = |pos: BlockPos| {
-        world
+        world_guard
             .as_ref()
-            .and_then(|w| w.read().get_block_state(pos))
+            .and_then(|w| w.get_block_state(pos))
             .unwrap_or_default()
     };
     let me = bot.position().ok();
+    let mut active_pos = std::collections::HashSet::new();
     let mut marks: Vec<Mark> = inner
         .registry
         .chambers
         .iter()
         .filter(|c| c.in_dimension(dim) && in_view(me, c.trapdoor))
-        .map(|c| Mark {
-            pos: c.trapdoor,
-            block: block_at(c.trapdoor),
-            label: chamber_text(
-                &owner_name(bot, c),
-                c.label.as_deref().or(inner.base_name.as_deref()),
-            ),
-            color: owner_color(c.owner),
-            pad: false,
+        .map(|c| {
+            active_pos.insert(c.trapdoor);
+            Mark {
+                pos: c.trapdoor,
+                block: block_at(c.trapdoor),
+                label: chamber_text(
+                    &owner_name(bot, c),
+                    c.label.as_deref().or(inner.base_name.as_deref()),
+                ),
+                color: owner_color(c.owner),
+                pad: false,
+            }
         })
         .collect();
     // chambers whose pearl is gone: still a trapdoor, nobody's
-    for (d, pos) in inner
-        .known_trapdoors
-        .iter()
-        .flat_map(|(d, set)| set.iter().map(move |p| (d, p)))
-    {
-        if dim.is_some_and(|dim| dim != d) || !in_view(me, *pos) {
-            continue;
-        }
-        let block = block_at(*pos);
-        if !inner
-            .registry
-            .chambers
-            .iter()
-            .any(|c| c.is_at(*pos, Some(d)))
-            && is_pull_trapdoor(BlockKind::from(block))
-        {
-            marks.push(Mark {
-                pos: *pos,
-                block,
-                label: "§7empty".to_owned(),
-                color: 0xAAAAAA,
-                pad: false,
-            });
+    if let Some(set) = inner.known_trapdoors.get(&dimension) {
+        for &pos in set {
+            if !in_view(me, pos) || active_pos.contains(&pos) {
+                continue;
+            }
+            let block = block_at(pos);
+            if is_pull_trapdoor(BlockKind::from(block)) {
+                marks.push(Mark {
+                    pos,
+                    block,
+                    label: "§7empty".to_owned(),
+                    color: 0xAAAAAA,
+                    pad: false,
+                });
+            }
         }
     }
     if marks.len() > MAX_MARKS {
-        if let Ok(me) = bot.position() {
+        if let Some(me) = me {
             let far = |m: &Mark| me.distance_squared_to(m.pos.center()) as i64;
             marks.select_nth_unstable_by_key(MAX_MARKS, far);
         }
         marks.truncate(MAX_MARKS);
     }
     marks.sort_by_key(|m| (m.pos.x, m.pos.y, m.pos.z));
-    if let Some(home) = inner
-        .home
-        .as_ref()
-        .filter(|h| dim.is_none_or(|d| h.dimension == d))
-    {
+    if let Some(home) = inner.home.as_ref().filter(|h| h.dimension == dimension) {
         marks.push(Mark {
             pos: home.pos,
             block: BlockState::from(BlockKind::LimeStainedGlass),
@@ -1390,13 +1379,13 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
 /// [`CONFIRM_WINDOW`].
 const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn confirmed(inner: &mut Inner, what: &str) -> bool {
+fn confirmed(inner: &mut Inner, by: Option<Uuid>, what: &str) -> bool {
     let now = std::time::Instant::now();
-    let again = inner.confirm.take().is_some_and(|(w, at)| {
-        w.eq_ignore_ascii_case(what) && now.duration_since(at) < CONFIRM_WINDOW
+    let again = inner.confirm.take().is_some_and(|(who, w, at)| {
+        who == by && w.eq_ignore_ascii_case(what) && now.duration_since(at) < CONFIRM_WINDOW
     });
     if !again {
-        inner.confirm = Some((what.to_owned(), now));
+        inner.confirm = Some((by, what.to_owned(), now));
     }
     again
 }
@@ -1421,7 +1410,6 @@ fn whitelist_refusal(
 }
 
 fn whitelist(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
-    let err = |e: &str| vec![format!("§b[pp] §c{e}")];
     let verb = args.first().map(|a| a.to_lowercase());
     match (verb.as_deref(), args.get(1)) {
         (None, _) => {
@@ -1436,10 +1424,10 @@ fn whitelist(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[
                 format!("§f{}", names.join(", ")),
             ]
         }
-        (Some(v @ ("add" | "remove" | "rm" | "del")), Some(name)) if args.len() == 2 => {
-            let add = v == "add";
+        (Some(v), Some(name)) if args.len() == 2 && crate::ops::edit_verb(v).is_some() => {
+            let add = crate::ops::edit_verb(v).unwrap_or(false);
             let Some(player) = crate::admin::player(bot, inner, name) else {
-                return err(&format!("{name} isn't online here: use their UUID"));
+                return crate::ops::err(format!("{name} isn't online here: use their UUID"));
             };
             let me = state
                 .attach
@@ -1448,7 +1436,7 @@ fn whitelist(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[
                 .map(|a| a.uuid);
             let owners = crate::owner::owners(&inner.station, &state.cfg(), &inner.attach_allow);
             if let Some(why) = whitelist_refusal(&owners, me, player, add) {
-                return err(why);
+                return crate::ops::err(why);
             }
             match crate::admin::attach_allow(state, inner, player, add) {
                 Ok(true) if add => vec![format!("§b[pp] §f{name} may join the bot")],
@@ -1457,10 +1445,10 @@ fn whitelist(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[
                     "§b[pp] §f{name} was {}",
                     if add { "already on it" } else { "not on it" }
                 )],
-                Err(e) => err(e),
+                Err(e) => crate::ops::err(e),
             }
         }
-        _ => err("use /pp whitelist [add <name>|rm <name>]"),
+        _ => crate::ops::err("use /pp whitelist [add <name>|rm <name>]"),
     }
 }
 
@@ -1486,15 +1474,16 @@ fn friends(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[St
                 format!("§f{}", names.join(", ")),
             ]
         }
-        (Some(v @ ("add" | "rm" | "remove" | "del")), Some(who)) if args.len() == 2 => {
-            let add = v == "add";
+        (Some(v), Some(who)) if args.len() == 2 && crate::ops::edit_verb(v).is_some() => {
+            let add = crate::ops::edit_verb(v).unwrap_or(false);
             let uuid = crate::admin::player(bot, inner, who);
+            let online_name = uuid.and_then(|u| crate::pull::name_of(bot, u));
             let same = |e: &String| {
                 e.eq_ignore_ascii_case(who)
                     || uuid.is_some_and(|u| e.parse::<Uuid>().is_ok_and(|x| x == u))
                     || e.parse::<Uuid>().is_err()
-                        && uuid
-                            .and_then(|u| crate::pull::name_of(bot, u))
+                        && online_name
+                            .as_deref()
                             .is_some_and(|n| n.eq_ignore_ascii_case(e))
             };
             let at = list.iter().position(same);
@@ -1608,7 +1597,16 @@ fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<
             // an owner sets what is locked, for the next start
             let owned = owner
                 && matches!(e.kind, Kind::Locked | Kind::Secret)
-                && !matches!(e.path.as_str(), "chambers_file" | "api.users" | "webhooks");
+                && !matches!(
+                    e.path.as_str(),
+                    "chambers_file"
+                        | "api.users"
+                        | "webhooks"
+                        | "tasks"
+                        | "home"
+                        | "attach.allow"
+                        | "attach.spectator_allow"
+                );
             let tag = match e.kind {
                 Kind::Locked | Kind::Secret if owned && e.pending => " §c(after restart)",
                 _ if owned => " §8restart",
@@ -1662,24 +1660,25 @@ fn list_edit_lines(
     op: ListOp,
     value: &str,
 ) -> Vec<String> {
-    let tree = serde_json::to_value(&*state.cfg()).unwrap_or_default();
-    let list: Vec<String> = crate::settings::lookup(&tree, path)
-        .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let cfg = state.cfg();
+    let list: Vec<String> = match path {
+        "auto_kill.mobs" => cfg.auto_kill.mobs.clone(),
+        "supplies.food_list" => cfg.supplies.food_list.clone(),
+        "notify.events" => cfg
+            .notify
+            .events
+            .iter()
+            .map(|k| k.name().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    };
+    drop(cfg);
     let Some(next) = edited_list(&list, op, value) else {
-        return vec![format!(
-            "§b[pp] §f{path}: {value} {}",
-            if op == ListOp::Add {
-                "is already there"
-            } else {
-                "isn't there"
-            }
-        )];
+        return crate::ops::say(match op {
+            ListOp::Add => format!("{path}: {value} is already there"),
+            ListOp::Del => format!("{path}: {value} isn't there"),
+            ListOp::Clear => format!("{path}: already empty"),
+        });
     };
     match crate::settings::set_value(state, inner, path, next.clone().into()) {
         Ok(()) => vec![format!(
@@ -1833,7 +1832,7 @@ fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &s
             Err(e) => vec![format!("§b[pp] §c{e}")],
         },
         C::Reset => {
-            if !confirmed(inner, "reset") {
+            if !confirmed(inner, who.uuid, "reset") {
                 return vec![format!(
                     "§b[pp] §eforgets all {} chambers§f: say §b/pp reset §fagain to do it",
                     inner.registry.chambers.len()
@@ -1856,7 +1855,7 @@ fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &s
                     "§b[pp] §cuse §b/pp setup <name>§c: 1 to 32 letters, digits, _ or -".to_owned(),
                 ];
             }
-            if !confirmed(inner, &format!("setup {name}")) {
+            if !confirmed(inner, who.uuid, &format!("setup {name}")) {
                 return vec![format!(
                     "§b[pp] §enew station §b{name}§e: home here, all {} chambers forgotten§f. Say \
                      §b/pp setup {name} §fagain to do it",
@@ -1937,7 +1936,7 @@ fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &s
         C::ApiUser(args) => crate::ops::apiuser(bot, state, inner, &args),
         C::Tasks(args) => crate::ops::tasks(state, inner, who, &args),
         C::Restart => {
-            if !confirmed(inner, "restart") {
+            if !confirmed(inner, who.uuid, "restart") {
                 return vec![
                     "§b[pp] §ethe bot stops and the service manager starts it again§f: say \
                      §b/pp restart §fagain to do it"
@@ -1959,7 +1958,7 @@ fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &s
         C::ChatHistory(args) => crate::guest::history(state, inner, &args),
         C::CoordObf(args) => crate::guest::coord_obf(state, inner, &args),
         C::Tablist(page) => crate::ops::tablist(bot, page),
-        C::Inventory(op) => crate::ops::inventory(bot, state, inner, op),
+        C::Inventory(op) => crate::ops::inventory(bot, state, inner, who, op),
         C::Settings(group) => settings_lines(state, inner, &group, who.owner),
         C::Get(path) => settings_lines(state, inner, &path, who.owner),
         C::Set(path, text) => change(state, inner, &path, &text, who.owner),
@@ -2015,12 +2014,14 @@ mod confirm_tests {
     #[test]
     fn a_reset_needs_saying_twice() {
         let mut inner = Inner::default();
-        assert!(!confirmed(&mut inner, "reset"));
-        assert!(confirmed(&mut inner, "reset"));
-        assert!(!confirmed(&mut inner, "reset"), "used up");
-        assert!(!confirmed(&mut inner, "setup a"));
+        let (a, b) = (Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
+        assert!(!confirmed(&mut inner, a, "reset"));
+        assert!(!confirmed(&mut inner, b, "reset"), "different sender");
+        assert!(confirmed(&mut inner, b, "reset"));
+        assert!(!confirmed(&mut inner, b, "reset"), "used up");
+        assert!(!confirmed(&mut inner, None, "setup a"));
         assert!(
-            !confirmed(&mut inner, "setup b"),
+            !confirmed(&mut inner, None, "setup b"),
             "another command starts over"
         );
     }
@@ -3230,5 +3231,55 @@ mod list_tests {
         assert!(parse("reconnect").task_refusal(true).is_some());
         assert!(parse("requeue").task_refusal(true).is_some());
         assert!(parse("reconnect").task_refusal(false).is_none());
+    }
+
+    #[test]
+    fn list_edit_clear_on_empty_reports_already_empty() {
+        let (state, mut inner, dir) = crate::settings::tests::state_in("pilot_clear", serde_json::json!({}));
+        let out = list_edit_lines(&state, &mut inner, "notify.events", ListOp::Clear, "");
+        assert!(out.join(" ").contains("already empty"), "{out:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_lines_never_tag_tasks_as_restart_or_leak_offsets() {
+        let (state, mut inner, dir) = crate::settings::tests::state_in(
+            "pilot_settings_tags",
+            serde_json::json!({
+                "coord_obf": {"mode": "constant", "offset_x": 160000, "offset_z": -320000}
+            }),
+        );
+        let general = settings_lines(&state, &inner, "general", true).join("\n");
+        assert!(
+            !general
+                .lines()
+                .any(|l| l.contains("tasks ") && l.contains("restart")),
+            "{general}"
+        );
+        let obf = settings_lines(&state, &inner, "coord_obf", true).join("\n");
+        assert!(!obf.contains("160000") && !obf.contains("-320000"), "{obf}");
+        let _ = (&mut inner, std::fs::remove_dir_all(dir));
+    }
+
+    #[test]
+    fn rotate_rejects_nan_and_inf_and_trapdoors_are_capped() {
+        assert!(matches!(parse("pp rotate nan 0"), Command::Usage(_)));
+        assert!(matches!(parse("pp rotate inf 0"), Command::Usage(_)));
+        let mut inner = Inner::default();
+        for i in 0..KNOWN_TRAPDOORS_CAP + 5 {
+            inner.registry.chambers.push(crate::registry::Chamber {
+                pos: BlockPos::new(i as i32, 64, 0),
+                trapdoor: BlockPos::new(i as i32, 65, 0),
+                owner: Uuid::from_u128(1),
+                pearl_uuid: Uuid::from_u128(i as u128 + 10),
+                label: None,
+                owner_name: None,
+                seen_at: 0,
+                dimension: Some("minecraft:overworld".to_owned()),
+                removed_at: None,
+            });
+        }
+        remember_trapdoors(&mut inner);
+        assert_eq!(inner.known_trapdoors["minecraft:overworld"].len(), KNOWN_TRAPDOORS_CAP);
     }
 }

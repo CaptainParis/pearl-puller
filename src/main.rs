@@ -380,8 +380,8 @@ struct Inner {
     guests: guest::Guests,
     /// The kill aura as configured and changed by the admin.
     auto_kill: idle::AutoKill,
-    /// A `/pp reset` or `/pp setup` said once, waiting to be said again.
-    confirm: Option<(String, std::time::Instant)>,
+    /// A `/pp reset`, `/pp setup` or `/pp restart` said once, scoped by sender.
+    confirm: Option<(Option<Uuid>, String, std::time::Instant)>,
     /// When each player's last pull ended, for [`PULL_LOCKOUT`].
     last_done: HashMap<Uuid, std::time::Instant>,
     /// The last job's player, outcome and Unix time (the admin's status).

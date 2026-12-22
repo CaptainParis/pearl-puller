@@ -103,14 +103,14 @@ pub fn owner_with(
                 format!("§f{}", names.join(", ")),
             ]
         }
-        (Some(v @ ("add" | "rm" | "remove" | "del")), Some(name)) if args.len() == 2 => {
+        (Some(v), Some(name)) if args.len() == 2 && edit_verb(v).is_some() => {
             if !who.owner {
                 return err("only an owner may change the owners");
             }
             let Some(player) = lookup(inner, name) else {
                 return err(format!("{name} isn't online here: use their UUID"));
             };
-            let add = v == "add";
+            let add = edit_verb(v).unwrap_or(false);
             let next = if add {
                 crate::owner::added(&now, player)
             } else {
@@ -221,28 +221,38 @@ fn hook_index(w: &str) -> Option<usize> {
     w.parse::<usize>().ok().filter(|n| *n >= 1).map(|n| n - 1)
 }
 
+/// Whether `word` is an add or remove verb (`Some(true)` = add, `Some(false)` = remove).
+pub(crate) fn edit_verb(word: &str) -> Option<bool> {
+    match word {
+        "add" => Some(true),
+        "rm" | "remove" | "del" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse the words after `webhook`. Errors never hold the URL.
 pub fn parse_webhook(args: &[String]) -> Result<HookCmd, String> {
     const USAGE: &str =
         "use /pp webhook [list|add <url> ...|rm <n>|test <n>|<n> <field> <value>] (help webhook)";
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    match words.as_slice() {
-        [] | ["list"] => Ok(HookCmd::List),
-        ["reset"] => Ok(HookCmd::Reset),
-        ["rm" | "remove" | "del", n] => hook_index(n)
+    let verb = args.first().map(|a| a.to_ascii_lowercase());
+    match (verb.as_deref(), args.get(1..).unwrap_or(&[])) {
+        (None, _) | (Some("list"), []) => Ok(HookCmd::List),
+        (Some("reset"), []) => Ok(HookCmd::Reset),
+        (Some("rm" | "remove" | "del"), [n]) => hook_index(n)
             .map(HookCmd::Rm)
             .ok_or_else(|| "give the webhook's number (/pp webhook list)".to_owned()),
-        ["test", n] => hook_index(n)
+        (Some("test"), [n]) => hook_index(n)
             .map(HookCmd::Test)
             .ok_or_else(|| "give the webhook's number (/pp webhook list)".to_owned()),
-        ["add", url, rest @ ..] => {
+        (Some("add"), [url, rest @ ..]) => {
             let mut hook = WebhookConfig {
-                url: (*url).to_owned(),
+                url: url.clone(),
                 format: Format::Json,
                 events: Vec::new(),
                 coords: false,
                 mention: String::new(),
             };
+            hook.check()?;
             let mut it = rest.iter();
             while let Some(key) = it.next() {
                 let Some(value) = it.next() else {
@@ -260,8 +270,10 @@ pub fn parse_webhook(args: &[String]) -> Result<HookCmd, String> {
             hook.check()?;
             Ok(HookCmd::Add(AddHook(hook)))
         }
-        [n, field, value @ ..] if hook_index(n).is_some() && !value.is_empty() => {
-            let i = hook_index(n).unwrap_or(0);
+        (Some(_), [field, value @ ..]) if !value.is_empty() => {
+            let Some(i) = args.first().and_then(|n| hook_index(n)) else {
+                return Err(USAGE.to_owned());
+            };
             let text = value.join(" ");
             let field = match field.to_ascii_lowercase().as_str() {
                 "events" | "event" => HookField::Events(events_of(&text)?),
@@ -360,9 +372,8 @@ pub fn webhook(bot_name: &str, state: &State, inner: &mut crate::Guard<'_>, args
         Ok(c) => c,
         Err(e) => return err(e),
     };
-    let list = state.cfg().webhooks.clone();
     match cmd {
-        HookCmd::List => webhook_lines(&list),
+        HookCmd::List => webhook_lines(&state.cfg().webhooks),
         HookCmd::Test(i) => {
             if state.hooks.send_test(i, bot_name.to_owned()) {
                 say(format!("test event sent to webhook {}", i + 1))
@@ -376,6 +387,7 @@ pub fn webhook(bot_name: &str, state: &State, inner: &mut crate::Guard<'_>, args
             Err(e) => err(e),
         },
         cmd => {
+            let list = state.cfg().webhooks.clone();
             let next = match apply_webhook(&list, cmd) {
                 Ok(n) => n,
                 Err(e) => return err(e),
@@ -531,9 +543,10 @@ pub fn reconnect(
     }
 }
 
-/// Why `text` can't be said: too long, or with what the server kicks for.
+/// Why `text` can't be said: too long (UTF-16 units, as vanilla checks),
+/// or with what the server kicks for.
 pub fn say_refusal(text: &str) -> Option<String> {
-    if text.chars().count() > MAX_SAY {
+    if text.encode_utf16().count() > MAX_SAY {
         return Some(format!("at most {MAX_SAY} characters"));
     }
     text.chars()
@@ -552,13 +565,14 @@ pub fn chat(bot: &Client, state: &State, inner: &mut Inner, text: &str) -> Vec<S
     }
     let attached = attach_active(bot, state);
     let tick = inner.tick;
-    if let Some(line) = inner.outbox.send(attached, tick, text.to_owned()) {
-        bot.chat(line);
-        say("sent")
-    } else if attached {
-        say("queued: it goes out when you detach")
-    } else {
-        say("queued")
+    match inner.outbox.send(attached, tick, text.to_owned()) {
+        Some(line) => {
+            bot.chat(line);
+            say("sent")
+        }
+        None if inner.outbox.new_dropped() => err("chat queue is full: message dropped"),
+        None if attached => say("queued: it goes out when you detach"),
+        None => say("queued"),
     }
 }
 
@@ -597,6 +611,12 @@ pub fn rotate(bot: &Client, r: Rotation) -> Vec<String> {
 /// `/pp respawn`: respawn now if the bot is dead. Not for a task while a
 /// person is attached: they respawn the bot themselves.
 pub fn respawn(bot: &Client, state: &State, inner: &Inner, who: Who) -> Vec<String> {
+    if !who.owner {
+        let lim = &state.cfg().action_limiter;
+        if lim.enabled && !lim.respawn {
+            return err("action limiter: respawning is disabled");
+        }
+    }
     if !crate::life::is_dead(bot, inner) {
         return say("the bot isn't dead");
     }
@@ -644,21 +664,19 @@ const TAB_LINE: usize = 6;
 /// A page of names (1-based) as chat lines, and the number of pages.
 pub fn tab_page(names: &[String], page: usize) -> (Vec<String>, usize) {
     let pages = names.len().div_ceil(TAB_PAGE).max(1);
-    let from = (page.max(1) - 1).saturating_mul(TAB_PAGE);
-    let lines = names
-        .iter()
-        .skip(from)
-        .take(TAB_PAGE)
-        .collect::<Vec<_>>()
+    let from = (page.max(1) - 1).saturating_mul(TAB_PAGE).min(names.len());
+    let slice = &names[from..(from + TAB_PAGE).min(names.len())];
+    let lines = slice
         .chunks(TAB_LINE)
         .map(|c| {
-            format!(
-                "§f{}",
-                c.iter()
-                    .map(|n| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join("§7, §f")
-            )
+            let mut line = String::from("§f");
+            for (i, n) in c.iter().enumerate() {
+                if i > 0 {
+                    line.push_str("§7, §f");
+                }
+                line.push_str(n);
+            }
+            line
         })
         .collect();
     (lines, pages)
@@ -671,7 +689,11 @@ pub fn tab_names(bot: &Client) -> Vec<String> {
         .component::<azalea::local_player::TabList>()
         .map(|t| t.values().map(|p| p.profile.name.clone()).collect())
         .unwrap_or_default();
-    names.sort_by_key(|n| n.to_ascii_lowercase());
+    names.sort_unstable_by(|a, b| {
+        a.bytes()
+            .map(|x| x.to_ascii_lowercase())
+            .cmp(b.bytes().map(|x| x.to_ascii_lowercase()))
+    });
     names
 }
 
@@ -766,7 +788,11 @@ fn inventory_blocked(bot: &Client, state: &State, inner: &Inner) -> Option<&'sta
     (!closed).then_some("a container is open")
 }
 
-pub fn inventory(bot: &Client, state: &State, inner: &Inner, op: Inv) -> Vec<String> {
+fn inv_limited(state: &State, who: Who) -> bool {
+    !who.owner && state.cfg().action_limiter.enabled && !state.cfg().action_limiter.inventory
+}
+
+pub fn inventory(bot: &Client, state: &State, inner: &Inner, who: Who, op: Inv) -> Vec<String> {
     match op {
         Inv::Show => {
             let held = bot.selected_hotbar_slot().map_or(0, |s| usize::from(s) + 1);
@@ -785,6 +811,12 @@ pub fn inventory(bot: &Client, state: &State, inner: &Inner, op: Inv) -> Vec<Str
             lines
         }
         Inv::Hold(n) => {
+            if !(1..=9).contains(&n) {
+                return err("slot must be 1 to 9");
+            }
+            if inv_limited(state, who) {
+                return err("action limiter: inventory is disabled");
+            }
             if let Some(why) = inventory_blocked(bot, state, inner) {
                 return err(why);
             }
@@ -805,6 +837,9 @@ pub fn inventory(bot: &Client, state: &State, inner: &Inner, op: Inv) -> Vec<Str
             say(format!("dropped slot {n}"))
         }
         Inv::Swap(a, b) => {
+            if inv_limited(state, who) {
+                return err("action limiter: inventory is disabled");
+            }
             if let Some(why) = inventory_blocked(bot, state, inner) {
                 return err(why);
             }
@@ -846,8 +881,8 @@ pub fn names(state: &State, inner: &mut crate::Guard<'_>, key: &'static str, arg
     let verb = args.first().map(|a| a.to_lowercase());
     match (verb.as_deref(), args.get(1)) {
         (None | Some("list"), None) => say(format!("{key}: {}", names_text(list))),
-        (Some(v @ ("add" | "rm" | "remove" | "del")), Some(who)) if args.len() == 2 => {
-            edit_names(state, inner, key, v == "add", who)
+        (Some(v), Some(who)) if args.len() == 2 && edit_verb(v).is_some() => {
+            edit_names(state, inner, key, edit_verb(v).unwrap_or(false), who)
         }
         _ => err(format!("use /pp {key} [list|add <name>|rm <name>]")),
     }
@@ -901,25 +936,28 @@ pub fn edit_names(
 
 /// `/pp queuewarning [list|add <position>|rm <position>]`.
 pub fn queue_warning(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
-    let list = state.cfg().queue_warning.clone();
     let verb = args.first().map(|a| a.to_lowercase());
     match (verb.as_deref(), args.get(1)) {
-        (None | Some("list"), None) => say(format!(
-            "queue warnings at: {}",
-            if list.is_empty() {
-                "none".to_owned()
-            } else {
-                list.iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        )),
-        (Some(v @ ("add" | "rm" | "remove" | "del")), Some(pos)) if args.len() == 2 => {
+        (None | Some("list"), None) => {
+            let list = &state.cfg().queue_warning;
+            say(format!(
+                "queue warnings at: {}",
+                if list.is_empty() {
+                    "none".to_owned()
+                } else {
+                    list.iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ))
+        }
+        (Some(v), Some(pos)) if args.len() == 2 && edit_verb(v).is_some() => {
             let Ok(pos) = pos.parse::<u32>() else {
                 return err("a queue position is a number");
             };
-            let add = v == "add";
+            let add = edit_verb(v).unwrap_or(false);
+            let list = state.cfg().queue_warning.clone();
             match watch::edit_positions(&list, add, pos) {
                 Ok(Some(next)) => {
                     match settings::set_value(state, inner, "queue_warning", json!(next)) {
@@ -977,23 +1015,21 @@ pub fn session_limit(state: &State, inner: &mut crate::Guard<'_>, args: &[String
             Ok(()) => say("session limit off"),
             Err(e) => err(e),
         },
-        [n] if n.parse::<u32>().is_ok() => {
-            let minutes = n.parse::<u32>().unwrap_or(0);
+        [n] => {
+            let Ok(minutes) = n.parse::<u32>() else {
+                return err("use /pp sessionlimit [<minutes>|off|warn add|rm <minutes>]");
+            };
             match set(inner, "session_limit.minutes", json!(minutes)) {
                 Ok(()) => say(format!("session limit {minutes} min")),
                 Err(e) => err(e),
             }
         }
-        [
-            "warn" | "warnings",
-            v @ ("add" | "rm" | "remove" | "del"),
-            n,
-        ] => {
+        ["warn" | "warnings", v, n] if edit_verb(v).is_some() => {
             let Ok(m) = n.parse::<u32>() else {
                 return err("minutes before the end, a number");
             };
             let mut next = limit.warnings_min.clone();
-            let add = *v == "add";
+            let add = edit_verb(v).unwrap_or(false);
             let at = next.iter().position(|w| *w == m);
             match (add, at) {
                 (true, Some(_)) | (false, None) => {
@@ -1044,7 +1080,7 @@ pub fn parse_task(args: &[String], now: u64, created_by: Option<Uuid>) -> Result
             let secs = watch::parse_duration(delay)
                 .filter(|s| (1..=watch::MAX_DELAY_S).contains(s))
                 .ok_or("the delay is 1s to 7d: 90, 90s, 10m, 2h, 1d")?;
-            (When::Timed { at: now + secs }, rest(2))
+            (When::Timed { at: now.saturating_add(secs) }, rest(2))
         }
         ["interval" | "every", every, _, ..] => {
             let secs = watch::parse_duration(every)
@@ -1069,13 +1105,16 @@ pub fn parse_task(args: &[String], now: u64, created_by: Option<Uuid>) -> Result
     Ok(task)
 }
 
-/// `/pp tasks ...`: owners only (the caller checks).
+/// `/pp tasks ...`: owners only.
 pub fn tasks(state: &State, inner: &mut crate::Guard<'_>, who: Who, args: &[String]) -> Vec<String> {
-    let list = state.cfg().tasks.clone();
+    if !who.owner {
+        return owners_only();
+    }
     let now = crate::unix_now();
     let verb = args.first().map(|a| a.to_lowercase());
     match verb.as_deref() {
-        None | Some("list") => {
+        None | Some("list") if args.len() <= 1 => {
+            let list = &state.cfg().tasks;
             if list.is_empty() {
                 return say("no tasks: /pp tasks add ...");
             }
@@ -1086,9 +1125,7 @@ pub fn tasks(state: &State, inner: &mut crate::Guard<'_>, who: Who, args: &[Stri
             lines
         }
         Some("add") => {
-            if !who.owner {
-                return owners_only();
-            }
+            let list = state.cfg().tasks.clone();
             let task = match parse_task(&args[1..], now, who.uuid) {
                 Ok(t) => t,
                 Err(e) => return err(e),
@@ -1099,7 +1136,8 @@ pub fn tasks(state: &State, inner: &mut crate::Guard<'_>, who: Who, args: &[Stri
             };
             save_tasks(state, inner, &next, "task added")
         }
-        Some("rm" | "remove" | "del") => {
+        Some("rm" | "remove" | "del") if args.len() == 2 => {
+            let list = state.cfg().tasks.clone();
             let Some(i) = args
                 .get(1)
                 .and_then(|n| n.parse::<usize>().ok())
@@ -2005,5 +2043,62 @@ mod tests {
         let (lines, pages) = tab_page(&names, usize::MAX);
         assert!(lines.is_empty() && pages == 2);
         assert!(!tab_page(&names, 2).0.is_empty());
+    }
+
+    #[test]
+    fn say_refusal_counts_utf16_units() {
+        assert!(say_refusal(&"😀".repeat(128)).is_none());
+        assert!(say_refusal(&"😀".repeat(129)).is_some());
+    }
+
+    #[test]
+    fn parse_webhook_accepts_uppercase_verbs_and_never_leaks_url_on_swapped_args() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(matches!(parse_webhook(&args(&["LIST"])), Ok(HookCmd::List)));
+        assert!(matches!(parse_webhook(&args(&["RESET"])), Ok(HookCmd::Reset)));
+        assert!(matches!(parse_webhook(&args(&["RM", "1"])), Ok(HookCmd::Rm(0))));
+        assert!(matches!(parse_webhook(&args(&["TEST", "1"])), Ok(HookCmd::Test(0))));
+        let e = parse_webhook(&args(&[
+            "add",
+            "not-a-url",
+            "events",
+            "https://discord.com/api/webhooks/1/secrettoken",
+        ]))
+        .err()
+        .unwrap();
+        assert!(!e.contains("secrettoken"), "{e}");
+    }
+
+    #[test]
+    fn tasks_refuse_non_owners_and_trailing_args_and_saturate_time() {
+        let (state, mut inner, dir) = settings::tests::state_in("ops_tasks_auth", json!({}));
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let non_owner = Who {
+            uuid: Some(Uuid::from_u128(1)),
+            owner: false,
+            spectator: false,
+        };
+        let owner = Who {
+            uuid: Some(Uuid::from_u128(1)),
+            owner: true,
+            spectator: false,
+        };
+        assert_eq!(tasks(&state, &mut inner, non_owner, &args(&["list"])), owners_only());
+        assert_eq!(tasks(&state, &mut inner, non_owner, &args(&["rm", "1"])), owners_only());
+        assert!(tasks(&state, &mut inner, owner, &args(&["list", "extra"])).join(" ").contains("use /pp tasks"));
+        assert!(tasks(&state, &mut inner, owner, &args(&["rm", "1", "extra"])).join(" ").contains("use /pp tasks"));
+        let t = parse_task(&args(&["timed", "10m", "afk", "on"]), u64::MAX, None).unwrap();
+        assert_eq!(t.when, When::Timed { at: u64::MAX });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn kick_reports_when_attach_is_off_or_empty() {
+        let (mut state, _inner, dir) = settings::tests::state_in("ops_kick", json!({}));
+        assert!(kick(&state, None).join(" ").contains("off"));
+        state.attach = Some(azalea_attach::AttachPlugin::new("127.0.0.1:25570".parse().unwrap()).handle());
+        assert!(kick(&state, None).join(" ").contains("nobody"));
+        assert!(kick(&state, Some("nobody")).join(" ").contains("isn't attached"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
