@@ -429,7 +429,7 @@ fn state_word(on: bool) -> &'static str {
     if on { "§aon" } else { "§coff" }
 }
 
-fn set(state: &State, inner: &mut Inner, path: &str, value: Value) -> Result<(), String> {
+fn set(state: &State, inner: &mut crate::Guard<'_>, path: &str, value: Value) -> Result<(), String> {
     crate::settings::set_raw(state, inner, path, value)
 }
 
@@ -484,7 +484,7 @@ pub fn spectate(state: &State, inner: &mut Inner, who: Who) -> Vec<String> {
 }
 
 /// `playercam [on|off]`: spectators' camera follows the bot, or flies free.
-pub fn playercam(state: &State, inner: &mut Inner, on: Option<bool>) -> Vec<String> {
+pub fn playercam(state: &State, inner: &mut crate::Guard<'_>, on: Option<bool>) -> Vec<String> {
     let on = on.unwrap_or(!state.cfg().spectators.follow);
     match set(state, inner, "spectators.follow", json!(on)) {
         Ok(()) => say(format!(
@@ -523,7 +523,7 @@ pub fn kick_spectator(state: &State, word: &str) -> Option<String> {
 /// pilots'.
 fn edit_allow(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     player: Uuid,
     add: bool,
 ) -> Result<bool, &'static str> {
@@ -548,7 +548,7 @@ fn edit_allow(
 /// `spectator`: `on|off`, `list`, `whitelist [add|rm <name>]`, `kick <name>`.
 pub fn spectator_with(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     who: Who,
     args: &[String],
     lookup: Lookup,
@@ -640,7 +640,7 @@ pub fn spectator_with(
 pub fn spectator(
     bot: &Client,
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     who: Who,
     args: &[String],
 ) -> Vec<String> {
@@ -765,7 +765,7 @@ fn limiter_lines(cfg: &Config) -> Vec<String> {
 /// `here` is where the bot stands (x, z).
 pub fn limiter_with(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     args: &[String],
     here: Option<(f64, f64)>,
 ) -> Vec<String> {
@@ -817,14 +817,14 @@ pub fn limiter_with(
     }
 }
 
-pub fn limiter(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn limiter(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let here = bot.position().ok().map(|p| (p.x, p.z));
     limiter_with(state, inner, args, here)
 }
 
 /// `chathistory` (owners): `on|off`, `seconds <n>`, `max <n>`,
 /// `spectators on|off`.
-pub fn history(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn history(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let l: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let l: Vec<&str> = l.iter().map(String::as_str).collect();
     let usage = err("use /pp chathistory [on|off|seconds <n>|max <n>|spectators on|off]");
@@ -859,7 +859,7 @@ pub fn history(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String>
 
 /// `coordobf` (owners, experimental): `off`, `constant <x> <z>`, `random`,
 /// `owners on|off`. The offsets are never said in chat.
-pub fn coord_obf(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn coord_obf(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     const NOTE: &str = "§7experimental: only clients that connect after the change";
     let l: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let l: Vec<&str> = l.iter().map(String::as_str).collect();
@@ -967,7 +967,7 @@ mod tests {
     }
 
     /// Steve owns the bot; Alex may drive; Bob may only watch.
-    fn setup(name: &str, extra: Value) -> (State, Inner, String) {
+    fn setup(name: &str, extra: Value) -> (State, crate::Guard<'static>, String) {
         let mut file = json!({"attach": {"bind": "127.0.0.1:25570",
             "allow": [u(STEVE), u(ALEX)], "spectator_allow": [u(BOB)]}});
         crate::settings::merge(&mut file, &extra);
@@ -992,7 +992,7 @@ mod tests {
         state.attach.as_ref().unwrap()
     }
 
-    fn spectators(state: &State, inner: &mut Inner, who: Who, a: &[&str]) -> String {
+    fn spectators(state: &State, inner: &mut crate::Guard<'_>, who: Who, a: &[&str]) -> String {
         said(spectator_with(state, inner, who, &args(a), &lookup, &names))
     }
 
@@ -1165,7 +1165,7 @@ mod tests {
     #[test]
     fn the_limiter_is_set_by_commands_and_kept() {
         let (state, mut inner, dir) = setup("limiter_cmd", json!({}));
-        let run = |inner: &mut Inner, a: &[&str]| {
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| {
             said(limiter_with(&state, inner, &args(a), Some((12.5, -3.5))))
         };
         assert!(run(&mut inner, &[]).contains("action limiter"));
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn the_chat_history_is_set_and_checked() {
         let (state, mut inner, dir) = setup("history", json!({}));
-        let run = |inner: &mut Inner, a: &[&str]| said(history(&state, inner, &args(a)));
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| said(history(&state, inner, &args(a)));
         assert!(run(&mut inner, &[]).contains("chat history"));
         assert_eq!(run(&mut inner, &["on"]), "§b[pp] §fsaved");
         run(&mut inner, &["seconds", "120"]);
@@ -1284,7 +1284,7 @@ mod tests {
     #[test]
     fn the_coordinate_offset_is_checked_stored_and_never_said() {
         let (state, mut inner, dir) = setup("obf", json!({}));
-        let run = |inner: &mut Inner, a: &[&str]| said(coord_obf(&state, inner, &args(a)));
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| said(coord_obf(&state, inner, &args(a)));
         let r = run(&mut inner, &[]);
         assert!(r.contains("EXPERIMENTAL") && r.contains("off"), "{r}");
         for bad in [

@@ -35,6 +35,8 @@ pub struct Messages {
     /// `pull` from someone whose chambers are all in another world than the
     /// bot's.
     pub other_world: String,
+    /// `pull` while the bot is too far from the chamber to walk there.
+    pub away: String,
     /// Answer to `forget`. `{label}` (empty if it had none). Never coordinates.
     pub forgot: String,
     /// A chamber's pearl went without a pull (whispered when it is seen,
@@ -107,6 +109,7 @@ impl Default for Messages {
             no_chamber: s("you own no pearl here"),
             bad_label: s("a name is 1 to 32 letters, digits, - or _"),
             other_world: s("your pearls are in another world"),
+            away: s("I'm away from the chambers, try again soon"),
             forgot: s("forgot chamber {label}"),
             pearl_gone: s("your pearl ({label}) is gone, throw a new one"),
             unknown_chamber: s("you have no pearl by that name"),
@@ -177,7 +180,7 @@ impl Messages {
     /// Every template the bot may say, with its config key (the two unused
     /// ones too: they are checked like the rest).
     pub fn all(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let own: [(&'static str, &str); 24] = [
+        let own: [(&'static str, &str); 25] = [
             ("saved", &self.saved),
             ("limit_reached", &self.limit_reached),
             ("on_my_way", &self.on_my_way),
@@ -189,6 +192,7 @@ impl Messages {
             ("no_chamber", &self.no_chamber),
             ("bad_label", &self.bad_label),
             ("other_world", &self.other_world),
+            ("away", &self.away),
             ("forgot", &self.forgot),
             ("pearl_gone", &self.pearl_gone),
             ("unknown_chamber", &self.unknown_chamber),
@@ -271,6 +275,7 @@ impl Messages {
             Refusal::NotOnline => self.not_online.clone(),
             Refusal::NoChamber => self.no_chamber.clone(),
             Refusal::OtherWorld => self.other_world.clone(),
+            Refusal::Away => self.away.clone(),
             Refusal::Busy => self.busy.clone(),
             Refusal::Denied(Deny::AlreadyQueued) => self.already_queued.clone(),
             Refusal::Denied(Deny::QueueFull | Deny::TooManyArmed) => self.queue_full.clone(),
@@ -386,7 +391,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(keys.len(), unique.len());
-        assert_eq!(keys.len(), 24 + 1 + 12);
+        assert_eq!(keys.len(), 25 + 1 + 12);
         assert!(
             m.all()
                 .any(|(k, t)| k == "reasons.stuck" && t == m.reasons.stuck)

@@ -458,7 +458,7 @@ impl Targets {
             }
             let kind: EntityKind = m
                 .parse()
-                .map_err(|()| format!("auto_kill.mobs: {m:?} is not an entity id"))?;
+                .map_err(|()| "auto_kill.mobs: an entry is not an entity id".to_owned())?;
             if kind == EntityKind::Player {
                 return Err(
                     "auto_kill.mobs: players are not listed here (see auto_kill.target_players)"

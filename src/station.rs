@@ -73,14 +73,24 @@ impl Station {
             Err(e) => return Err(format!("can't read {}: {e}", path.display())),
         };
         let mut s: Self = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} is broken: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "{} is broken: {}",
+                    path.display(),
+                    crate::config::scrub(&e.to_string())
+                )
+            })?;
         s.migrate_old_fields();
         Ok(s)
     }
 
     pub fn save(&self, chambers_file: &Path) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        crate::registry::write_private(&file(chambers_file), &bytes)
+        crate::registry::write_private(&file(chambers_file), &self.to_bytes()?)
+    }
+
+    /// The file's contents.
+    pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(std::io::Error::other)
     }
 
     /// Move the old fields into `settings` (one already there wins). A

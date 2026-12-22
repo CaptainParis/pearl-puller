@@ -659,12 +659,21 @@ struct State {
     events: packets::EventFilter,
     /// Lock-free gate for the queue's texts.
     texts: packets::TextFilter,
+    /// When a packet from the server last came (see [`start_watchdog`]).
+    clock: packets::PacketClock,
     /// The packets the bot reads ([`packets::PacketTap`]), until the task
     /// that handles them takes the receiver.
     packets: Arc<Mutex<Option<PacketsRx>>>,
     /// Who may pull (the config's `whitelist`).
     whitelist: Arc<parking_lot::RwLock<station::Whitelist>>,
+    /// Held while a change of the station is written to disk with `inner`
+    /// let go (see [`admin::commit`]): one change at a time, in order.
+    station_tx: Arc<Mutex<()>>,
 }
+
+/// The bot's state, locked: functions that save a change to the station
+/// take this, to let the lock go while the file is written.
+type Guard<'a> = parking_lot::MutexGuard<'a, Inner>;
 
 impl State {
     /// The config now: a cheap handle, no lock held.
@@ -677,7 +686,7 @@ impl State {
     }
 }
 
-type PacketsRx = mpsc::UnboundedReceiver<Arc<ClientboundGamePacket>>;
+type PacketsRx = mpsc::Receiver<Arc<ClientboundGamePacket>>;
 
 /// Whether the admin console is on: only then are chat lines kept for it.
 fn admin_console(cfg: &Config) -> bool {
@@ -997,6 +1006,7 @@ async fn main() -> AppExit {
     // the queue's texts are only read if something needs them
     let (tap, packets) = packets::PacketTap::new(view.lock().watching_flag(), cfg.reads_queue());
     let texts = tap.texts();
+    let clock = tap.clock();
     let pearls = tap.pearls();
     let players = tap.players();
     players.set_enabled(cfg.tracks_players());
@@ -1016,8 +1026,10 @@ async fn main() -> AppExit {
         players,
         events,
         texts,
+        clock,
         packets: Arc::new(Mutex::new(Some(packets))),
         whitelist,
+        station_tx: Arc::default(),
     };
     if let Some(handle) = &state.attach {
         handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
@@ -1134,6 +1146,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     match event {
         Event::Init => {
             start_packets(&bot, &state);
+            start_watchdog(&bot, &state);
             start_api(&bot, &state);
             start_shutdown(&bot, &state);
             if let Some(path) = CONFIG_PATH.get() {
@@ -1142,6 +1155,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             apply_view_distance(&bot, state.cfg().view_distance);
         }
         Event::Login => {
+            state.clock.touch();
             apply_view_distance(&bot, state.cfg().view_distance);
             let name = bot.username();
             let now = std::time::Instant::now();
@@ -1404,6 +1418,36 @@ fn start_packets(bot: &Client, state: &State) {
     });
 }
 
+/// How often the watchdog looks.
+const WATCHDOG_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether a connection that has been silent for `idle` is dead: only one in
+/// the game counts (logging in has its own timeouts), and the server sends
+/// keepalives every 15 s or so, also in a queue.
+fn connection_dead(online: bool, idle: Duration) -> bool {
+    online && idle >= packets::PACKET_SILENCE
+}
+
+/// Leave a connection that went quiet without closing, so the usual
+/// reconnect takes over.
+fn start_watchdog(bot: &Client, state: &State) {
+    let (bot, state) = (bot.clone(), state.clone());
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(WATCHDOG_EVERY);
+        loop {
+            every.tick().await;
+            let online = state.inner.lock().online_since.is_some();
+            let idle = state.clock.idle_at(std::time::Instant::now());
+            if connection_dead(online, idle) {
+                println!("no packet from the server for {}s: reconnecting", idle.as_secs());
+                // one try per silence: the disconnect takes a moment
+                state.clock.touch();
+                bot.disconnect();
+            }
+        }
+    });
+}
+
 /// The UUID of the player with this entity id, if we can see them.
 fn player_uuid(bot: &Client, id: i32) -> Option<Uuid> {
     let entity = bot.entity_by_minecraft_id(MinecraftEntityId(id)).ok()??;
@@ -1498,7 +1542,8 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
             if let Some(c) = inner.registry.pearl_back(p.uuid) {
                 let (owner, trapdoor) = (c.owner, c.trapdoor);
                 println!(
-                    "the pearl of {owner} at {trapdoor} is back (it wasn't used): chamber kept"
+                    "the pearl of {owner}{} is back (it wasn't used): chamber kept",
+                    config::at(trapdoor)
                 );
                 state.hooks.send(Hook::ChamberAdded {
                     owner,
@@ -1552,10 +1597,10 @@ fn on_packet(bot: &Client, state: &State, packet: &ClientboundGamePacket) {
                             "far"
                         };
                         println!(
-                            "pearl {} of {} at {} removed (id {}, dist {}, {})",
+                            "pearl {} of {}{} removed (id {}, dist {}, {})",
                             pearl.uuid,
                             c.owner,
-                            c.trapdoor,
+                            config::at(c.trapdoor),
                             id.0,
                             dist.map_or_else(|| "?".to_owned(), |d| format!("{d:.1}")),
                             near_tag,
@@ -1710,7 +1755,7 @@ fn on_players_removed(state: &State, inner: &mut Inner, ids: &[MinecraftEntityId
 
 /// Once a second: stalked players, the queue, the session limit and the
 /// tasks that are due.
-fn watch_tick(bot: &Client, state: &State, inner: &mut Inner) {
+fn watch_tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>) {
     let cfg = state.cfg();
     let now = std::time::Instant::now();
     let phase = inner.session.phase(now);
@@ -1912,8 +1957,10 @@ fn on_tick(bot: &Client, state: &State) {
                 "trapdoor_gone"
             };
             println!(
-                "forgot chamber at {} (owner {}, pearl {}, why {why})",
-                c.trapdoor, c.owner, c.pearl_uuid
+                "forgot chamber{} (owner {}, pearl {}, why {why})",
+                config::at(c.trapdoor),
+                c.owner,
+                c.pearl_uuid
             );
             if why == "pearl_gone" && state.whitelist.read().allows(c.owner) {
                 remind_pearl_gone(bot, state, &mut inner, &c);
@@ -2096,7 +2143,7 @@ fn idle_tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
     {
         let away = here.distance_to(home.center());
         if away > cfg.reach && away <= f64::from(HOME_MAX) {
-            println!("{away:.0} blocks from home {home}: walking back");
+            println!("{away:.0} blocks from home{}: walking back", config::at(home));
             inner.busy = true;
             tokio::spawn(walk_home_idle(bot.clone(), state.clone(), home));
             return;
@@ -2252,7 +2299,7 @@ async fn walk_home_idle(bot: Client, state: State, home: BlockPos) {
     let _busy = BusyGuard(state.inner.clone());
     let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
     match walk_home_stoppable(&bot, &state, walk).await {
-        Home::Failed => println!("couldn't get back home to {home}"),
+        Home::Failed => println!("couldn't get back home{}", config::at(home)),
         Home::Arrived | Home::NewJob | Home::Attached => {}
     }
 }
@@ -2315,7 +2362,7 @@ async fn restock(bot: Client, state: State) {
         if let Some(home) = home
             && !pull::goto_near(&bot, home, 1.5, deadline).await
         {
-            println!("couldn't get back home to {home}");
+            println!("couldn't get back home{}", config::at(home));
         }
         gained
     };
@@ -2360,7 +2407,7 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
         && let Some(owner) = inner.registry.adopt(trapdoor, dim, pearl_uuid, pos)
     {
         inner.tracker.set_owner(id, owner);
-        println!("found the imported pearl of {owner} at {trapdoor}");
+        println!("found the imported pearl of {owner}{}", config::at(trapdoor));
         return;
     }
     match single_owner(&owners) {
@@ -2372,7 +2419,10 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
                 state.cfg().pearl_limit,
             ) =>
         {
-            println!("{owner} is at the pearl limit: not saving the pearl at {trapdoor}");
+            println!(
+                "{owner} is at the pearl limit: not saving the pearl{}",
+                config::at(trapdoor)
+            );
             // a pearl that isn't saved doesn't count at its trapdoor: it
             // would make the next pearl there one of "mixed owners"
             inner.tracker.ignore(id);
@@ -2399,7 +2449,8 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             // the chamber's owner is offline, so their pearl isn't loaded:
             // it is still theirs, and a pull would take both pearls
             println!(
-                "a pearl of {owner} landed in an offline player's chamber at {trapdoor}: not saved"
+                "a pearl of {owner} landed in an offline player's chamber{}: not saved",
+                config::at(trapdoor)
             );
             inner.tracker.ignore(id);
         }
@@ -2419,8 +2470,9 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             if new {
                 let allowed = state.whitelist.read().allows(owner);
                 println!(
-                    "a pearl of {} ({owner}, pearl {pearl_uuid}) is saved at {trapdoor}{}",
+                    "a pearl of {} ({owner}, pearl {pearl_uuid}) is saved{}{}",
                     owner_name.as_deref().unwrap_or("?"),
+                    config::at(trapdoor),
                     if allowed {
                         ""
                     } else {
@@ -2441,20 +2493,25 @@ fn settle(bot: &Client, state: &State, inner: &mut Inner, id: i32, pearl_uuid: U
             }
         }
         None if keeps_chamber(&inner.registry, trapdoor, dim, &owners) => {
-            println!("another pearl landed in the chamber at {trapdoor}: keeping its owner");
+            println!(
+                "another pearl landed in the chamber{}: keeping its owner",
+                config::at(trapdoor)
+            );
         }
         None if owners == [detect::Owner::Unknown] => {
             if throttled_once(&format!("unknown thrower {trapdoor}")) {
                 println!(
-                    "a pearl at {trapdoor} has no known thrower (thrown before the bot saw \
-                     the player, or by someone out of sight): not saved, throw a new one"
+                    "a pearl{} has no known thrower (thrown before the bot saw \
+                     the player, or by someone out of sight): not saved, throw a new one",
+                    config::at(trapdoor)
                 );
             }
         }
         None => {
             if let Some(c) = inner.registry.remove_trapdoor(trapdoor, dim) {
                 println!(
-                    "chamber at {trapdoor} has pearls with mixed or unknown owners, ignoring it"
+                    "chamber{} has pearls with mixed or unknown owners, ignoring it",
+                    config::at(trapdoor)
                 );
                 state.hooks.send(Hook::ChamberForgotten {
                     owner: c.owner,
@@ -2572,7 +2629,7 @@ const PULL_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// restarts.
 fn set_base_name(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     text: &str,
 ) -> Result<Option<String>, api::BaseNameError> {
     let name = station::parse_name(text).map_err(|()| api::BaseNameError::Invalid)?;
@@ -2879,14 +2936,14 @@ fn on_chat(bot: &Client, state: &State, chat: &ChatPacket, text: &str) {
     // Every command reply, refusal, and notification goes strictly by /msg
     // (`<player>, pulled` in finish() is the only global reply on global pulls).
     if !answer.is_empty() && inner.replies.reply(uuid, kind, now) {
-        tell(
-            bot,
-            &mut inner,
-            attach_active(bot, state),
-            &name,
-            &answer,
-            false,
-        );
+        // a refusal must reach the player even when the outbox is full
+        let prio = if kind == "refused" {
+            request::PRIO_OUTCOME
+        } else {
+            request::PRIO_ACK
+        };
+        let attached = attach_active(bot, state);
+        tell_prio(bot, &mut inner, attached, (&name, &answer, false), prio);
     }
 }
 

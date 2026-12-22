@@ -1209,7 +1209,7 @@ pub fn remember_trapdoors(inner: &mut Inner) {
 
 /// The connected people's `/pp` commands and the pilot's overlay. Commands
 /// are answered at every call, the overlay only when `redraw`.
-pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
+pub fn tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, redraw: bool) {
     let Some(handle) = &state.attach else {
         return;
     };
@@ -1262,7 +1262,7 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, redraw: bool) {
 
 /// The first pilot who is the owner by default has it kept in station.json
 /// (see [`crate::owner`]).
-fn claim_owner(state: &State, inner: &mut Inner, pilot: Uuid) {
+fn claim_owner(state: &State, inner: &mut crate::Guard<'_>, pilot: Uuid) {
     let Some(owners) =
         crate::owner::claim(&inner.station, &state.cfg(), &inner.attach_allow, pilot)
     else {
@@ -1420,7 +1420,7 @@ fn whitelist_refusal(
         .then_some("an owner can't be taken off: remove them as an owner first")
 }
 
-fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+fn whitelist(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let err = |e: &str| vec![format!("§b[pp] §c{e}")];
     let verb = args.first().map(|a| a.to_lowercase());
     match (verb.as_deref(), args.get(1)) {
@@ -1465,7 +1465,7 @@ fn whitelist(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) ->
 }
 
 /// `/pp friend [list|add <name>|rm <name>]`: the top-level `friends`.
-fn friends(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+fn friends(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let err = |e: &str| vec![format!("§b[pp] §c{e}")];
     let mut list = state.cfg().friends.clone();
     let verb = args.first().map(|a| a.to_lowercase());
@@ -1537,7 +1537,7 @@ fn applies(kind: crate::settings::Kind) -> &'static str {
 
 /// A setting changed by `/pp set` or a shortcut. A secret's value is never
 /// said back.
-fn change(state: &State, inner: &mut Inner, path: &str, text: &str, owner: bool) -> Vec<String> {
+fn change(state: &State, inner: &mut crate::Guard<'_>, path: &str, text: &str, owner: bool) -> Vec<String> {
     match crate::settings::set_as(state, inner, path, text, owner) {
         Ok((path, shown, kind)) => vec![format!("§b[pp] §f{path} §7= §f{shown}{}", applies(kind))],
         Err(e) => vec![format!("§b[pp] §c{e}")],
@@ -1660,7 +1660,7 @@ fn edited_list(list: &[String], op: ListOp, entry: &str) -> Option<Vec<String>> 
 /// Change a list setting by one entry and say what it holds now.
 fn list_edit_lines(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     path: &str,
     op: ListOp,
     value: &str,
@@ -1707,11 +1707,11 @@ fn gate(command: &Command, who: Who) -> Option<Vec<String>> {
 }
 
 /// Answer a command as `who` says it (a task's: [`crate::ops::run_task`]).
-pub fn run(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Who) -> Vec<String> {
+pub fn run(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &str, who: Who) -> Vec<String> {
     answer(bot, state, inner, command, who)
 }
 
-fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Who) -> Vec<String> {
+fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &str, who: Who) -> Vec<String> {
     use Command as C;
     let now = unix_now();
     let ago = |t: u64| ago(now.saturating_sub(t));
@@ -1778,12 +1778,13 @@ fn answer(bot: &Client, state: &State, inner: &mut Inner, command: &str, who: Wh
             let mut lines = vec![format!("§b[pp] §f{} chambers:", chambers.len())];
             for (name, c) in chambers.iter().take(20) {
                 lines.push(format!(
-                    "§b{name} §f{} §7at §f{} §7· {} ago",
+                    "§b{name} §f{} §7at §f{} §7({}) · {} ago",
                     c.label
                         .as_deref()
                         .or(inner.base_name.as_deref())
                         .unwrap_or("-"),
                     c.trapdoor,
+                    c.dimension_tag(),
                     ago(c.seen_at)
                 ));
             }

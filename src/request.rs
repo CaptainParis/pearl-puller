@@ -84,6 +84,8 @@ pub enum Refusal {
     NoChamber,
     /// The player's chambers are all in another world than the bot's.
     OtherWorld,
+    /// The bot is too far from the chamber to walk there in time.
+    Away,
     Denied(Deny),
     /// A person is attached to the bot: no pulls until they detach.
     Busy,
@@ -95,6 +97,7 @@ impl Refusal {
             Refusal::NotOnline => ("not_online", "you must be online", 409),
             Refusal::NoChamber => ("no_chamber", "you own no pearl here", 404),
             Refusal::OtherWorld => ("other_world", "your pearls are in another world", 404),
+            Refusal::Away => ("away", "the bot is away from the chambers", 503),
             Refusal::Denied(deny) => deny.row(),
             Refusal::Busy => ("busy", "busy", 503),
         }
@@ -161,6 +164,9 @@ pub fn request_pull(
         UnknownLabel::Refuse => registry.choose(player, label, from, dimension),
     };
     let c = chosen.ok_or_else(|| nothing_here(registry, player, dimension))?;
+    if too_far(from, c.trapdoor) {
+        return Err(Refusal::Away);
+    }
     let job = Job {
         player: name,
         uuid: player,
@@ -171,6 +177,15 @@ pub fn request_pull(
         from_public,
     };
     queue.push(job).map_err(Refusal::Denied)
+}
+
+/// The farthest (in blocks, level) the bot is from a chamber it is asked to
+/// pull: a job has 90 s to walk there.
+pub const MAX_PULL_DISTANCE: i32 = 300;
+
+fn too_far(from: BlockPos, trapdoor: BlockPos) -> bool {
+    let (dx, dz) = (i64::from(from.x - trapdoor.x), i64::from(from.z - trapdoor.z));
+    dx * dx + dz * dz > i64::from(MAX_PULL_DISTANCE).pow(2)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -306,7 +321,7 @@ impl Hold {
 }
 
 /// Past this many tracked players, entries whose reply cooldown is over
-/// are dropped (they no longer change any answer).
+/// are dropped (they no longer change any answer), and then the oldest.
 const PRUNE_AT: usize = 1024;
 
 /// FIFO queue with a cap. No cooldown between a player's pulls: a request
@@ -439,6 +454,13 @@ impl Replies {
         if self.last.len() >= PRUNE_AT {
             let cooldown = self.cooldown;
             self.last.retain(|_, t| now < *t + cooldown);
+            // all still in their cooldown (a long one): the oldest goes, so
+            // the table never grows past the cap
+            if self.last.len() >= PRUNE_AT
+                && let Some(oldest) = self.last.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k)
+            {
+                self.last.remove(&oldest);
+            }
         }
         let key = (player, kind);
         if self
@@ -919,6 +941,60 @@ mod tests {
         assert!(r.reply(Uuid::from_u128(9999), "pull", later));
         assert_eq!(r.last.len(), 1);
         assert!(!r.reply(Uuid::from_u128(9999), "pull", later));
+    }
+
+    #[test]
+    fn reply_table_stays_under_the_cap_inside_the_cooldown() {
+        let t0 = Instant::now();
+        let mut r = Replies::new(secs(1000.));
+        for n in 0..PRUNE_AT as u128 * 3 {
+            r.reply(Uuid::from_u128(n), "pull", t0 + secs(n as f64 / 100.));
+        }
+        assert!(r.last.len() <= PRUNE_AT, "{}", r.last.len());
+    }
+
+    #[test]
+    fn a_chamber_far_from_the_bot_is_refused() {
+        use crate::registry::Chamber;
+        let me = Uuid::from_u128(1);
+        let mut registry = Registry::default();
+        registry.upsert(Chamber {
+            pos: BlockPos::new(0, 64, 0),
+            trapdoor: BlockPos::new(0, 65, 0),
+            owner: me,
+            pearl_uuid: Uuid::from_u128(100),
+            label: None,
+            owner_name: None,
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        });
+        let mut q = Queue::new(2);
+        let req = |from| {
+            (
+                (me, "me".to_owned()),
+                (None, UnknownLabel::Nearest),
+                (from, None),
+            )
+        };
+        let (who, label, at) = req(BlockPos::new(3000, 64, 0));
+        let r = request_pull(&registry, &mut q, who, label, at, None, false);
+        assert_eq!(r, Err(Refusal::Away));
+        assert!(q.is_empty());
+        let (who, label, at) = req(BlockPos::new(MAX_PULL_DISTANCE, 64, 0));
+        assert_eq!(request_pull(&registry, &mut q, who, label, at, None, false), Ok(1));
+    }
+
+    /// The refusal of a full queue is told even when the chat outbox is full
+    /// of acknowledgements.
+    #[test]
+    fn a_refusal_outranks_the_acks_in_a_full_outbox() {
+        let mut o = Outbox::default();
+        for i in 0..OUTBOX_CAP {
+            o.send_prio(true, 0, format!("ack{i}"), PRIO_ACK);
+        }
+        assert_eq!(o.send_prio(true, 0, "queue full".into(), PRIO_OUTCOME), None);
+        assert!(!o.new_dropped(), "kept");
     }
 
     #[test]

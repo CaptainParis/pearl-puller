@@ -1800,3 +1800,32 @@ async fn the_pre_start_sleeps_end_on_sigterm() {
         .unwrap();
     assert!(stopped);
 }
+
+#[test]
+fn an_arrival_check_cut_short_saw_nothing() {
+    assert!(crate::job::arrival_seen(Some(true)));
+    assert!(!crate::job::arrival_seen(Some(false)));
+    assert!(!crate::job::arrival_seen(None), "an attach cut it short");
+}
+
+#[test]
+fn only_a_silent_connection_in_the_game_is_dead() {
+    let long = crate::packets::PACKET_SILENCE;
+    assert!(connection_dead(true, long));
+    assert!(!connection_dead(true, long - Duration::from_secs(1)));
+    assert!(!connection_dead(false, long * 10), "not in the game yet");
+}
+
+#[test]
+fn coordinates_are_left_out_of_the_log_unless_asked() {
+    use crate::config::{Config, Live, at};
+    let live = Live::new(Config::default());
+    assert_eq!(at(BlockPos::new(1, 2, 3)), "");
+    live.set(Arc::new(Config {
+        log_coords: true,
+        ..Config::default()
+    }));
+    assert!(at(BlockPos::new(1, 2, 3)).contains('1'));
+    live.set(Arc::new(Config::default()));
+    assert_eq!(at(BlockPos::new(1, 2, 3)), "");
+}

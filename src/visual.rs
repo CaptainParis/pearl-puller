@@ -55,10 +55,8 @@ pub fn valid_entry(s: &str) -> bool {
 
 impl VisualRange {
     pub fn check(&self, max_seconds: u64) -> Result<(), String> {
-        if let Some(bad) = self.ignore.iter().find(|e| !valid_entry(e)) {
-            return Err(format!(
-                "visual_range.ignore: {bad:?} is not a player name or UUID"
-            ));
+        if self.ignore.iter().any(|e| !valid_entry(e)) {
+            return Err("visual_range.ignore: an entry is not a player name or UUID".to_owned());
         }
         if self.cooldown_s > max_seconds {
             return Err(format!(

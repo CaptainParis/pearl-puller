@@ -298,10 +298,10 @@ impl ChatConfig {
         }
         for (i, w) in all.iter().enumerate() {
             if w.is_empty() || w.chars().any(char::is_whitespace) {
-                return Err(format!("chat.commands: {w:?} must be one word"));
+                return Err("chat.commands: each command must be one word".to_owned());
             }
             if all[..i].iter().any(|x| x.eq_ignore_ascii_case(w)) {
-                return Err(format!("chat.commands: {w:?} is used twice"));
+                return Err("chat.commands: a word is used twice".to_owned());
             }
         }
         Ok(())

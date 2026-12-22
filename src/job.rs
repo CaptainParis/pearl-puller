@@ -33,8 +33,10 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         Some(true) => "standby",
     };
     println!(
-        "{kind} for {} at {} (pearl {})",
-        job.player, job.trapdoor, job.pearl_uuid
+        "{kind} for {}{} (pearl {})",
+        job.player,
+        crate::config::at(job.trapdoor),
+        job.pearl_uuid
     );
     settle_home_here(&bot, &state);
     let phase = |p: pull::Phase| state.inner.lock().set_pull(job.uuid, None, p.key());
@@ -58,15 +60,23 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         log_missing_pearl(&bot, &job);
     }
     let dimension = bot.world_name().ok().map(|w| w.to_string());
-    let arrived = outcome != Outcome::Pulled
-        || pull::before_attach(
-            wait_arrival(&bot, job.uuid, job.trapdoor),
-            attach_started(bot.clone(), state.clone()),
+    let arrived = if outcome == Outcome::Pulled {
+        arrival_seen(
+            pull::before_attach(
+                wait_arrival(&bot, job.uuid, job.trapdoor),
+                attach_started(bot.clone(), state.clone()),
+            )
+            .await,
         )
-        .await
-        .unwrap_or(true);
+    } else {
+        true
+    };
     if !arrived {
-        println!("{} wasn't seen arriving at {}", job.player, job.trapdoor);
+        println!(
+            "{} wasn't seen arriving{}",
+            job.player,
+            crate::config::at(job.trapdoor)
+        );
     }
     {
         let attached = attach_active(&bot, &state);
@@ -122,10 +132,16 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
         match walk_home_stoppable(&bot, &state, walk).await {
             Home::Arrived | Home::NewJob => {}
-            Home::Failed => println!("couldn't get back home to {home}"),
+            Home::Failed => println!("couldn't get back home{}", crate::config::at(home)),
             Home::Attached => println!("a client attached: not walking home"),
         }
     }
+}
+
+/// Whether the owner was seen arriving: `None` is a check an attach cut
+/// short, which saw nothing.
+pub(super) fn arrival_seen(check: Option<bool>) -> bool {
+    check.unwrap_or(false)
 }
 
 /// How long the owner has to show up at the chamber after their pearl went.
@@ -141,7 +157,11 @@ async fn wait_arrival(bot: &Client, owner: uuid::Uuid, trapdoor: BlockPos) -> bo
         f64::from(trapdoor.z) + 0.5,
     );
     for _ in 0..ARRIVAL_WAIT_TICKS {
-        if let Some(p) = bot.entity_by_uuid(owner).and_then(|e| e.position().ok())
+        // a dead owner (on the respawn screen) is not arriving
+        if let Some(p) = bot
+            .entity_by_uuid(owner)
+            .filter(|e| e.is_alive())
+            .and_then(|e| e.position().ok())
             && (p.x - cx).hypot(p.z - cz) <= 6.0
             && (p.y - cy).abs() <= 6.0
         {
@@ -325,13 +345,15 @@ pub(super) fn settle_home(
         Some(home) if near_xz(home, here) || traps.any(|t| near_xz(t, home)) => home,
         Some(home) => {
             println!(
-                "home {home} is far from here and from every chamber: home is here, {here}, \
-                 instead (fix \"home\" in the config)"
+                "home{} is far from here and from every chamber: home is here{} \
+                 instead (fix \"home\" in the config)",
+                crate::config::at(home),
+                crate::config::at(here)
             );
             here
         }
         None => {
-            println!("home is here, {here}");
+            println!("home is here{}", crate::config::at(here));
             here
         }
     };
@@ -421,6 +443,14 @@ fn log_missing_pearl(bot: &Client, job: &Job) {
             .map(|(pos, uuid, id)| (**uuid, id.0, BlockPos::from(**pos)))
             .collect()
     };
+    if !crate::config::log_coords() {
+        println!(
+            "missing pearl {} (in_index {in_index}, nearby_pearls {})",
+            job.pearl_uuid,
+            nearby.len()
+        );
+        return;
+    }
     println!(
         "missing pearl {} at {} (bot dist {}, in_index {}, nearby_pearls {:?})",
         job.pearl_uuid, job.trapdoor, dist_str, in_index, nearby

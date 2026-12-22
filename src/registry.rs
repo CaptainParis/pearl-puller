@@ -50,6 +50,17 @@ pub struct Chamber {
 }
 
 impl Chamber {
+    /// The dimension in a word: overworld, nether, end (any other name
+    /// without its namespace).
+    pub fn dimension_tag(&self) -> &str {
+        match self.dimension() {
+            "minecraft:overworld" => "overworld",
+            "minecraft:the_nether" => "nether",
+            "minecraft:the_end" => "end",
+            other => other.split_once(':').map_or(other, |(_, n)| n),
+        }
+    }
+
     /// Whether this is the chamber at `trapdoor` in `dimension` (see
     /// [`Self::in_dimension`]).
     pub fn is_at(&self, trapdoor: BlockPos, dimension: Option<&str>) -> bool {
@@ -1271,5 +1282,30 @@ mod tests {
         // adopted: a second unknown pearl there is not taken
         assert_eq!(r.adopt(td, None, Uuid::from_u128(101), pos), None);
         assert_eq!(r.chambers[0].label.as_deref(), Some("base"));
+    }
+
+    #[test]
+    fn a_dimension_has_a_short_tag() {
+        let mut c = Chamber {
+            pos: BlockPos::new(0, 0, 0),
+            trapdoor: BlockPos::new(0, 1, 0),
+            owner: Uuid::from_u128(1),
+            pearl_uuid: Uuid::from_u128(2),
+            label: None,
+            owner_name: None,
+            seen_at: 0,
+            dimension: None,
+            removed_at: None,
+        };
+        assert_eq!(c.dimension_tag(), "overworld");
+        for (dim, tag) in [
+            ("minecraft:the_nether", "nether"),
+            ("minecraft:the_end", "end"),
+            ("minecraft:overworld", "overworld"),
+            ("mod:deep_dark", "deep_dark"),
+        ] {
+            c.dimension = Some(dim.to_owned());
+            assert_eq!(c.dimension_tag(), tag);
+        }
     }
 }

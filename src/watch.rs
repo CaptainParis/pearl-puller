@@ -71,7 +71,7 @@ pub fn check_names(key: &str, list: &[String]) -> Result<(), String> {
         return Err(format!("{key} holds at most {MAX_NAMES} entries"));
     }
     match list.iter().find(|e| !valid_entry(e)) {
-        Some(bad) => Err(format!("{key}: {bad:?} is not a player name or UUID")),
+        Some(_) => Err(format!("{key}: an entry is not a player name or UUID")),
         None => Ok(()),
     }
 }

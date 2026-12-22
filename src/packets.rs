@@ -58,6 +58,11 @@ impl PearlFilter {
         self.live.store(live, Ordering::SeqCst);
         self.pending_adds.fetch_sub(1, Ordering::SeqCst);
     }
+
+    /// A forwarded add was dropped before it was handled.
+    pub(crate) fn drop_add(&self) {
+        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The visual range gate: whether alerts are on, and whether any player
@@ -96,7 +101,60 @@ impl PlayerFilter {
         self.live.store(live, Ordering::SeqCst);
         self.pending_adds.fetch_sub(1, Ordering::SeqCst);
     }
+
+    /// A forwarded add was dropped before it was handled.
+    pub(crate) fn drop_add(&self) {
+        self.pending_adds.fetch_sub(1, Ordering::SeqCst);
+    }
 }
+
+/// When a packet from the server last came, for the watchdog: a connection
+/// that goes quiet without closing (black-holed) is never noticed otherwise.
+/// Milliseconds since the clock was made.
+#[derive(Clone)]
+pub struct PacketClock {
+    base: std::time::Instant,
+    last: Arc<AtomicU64>,
+}
+
+impl Default for PacketClock {
+    fn default() -> Self {
+        Self {
+            base: std::time::Instant::now(),
+            last: Arc::default(),
+        }
+    }
+}
+
+impl PacketClock {
+    fn ms(&self, at: std::time::Instant) -> u64 {
+        at.saturating_duration_since(self.base).as_millis() as u64
+    }
+
+    /// A packet came (or a login: the count starts there).
+    pub fn touch_at(&self, at: std::time::Instant) {
+        self.last.store(self.ms(at), Ordering::Relaxed);
+    }
+
+    pub fn touch(&self) {
+        self.touch_at(std::time::Instant::now());
+    }
+
+    /// How long since the last [`Self::touch_at`].
+    pub fn idle_at(&self, now: std::time::Instant) -> std::time::Duration {
+        let last = self.last.load(Ordering::Relaxed);
+        std::time::Duration::from_millis(self.ms(now).saturating_sub(last))
+    }
+}
+
+/// No packet for this long while in the game (the server's keepalives come
+/// about every 15 s) is a dead connection.
+pub const PACKET_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Most packets waiting for the task that handles them. Past it the newest
+/// are dropped (and counted): the task is stuck, and memory must not grow
+/// with it.
+pub const TAP_CAP: usize = 16_384;
 
 /// Whether the autolog or the totem alerts want totem pops (thunder changes are rare: always
 /// read, so the state is known when the autolog is switched on).
@@ -217,7 +275,9 @@ pub fn relevant(packet: &ClientboundGamePacket, want: Want) -> bool {
 /// any bot or pull mutex on the ECS thread.
 #[derive(Clone, Resource)]
 pub struct PacketTap {
-    tx: mpsc::UnboundedSender<Arc<ClientboundGamePacket>>,
+    tx: mpsc::Sender<Arc<ClientboundGamePacket>>,
+    dropped: Arc<AtomicU64>,
+    clock: PacketClock,
     watching: Arc<AtomicBool>,
     pearls: PearlFilter,
     players: PlayerFilter,
@@ -230,11 +290,21 @@ impl PacketTap {
     pub fn new(
         watching: Arc<AtomicBool>,
         texts: bool,
-    ) -> (Self, mpsc::UnboundedReceiver<Arc<ClientboundGamePacket>>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> (Self, mpsc::Receiver<Arc<ClientboundGamePacket>>) {
+        Self::with_cap(watching, texts, TAP_CAP)
+    }
+
+    fn with_cap(
+        watching: Arc<AtomicBool>,
+        texts: bool,
+        cap: usize,
+    ) -> (Self, mpsc::Receiver<Arc<ClientboundGamePacket>>) {
+        let (tx, rx) = mpsc::channel(cap);
         (
             Self {
                 tx,
+                dropped: Arc::default(),
+                clock: PacketClock::default(),
                 watching,
                 pearls: PearlFilter::default(),
                 players: PlayerFilter::default(),
@@ -247,6 +317,23 @@ impl PacketTap {
             },
             rx,
         )
+    }
+
+    /// When a packet last came.
+    pub fn clock(&self) -> PacketClock {
+        self.clock.clone()
+    }
+
+    /// Pass `packet` on; false if the queue was full and it was dropped.
+    fn forward(&self, packet: Arc<ClientboundGamePacket>) -> bool {
+        if self.tx.try_send(packet).is_ok() {
+            return true;
+        }
+        let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(1000) {
+            eprintln!("packet queue full: {n} packets dropped");
+        }
+        false
     }
 
     /// Atomic filter handle updated by the packet consumer task.
@@ -284,6 +371,7 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
     if packets.is_empty() {
         return;
     }
+    tap.clock.touch();
     let watching = tap.watching.load(Ordering::Acquire);
     let mut want = Want {
         watching,
@@ -318,7 +406,15 @@ fn forward_packets(tap: Res<PacketTap>, mut packets: MessageReader<ReceiveGamePa
                 }
             }
             // the receiver is gone only when the program ends
-            let _ = tap.tx.send(event.packet.clone());
+            if !tap.forward(event.packet.clone())
+                && let ClientboundGamePacket::AddEntity(p) = &*event.packet
+            {
+                match p.entity_type {
+                    EntityKind::EnderPearl => tap.pearls.drop_add(),
+                    EntityKind::Player => tap.players.drop_add(),
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -689,5 +785,30 @@ mod tests {
             !texts_quiet(Some(t0), after(999), false, true),
             "the server queues"
         );
+    }
+
+    #[test]
+    fn a_full_tap_drops_the_new_packets_and_counts_them() {
+        let (tap, mut rx) = PacketTap::with_cap(Arc::new(AtomicBool::new(false)), false, 2);
+        let packet = |n| Arc::new(time(n));
+        assert!(tap.forward(packet(1)) && tap.forward(packet(2)));
+        assert!(!tap.forward(packet(3)));
+        assert_eq!(tap.dropped.load(Ordering::Relaxed), 1);
+        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(got.len(), 2, "the oldest were kept, in order");
+        assert!(tap.forward(packet(4)), "room again");
+    }
+
+    #[test]
+    fn the_packet_clock_counts_the_silence() {
+        let clock = PacketClock::default();
+        let t0 = std::time::Instant::now();
+        clock.touch_at(t0);
+        let later = t0 + std::time::Duration::from_secs(31);
+        assert!(clock.idle_at(later) >= PACKET_SILENCE);
+        clock.touch_at(later);
+        assert!(clock.idle_at(later) < std::time::Duration::from_secs(1));
+        // a touch in the future of `now` is no silence at all
+        assert_eq!(clock.idle_at(t0), std::time::Duration::ZERO);
     }
 }

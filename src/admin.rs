@@ -6,18 +6,31 @@
 use azalea::{BlockPos, Client};
 use uuid::Uuid;
 
-use crate::{Inner, State, job::HomeSpot, station, unix_now};
+use crate::{Guard, Inner, State, job::HomeSpot, station, unix_now};
 
-/// Save `next` as the station, then make it the bot's.
+/// Save `next` as the station, then make it the bot's. The file is
+/// written with `inner` unlocked (a sync to disk can take long), so another
+/// change that comes in meanwhile is refused: the changes are made one at a
+/// time, and `next` is made from the station as it is now.
 pub fn commit(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut Guard<'_>,
     next: station::Station,
 ) -> Result<(), &'static str> {
-    next.save(&state.cfg().chambers_file).map_err(|e| {
+    const FAILED: &str = "couldn't save the change, nothing changed";
+    let Some(_one_at_a_time) = state.station_tx.try_lock() else {
+        return Err("another change is being saved: try again in a moment");
+    };
+    let bytes = next.to_bytes().map_err(|e| {
         eprintln!("can't save station.json: {e}");
-        "couldn't save the change, nothing changed"
+        FAILED
     })?;
+    let path = station::file(&state.cfg().chambers_file);
+    parking_lot::MutexGuard::unlocked(inner, || crate::registry::write_private(&path, &bytes))
+        .map_err(|e| {
+            eprintln!("can't save station.json: {e}");
+            FAILED
+        })?;
     inner.station = next;
     Ok(())
 }
@@ -43,14 +56,14 @@ fn apply_home(inner: &mut Inner, home: &station::Home) {
 pub fn set_home_here(
     bot: &Client,
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
 ) -> Result<BlockPos, &'static str> {
     let home = here(bot)?;
     let mut next = inner.station.clone();
     next.home = Some(home.clone());
     commit(state, inner, next)?;
     apply_home(inner, &home);
-    println!("home set to {}", home.pos);
+    println!("home set{}", crate::config::at(home.pos));
     Ok(home.pos)
 }
 
@@ -91,7 +104,7 @@ pub fn reset_chambers(state: &State, inner: &mut Inner) -> Result<Option<String>
 pub fn setup(
     bot: &Client,
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     name: &str,
 ) -> Result<(BlockPos, Option<String>), &'static str> {
     let name = station::parse_name(name)
@@ -126,7 +139,7 @@ pub fn setup(
 /// now is detached within seconds). `true` if it changed anything.
 pub fn attach_allow(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     player: Uuid,
     add: bool,
 ) -> Result<bool, &'static str> {
@@ -163,4 +176,52 @@ pub fn player(bot: &Client, inner: &Inner, word: &str) -> Option<Uuid> {
             .flatten()
             .or_else(|| inner.known_names.get(&word.to_ascii_lowercase()).copied())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::settings::tests::state_in;
+
+    fn next(inner: &Inner) -> station::Station {
+        let mut next = inner.station.clone();
+        next.attach_allow = Some([Uuid::from_u128(7)].into());
+        next
+    }
+
+    #[test]
+    fn a_saved_change_is_applied_and_on_disk() {
+        let (state, mut inner, dir) = state_in("admin_commit", json!({}));
+        let n = next(&inner);
+        commit(&state, &mut inner, n.clone()).unwrap();
+        assert_eq!(inner.station, n);
+        let saved = station::Station::load(&state.cfg().chambers_file).unwrap();
+        assert_eq!(saved.attach_allow, n.attach_allow);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_that_could_not_be_saved_is_not_applied() {
+        let (state, mut inner, dir) = state_in("admin_commit_fail", json!({}));
+        // a folder where the file goes: the rename fails
+        let file = station::file(&state.cfg().chambers_file);
+        std::fs::create_dir_all(&file).unwrap();
+        let n = next(&inner);
+        assert!(commit(&state, &mut inner, n).is_err());
+        assert_eq!(inner.station, station::Station::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_made_while_another_is_written_is_refused() {
+        let (state, mut inner, dir) = state_in("admin_commit_busy", json!({}));
+        let n = next(&inner);
+        let _writing = state.station_tx.lock();
+        let e = commit(&state, &mut inner, n).unwrap_err();
+        assert!(e.contains("another change"), "{e}");
+        assert_eq!(inner.station, station::Station::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

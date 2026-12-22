@@ -192,7 +192,7 @@ fn live_value(base: &Base, over: &Overrides) -> Value {
 }
 
 fn parse(v: &Value) -> Result<Config, String> {
-    Config::parse_live(v.clone()).map_err(|e| e.to_string())
+    Config::parse_live(v.clone()).map_err(|e| crate::config::scrub(&e.to_string()))
 }
 
 /// Parse config.json with `over` on top, both as it will be at the next
@@ -204,10 +204,17 @@ pub fn check(base: &Base, over: &Overrides) -> Result<Config, String> {
     parse(&live_value(base, over))
 }
 
+/// The key a config error says is not known (`unknown field `x``).
+fn unknown_key(error: &str) -> Option<&str> {
+    let rest = error.split_once("unknown field `")?.1;
+    rest.split_once('`').map(|(key, _)| key)
+}
+
 /// The base and config to start with. Settings from station.json that don't
 /// make a good config are dropped whole (the file is copied to
-/// `station.json.bad-<time>` first) so an in-game setting can't stop the bot
-/// from starting; config.json alone must be fine.
+/// `station.json.bad-<time>` first) so a bad value set in game can't stop the
+/// bot from starting; config.json alone must be fine. A setting that doesn't
+/// exist is an error, as a corrupt station.json is.
 pub fn boot(
     file: Value,
     station: &mut station::Station,
@@ -220,6 +227,11 @@ pub fn boot(
     match check(&base, &base.boot) {
         Ok(cfg) => Ok((base, cfg)),
         Err(e) if base.boot.is_empty() => Err(e),
+        Err(e) if unknown_key(&e).is_some() && check(&base, &Map::new()).is_ok() => Err(format!(
+            "{} has a setting that doesn't exist: `{}` (fix or delete it)",
+            station::file(chambers_file).display(),
+            unknown_key(&e).unwrap_or_default()
+        )),
         Err(e) => {
             eprintln!("ERROR: bad settings in station.json: {e}");
             let path = station::file(chambers_file);
@@ -782,7 +794,7 @@ fn unset_planned(base: &Base, over: &Overrides, path: String) -> Result<Option<C
 }
 
 /// Save the change, then make it the bot's.
-pub fn commit(state: &State, inner: &mut Inner, change: Change) -> Result<(), &'static str> {
+pub fn commit(state: &State, inner: &mut crate::Guard<'_>, change: Change) -> Result<(), &'static str> {
     let mut next = inner.station.clone();
     next.settings = change.over;
     crate::admin::commit(state, inner, next)?;
@@ -795,7 +807,7 @@ pub fn commit(state: &State, inner: &mut Inner, change: Change) -> Result<(), &'
 #[cfg(test)]
 pub fn set(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     path: &str,
     text: &str,
 ) -> Result<(String, String, Kind), String> {
@@ -805,7 +817,7 @@ pub fn set(
 /// [`set`], for an owner if `owner`.
 pub fn set_as(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     path: &str,
     text: &str,
     owner: bool,
@@ -818,13 +830,13 @@ pub fn set_as(
 }
 
 /// Set `path` to a JSON value, whatever it is (the webhooks, API users).
-pub fn set_raw(state: &State, inner: &mut Inner, path: &str, value: Value) -> Result<(), String> {
+pub fn set_raw(state: &State, inner: &mut crate::Guard<'_>, path: &str, value: Value) -> Result<(), String> {
     let change = plan_raw(&state.base(), &inner.station.settings, path, value)?;
     commit(state, inner, change).map_err(str::to_owned)
 }
 
 /// Back to config.json for `path`, whatever it is.
-pub fn unset_raw(state: &State, inner: &mut Inner, path: &str) -> Result<bool, String> {
+pub fn unset_raw(state: &State, inner: &mut crate::Guard<'_>, path: &str) -> Result<bool, String> {
     let Some(change) = plan_unset_raw(&state.base(), &inner.station.settings, path)? else {
         return Ok(false);
     };
@@ -833,7 +845,7 @@ pub fn unset_raw(state: &State, inner: &mut Inner, path: &str) -> Result<bool, S
 }
 
 /// Set a setting to a JSON value.
-pub fn set_value(state: &State, inner: &mut Inner, path: &str, value: Value) -> Result<(), String> {
+pub fn set_value(state: &State, inner: &mut crate::Guard<'_>, path: &str, value: Value) -> Result<(), String> {
     let change = plan_value(&state.base(), &inner.station.settings, path, value)?;
     commit(state, inner, change).map_err(str::to_owned)
 }
@@ -842,7 +854,7 @@ pub fn set_value(state: &State, inner: &mut Inner, path: &str, value: Value) -> 
 #[cfg(test)]
 pub fn unset(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     path: &str,
 ) -> Result<(String, Option<Kind>), String> {
     unset_as(state, inner, path, false)
@@ -851,7 +863,7 @@ pub fn unset(
 /// [`unset`], for an owner if `owner`.
 pub fn unset_as(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     path: &str,
     owner: bool,
 ) -> Result<(String, Option<Kind>), String> {
@@ -1555,7 +1567,7 @@ pub(crate) mod tests {
     }
 
     /// A state whose files are in a folder of its own.
-    pub(crate) fn state_in(name: &str, file: Value) -> (State, Inner, String) {
+    pub(crate) fn state_in(name: &str, file: Value) -> (State, crate::Guard<'static>, String) {
         let dir =
             std::env::temp_dir().join(format!("pp_settings_test_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1574,7 +1586,9 @@ pub(crate) mod tests {
             base: Arc::new(parking_lot::RwLock::new(Arc::new(b))),
             ..Default::default()
         };
-        (state, Inner::default(), dir)
+        // leaked: the guard outlives the test's own scope rules
+        let inner: &'static parking_lot::Mutex<Inner> = Box::leak(Box::default());
+        (state, inner.lock(), dir)
     }
 
     fn secret_file() -> Value {
@@ -1591,7 +1605,7 @@ pub(crate) mod tests {
         let o = Map::new();
         for (path, text, said) in [
             ("visual_range.ignore", "bad!", "not a player name"),
-            ("auto_kill.mobs", "notamob", "notamob"),
+            ("auto_kill.mobs", "notamob", "not an entity id"),
             ("anti_afk.every_s", "x", "every_s"),
             ("auto_kill.range", "x", "range"),
             ("whitelist", "1", "whitelist"),
@@ -2180,5 +2194,51 @@ pub(crate) mod tests {
         let mut st = station::Station::default();
         assert!(boot(json!({"reach": "far"}), &mut st, &chambers).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn an_unknown_setting_in_station_json_stops_the_start() {
+        let station = r#"{"settings": {"reach": 4.0, "auto_kill": {"rangee": 3}}}"#;
+        let (dir, chambers) = boot_files("unknown", station);
+        let mut st = station::Station::load(&chambers).unwrap();
+        let e = boot(json!({}), &mut st, &chambers).err().unwrap();
+        assert!(e.contains("rangee") && e.contains("station.json"), "{e}");
+        // nothing was rewritten or moved
+        assert!(!st.settings.is_empty());
+        assert!(!dir.join("station.json.bad-0").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wrong_typed_value_is_never_echoed() {
+        let b = base(json!({}));
+        let o = Map::new();
+        let e = plan_raw(&b, &o, "reach", json!("tok3n-secret-value")).err().unwrap();
+        assert!(!e.contains("tok3n"), "{e}");
+        assert!(e.contains("reach") || e.contains("expected"), "{e}");
+        let e = plan_raw(&b, &o, "auth", json!("tok3n-secret-value")).err().unwrap();
+        assert!(!e.contains("tok3n"), "{e}");
+        let e = plan_raw(&b, &o, "friends", json!(["tok3n secret!"])).err().unwrap();
+        assert!(!e.contains("tok3n"), "{e}");
+    }
+
+    #[test]
+    fn scrub_keeps_the_key_and_the_type() {
+        use crate::config::scrub;
+        assert_eq!(
+            scrub("invalid type: string \"abc, expected 5\", expected f64"),
+            "wrong type, expected f64"
+        );
+        assert_eq!(
+            scrub("invalid value: integer `99`, expected u8 at line 1 column 9"),
+            "invalid value, expected u8 at line 1 column 9"
+        );
+        assert_eq!(
+            scrub("unknown variant `hunter2`, expected `online` or `offline`"),
+            "unknown value, expected `online` or `offline`"
+        );
+        assert_eq!(
+            scrub("unknown field `rangee`, expected one of `range`"),
+            "unknown field `rangee`, expected one of `range`"
+        );
     }
 }

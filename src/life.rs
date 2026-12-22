@@ -141,7 +141,7 @@ pub fn is_dead(bot: &Client, inner: &Inner) -> bool {
 }
 
 /// Once per tick: tell of a death, respawn if due.
-pub fn tick(bot: &Client, state: &State, inner: &mut Inner) {
+pub fn tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>) {
     let cfg = state.cfg();
     let dead = is_dead(bot, inner);
     // nothing to read while alive and nothing was going on

@@ -40,6 +40,8 @@ pub struct Config {
     pub auth_cache: PathBuf,
     /// Where the bot waits. Defaults to where it first spawns.
     pub home: Option<BlockPos>,
+    /// Print block coordinates in the log (off: they are left out).
+    pub log_coords: bool,
     /// How close the bot gets to a trapdoor before clicking it.
     pub reach: f64,
     /// Players allowed to use the bot. Empty lets everyone pull their own
@@ -163,6 +165,49 @@ impl Config {
     }
 }
 
+/// A serde error without the value that was wrong: a token pasted into the
+/// wrong field must not come back in a log or a reply. The key and the
+/// expected type stay.
+pub fn scrub(error: &str) -> String {
+    let mut out = error.to_owned();
+    for (start, said) in [
+        ("invalid type: ", "wrong type"),
+        ("invalid value: ", "invalid value"),
+    ] {
+        if let Some(i) = out.find(start)
+            && let Some(j) = out[i..].rfind(", expected ")
+        {
+            out.replace_range(i..i + j, said);
+        }
+    }
+    // `unknown variant `x`, expected one of ...`
+    if let Some(i) = out.find("unknown variant `")
+        && let Some(j) = out[i..].find("`, expected ")
+    {
+        out.replace_range(i..i + j + 1, "unknown value");
+    }
+    out
+}
+
+static LOG_COORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_log_coords(on: bool) {
+    LOG_COORDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn log_coords() -> bool {
+    LOG_COORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// ` at <pos>` for a log line if `log_coords` is on, else nothing.
+pub fn at(pos: impl std::fmt::Display) -> String {
+    if log_coords() {
+        format!(" at {pos}")
+    } else {
+        String::new()
+    }
+}
+
 /// The config the bot runs now. Settings commands swap it whole, so a
 /// reader keeps the one it took. Take it with [`Live::get`] and drop it:
 /// don't keep it across an await.
@@ -171,6 +216,7 @@ pub struct Live(Arc<parking_lot::RwLock<Arc<Config>>>);
 
 impl Live {
     pub fn new(config: Config) -> Self {
+        set_log_coords(config.log_coords);
         Self(Arc::new(parking_lot::RwLock::new(Arc::new(config))))
     }
 
@@ -179,6 +225,7 @@ impl Live {
     }
 
     pub fn set(&self, config: Arc<Config>) {
+        set_log_coords(config.log_coords);
         *self.0.write() = config;
     }
 }
@@ -273,7 +320,7 @@ impl AttachConfig {
     pub fn check_commands(&self) -> Result<(), String> {
         for name in &self.commands {
             if !crate::pilot::is_command(name) {
-                return Err(format!("attach.commands: {name:?} is not a bot command"));
+                return Err("attach.commands: an entry is not a bot command".to_owned());
             }
         }
         let p = &self.chat_prefix;
@@ -367,6 +414,7 @@ impl Default for Config {
             auth: AuthMode::Offline,
             auth_cache: "azalea-auth.json".into(),
             home: None,
+            log_coords: false,
             reach: 4.5,
             whitelist: HashSet::new(),
             verify_ticks: 40,
@@ -491,7 +539,8 @@ impl Config {
     /// position in the text: the text holds secrets.
     pub fn parse_live(mut value: serde_json::Value) -> eyre::Result<Self> {
         let warnings = migrate_old_keys(&mut value);
-        Self::checked(serde_json::from_value(value)?, warnings, false)
+        let config = serde_json::from_value(value).map_err(|e| eyre::eyre!(scrub(&e.to_string())))?;
+        Self::checked(config, warnings, false)
     }
 
     fn parse_with(json: &str, icon_file: bool) -> eyre::Result<Self> {
@@ -499,10 +548,11 @@ impl Config {
         let warnings = migrate_old_keys(&mut value);
         // the text parse gives the line and column of a mistake
         let config: Self = if warnings.is_empty() {
-            serde_json::from_str(json)?
+            serde_json::from_str(json)
         } else {
-            serde_json::from_value(value)?
-        };
+            serde_json::from_value(value)
+        }
+        .map_err(|e| eyre::eyre!(scrub(&e.to_string())))?;
         Self::checked(config, warnings, icon_file)
     }
 
@@ -521,7 +571,7 @@ impl Config {
             eyre::bail!("chambers_file can't be station.json: the admin's changes go there");
         }
         if !(1..=4).contains(&config.max_clicks) {
-            eyre::bail!("max_clicks must be 1 to 4, not {}", config.max_clicks);
+            eyre::bail!("max_clicks must be 1 to 4");
         }
         if !(config.reach > 0.0 && config.reach <= 6.0) {
             eyre::bail!("reach must be over 0 and at most 6 blocks");
@@ -673,12 +723,8 @@ impl Config {
             .auto_disconnect
             .check(MAX_SECONDS)
             .map_err(|e| eyre::eyre!(e))?;
-        if let Some(bad) = config
-            .friends
-            .iter()
-            .find(|e| !crate::visual::valid_entry(e))
-        {
-            eyre::bail!("friends: {bad:?} is not a player name or UUID");
+        if config.friends.iter().any(|e| !crate::visual::valid_entry(e)) {
+            eyre::bail!("friends: an entry is not a player name or UUID");
         }
         crate::watch::check_names("ignore", &config.ignore).map_err(|e| eyre::eyre!(e))?;
         // one list: what visual_range.ignore holds is ignored everywhere

@@ -64,7 +64,7 @@ pub type NameOf<'a> = &'a dyn Fn(Uuid) -> Option<String>;
 pub fn owner(
     bot: &Client,
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     who: Who,
     args: &[String],
 ) -> Vec<String> {
@@ -80,7 +80,7 @@ pub fn owner(
 
 pub fn owner_with(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     who: Who,
     args: &[String],
     lookup: Lookup,
@@ -355,7 +355,7 @@ pub fn webhook_lines(list: &[WebhookConfig]) -> Vec<String> {
 }
 
 /// `/pp webhook ...`: owners only (the caller checks).
-pub fn webhook(bot_name: &str, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn webhook(bot_name: &str, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let cmd = match parse_webhook(args) {
         Ok(c) => c,
         Err(e) => return err(e),
@@ -419,13 +419,13 @@ pub const MIN_PASSWORD: usize = 12;
 
 /// `/pp apiuser add <name|uuid> <password>|rm <name|uuid>`: for the next
 /// start. Nothing said back holds the password.
-pub fn apiuser(bot: &Client, state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn apiuser(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     apiuser_with(state, inner, args, &|i, w| admin::player(bot, i, w))
 }
 
 pub fn apiuser_with(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     args: &[String],
     lookup: Lookup,
 ) -> Vec<String> {
@@ -836,7 +836,7 @@ fn names_text(list: &[String]) -> String {
 
 /// `/pp ignore|stalk [list|add <name>|rm <name>]` on the top-level list
 /// `key` (`ignore` or `stalk`).
-pub fn names(state: &State, inner: &mut Inner, key: &'static str, args: &[String]) -> Vec<String> {
+pub fn names(state: &State, inner: &mut crate::Guard<'_>, key: &'static str, args: &[String]) -> Vec<String> {
     let cfg = state.cfg();
     let list = if key == "ignore" {
         &cfg.ignore
@@ -857,7 +857,7 @@ pub fn names(state: &State, inner: &mut Inner, key: &'static str, args: &[String
 /// off `visual_range.ignore` too (the same list, as it was).
 pub fn edit_names(
     state: &State,
-    inner: &mut Inner,
+    inner: &mut crate::Guard<'_>,
     key: &'static str,
     add: bool,
     who: &str,
@@ -900,7 +900,7 @@ pub fn edit_names(
 }
 
 /// `/pp queuewarning [list|add <position>|rm <position>]`.
-pub fn queue_warning(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn queue_warning(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let list = state.cfg().queue_warning.clone();
     let verb = args.first().map(|a| a.to_lowercase());
     match (verb.as_deref(), args.get(1)) {
@@ -946,12 +946,12 @@ pub fn queue_warning(state: &State, inner: &mut Inner, args: &[String]) -> Vec<S
 }
 
 /// `/pp sessionlimit [<minutes>|off|warn add|rm <minutes>]`.
-pub fn session_limit(state: &State, inner: &mut Inner, args: &[String]) -> Vec<String> {
+pub fn session_limit(state: &State, inner: &mut crate::Guard<'_>, args: &[String]) -> Vec<String> {
     let cfg = state.cfg();
     let limit = &cfg.session_limit;
     let words: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let set = |inner: &mut Inner, path: &str, value: Value| {
+    let set = |inner: &mut crate::Guard<'_>, path: &str, value: Value| {
         settings::set_value(state, inner, path, value)
     };
     match words.as_slice() {
@@ -1070,7 +1070,7 @@ pub fn parse_task(args: &[String], now: u64, created_by: Option<Uuid>) -> Result
 }
 
 /// `/pp tasks ...`: owners only (the caller checks).
-pub fn tasks(state: &State, inner: &mut Inner, who: Who, args: &[String]) -> Vec<String> {
+pub fn tasks(state: &State, inner: &mut crate::Guard<'_>, who: Who, args: &[String]) -> Vec<String> {
     let list = state.cfg().tasks.clone();
     let now = crate::unix_now();
     let verb = args.first().map(|a| a.to_lowercase());
@@ -1115,7 +1115,7 @@ pub fn tasks(state: &State, inner: &mut Inner, who: Who, args: &[String]) -> Vec
     }
 }
 
-fn save_tasks(state: &State, inner: &mut Inner, next: &[Task], done: &str) -> Vec<String> {
+fn save_tasks(state: &State, inner: &mut crate::Guard<'_>, next: &[Task], done: &str) -> Vec<String> {
     match settings::set_raw(
         state,
         inner,
@@ -1136,7 +1136,7 @@ pub fn task_owner(task: &Task, station: &Station, cfg: &Config, allow: &HashSet<
 
 /// Run a task's command as an owner; what it answers goes to the log's
 /// first word only (the command text is never logged).
-pub fn run_task(bot: &Client, state: &State, inner: &mut Inner, task: &Task) {
+pub fn run_task(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, task: &Task) {
     let word = task.command.split_whitespace().next().unwrap_or("");
     if !task_owner(task, &inner.station, &state.cfg(), &inner.attach_allow) {
         println!("task skipped: its creator is no longer an owner ({word})");
@@ -1159,7 +1159,7 @@ pub fn run_task(bot: &Client, state: &State, inner: &mut Inner, task: &Task) {
 }
 
 /// Run the tasks set for `event`.
-pub fn run_event(bot: &Client, state: &State, inner: &mut Inner, event: TaskEvent) {
+pub fn run_event(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, event: TaskEvent) {
     for task in watch::on_event(&state.cfg().tasks, event) {
         run_task(bot, state, inner, &task);
     }
@@ -1537,7 +1537,7 @@ mod tests {
             .map(|(n, _)| (*n).to_owned())
     }
 
-    fn owner_state(name: &str) -> (State, Inner, String) {
+    fn owner_state(name: &str) -> (State, crate::Guard<'static>, String) {
         let file = json!({"attach": {"bind": "127.0.0.1:25570",
             "allow": [Uuid::from_u128(1), Uuid::from_u128(2)]}});
         let (state, mut inner, dir) = state_in(name, file);
@@ -1571,7 +1571,7 @@ mod tests {
             owner: true,
             spectator: false,
         };
-        let run = |inner: &mut Inner, who, a: &[&str]| {
+        let run = |inner: &mut crate::Guard<'_>, who, a: &[&str]| {
             said(owner_with(
                 &state,
                 inner,
@@ -1625,7 +1625,7 @@ mod tests {
                 "webhooks": [{"url": "https://file.test/hook?token=filesecret", "events": ["pull_done"]}]
             }),
         );
-        let run = |inner: &mut Inner, a: &[&str]| said(webhook("Bot", &state, inner, &args(a)));
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| said(webhook("Bot", &state, inner, &args(a)));
         let all = |out: &str| {
             for secret in ["filesecret", "file.test", "urlsecret", "other.test"] {
                 assert!(!out.contains(secret), "{out}");
@@ -1708,7 +1708,7 @@ mod tests {
                 "api": {"enabled": true, "bind": "127.0.0.1:8095", "admin_password": "hunter2hunter2"},
             }),
         );
-        let run = |inner: &mut Inner, a: &[&str]| {
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| {
             said(apiuser_with(&state, inner, &args(a), &lookup(KNOWN)))
         };
         let pw = "UserPassword-12345";
@@ -1821,14 +1821,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn names_for(state: &State, inner: &mut Inner, key: &'static str, a: &[String]) -> Vec<String> {
+    fn names_for(state: &State, inner: &mut crate::Guard<'_>, key: &'static str, a: &[String]) -> Vec<String> {
         super::names(state, inner, key, a)
     }
 
     #[test]
     fn queue_warnings_and_the_session_limit_are_settings() {
         let (state, mut inner, dir) = state_in("limits", json!({}));
-        let qw = |inner: &mut Inner, a: &[&str]| said(queue_warning(&state, inner, &args(a)));
+        let qw = |inner: &mut crate::Guard<'_>, a: &[&str]| said(queue_warning(&state, inner, &args(a)));
         assert!(qw(&mut inner, &[]).contains("none"));
         qw(&mut inner, &["add", "5"]);
         qw(&mut inner, &["add", "50"]);
@@ -1839,7 +1839,7 @@ mod tests {
         qw(&mut inner, &["rm", "50"]);
         assert_eq!(state.cfg().queue_warning, [5]);
         assert!(qw(&mut inner, &["rm", "50"]).contains("isn't there"));
-        let sl = |inner: &mut Inner, a: &[&str]| said(session_limit(&state, inner, &args(a)));
+        let sl = |inner: &mut crate::Guard<'_>, a: &[&str]| said(session_limit(&state, inner, &args(a)));
         assert!(sl(&mut inner, &[]).contains("off"));
         assert!(sl(&mut inner, &["480"]).contains("480"));
         assert_eq!(state.cfg().session_limit.minutes, 480);
@@ -1869,7 +1869,7 @@ mod tests {
             owner: true,
             spectator: false,
         };
-        let run = |inner: &mut Inner, a: &[&str]| said(tasks(&state, inner, owner, &args(a)));
+        let run = |inner: &mut crate::Guard<'_>, a: &[&str]| said(tasks(&state, inner, owner, &args(a)));
         assert!(run(&mut inner, &[]).contains("no tasks"));
         let out = run(&mut inner, &["add", "interval", "10m", "autoeat", "on"]);
         assert!(out.contains("task added"), "{out}");
