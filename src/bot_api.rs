@@ -477,7 +477,9 @@ impl api::Backend for BotApi {
             .map_or_else(|| "!".to_owned(), |a| a.chat_prefix.clone());
         if let Some(command) = console_command(text, &prefix) {
             // the console is the operator: answer as an owner, into the log
-            println!("console command: {command}");
+            // only the word: arguments can hold passwords and webhook URLs
+            let word = command.split_whitespace().next().unwrap_or("help");
+            println!("console command: {word}");
             let who = crate::pilot::Who {
                 uuid: None,
                 owner: true,
