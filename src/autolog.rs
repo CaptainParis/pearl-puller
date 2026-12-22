@@ -255,7 +255,7 @@ pub struct Governor {
 }
 
 impl Governor {
-    pub fn logged_in(&mut self, _now: Instant) {
+    pub fn logged_in(&mut self) {
         self.online_since = None;
         self.entered = false;
     }
@@ -307,8 +307,8 @@ pub struct AutoState {
 }
 
 impl AutoState {
-    pub fn logged_in(&mut self, now: Instant) {
-        self.governor.logged_in(now);
+    pub fn logged_in(&mut self) {
+        self.governor.logged_in();
         self.pending = None;
     }
 
@@ -416,14 +416,19 @@ pub async fn leave(bot: Client, state: State, attached: bool, session: u64) {
 }
 
 /// Write the chambers that changed, waiting for a write under way. False if
-/// one failed.
+/// one failed or timed out.
 pub async fn flush_saves(state: &State) -> bool {
     // a few rounds: changes made during a write are written too
     for _ in 0..3 {
-        let Some(save) = claim_save(state).await else {
-            break;
+        let save = match claim_save(state).await {
+            Ok(Some(save)) => save,
+            Ok(None) => return true,
+            Err(()) => return false,
         };
+        let guard_state = state.clone();
+        let clear = crate::act::OnDrop::new(move || guard_state.inner.lock().saving = false);
         let result = tokio::task::spawn_blocking(move || save.write()).await;
+        clear.disarm();
         let mut inner = state.inner.lock();
         inner.saving = false;
         if !matches!(result, Ok(Ok(()))) {
@@ -436,22 +441,25 @@ pub async fn flush_saves(state: &State) -> bool {
 
 /// The chambers to write now, if any: waits for a write that is running,
 /// and takes the next one and marks it running in one go.
-async fn claim_save(state: &State) -> Option<crate::registry::Save> {
+async fn claim_save(state: &State) -> Result<Option<crate::registry::Save>, ()> {
     for _ in 0..50 {
         {
             let mut inner = state.inner.lock();
             if !inner.saving {
-                let save = inner.registry.take_save().unwrap_or_else(|e| {
-                    eprintln!("couldn't save chambers: {e}");
-                    None
-                });
+                let save = match inner.registry.take_save() {
+                    Ok(save) => save,
+                    Err(e) => {
+                        eprintln!("couldn't save chambers: {e}");
+                        return Err(());
+                    }
+                };
                 inner.saving = save.is_some();
-                return save;
+                return Ok(save);
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    None
+    Err(())
 }
 
 /// The strangers among the players in view, raised.
@@ -466,15 +474,21 @@ pub fn scan_players(bot: &Client, state: &State, inner: &mut Inner) {
         return;
     }
     // who is pulled while in view stays no stranger until they leave it
-    let pullers: Vec<Uuid> = inner
-        .visual
-        .players()
-        .map(|(uuid, _)| uuid)
-        .filter(|u| inner.pulls(*u))
-        .collect();
-    for uuid in pullers {
-        inner.visual.mark_puller(uuid);
-    }
+    let Inner {
+        visual,
+        registry,
+        running_job,
+        last_done,
+        ..
+    } = inner;
+    let running = running_job.as_ref().map(|j| j.uuid);
+    visual.mark_pullers(|u| {
+        registry.chambers.iter().any(|c| c.owner == u)
+            || running == Some(u)
+            || last_done
+                .get(&u)
+                .is_some_and(|t| t.elapsed() < crate::PULL_LOCKOUT)
+    });
     let reason = inner.visual.players().find_map(|(uuid, name)| {
         let known = Known {
             ignore: &cfg.ignore,
@@ -504,7 +518,7 @@ pub fn pop_alerts(opts: &crate::idle::TotemOptions, left: u32) -> Vec<Hook> {
 
 /// Once per tick: health, thunder, a counted pop, strangers.
 pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
-    if inner.in_game() {
+    if !inner.autolog.governor.entered && inner.in_game() {
         inner.autolog.entered_game(Instant::now());
     }
     let cfg = state.cfg();
@@ -524,27 +538,26 @@ pub fn tick(bot: &Client, state: &State, inner: &mut Inner, tick: u64) {
             state.hooks.send(alert);
         }
         left = Some(count);
+        // always reschedule in case another pop arrived before recount
+        inner.autolog.pop_at = inner.autolog.recount_at(tick);
     }
     if !ad.enabled || inner.autolog.pending.is_some() {
-        if left.is_some() {
-            inner.autolog.pop_at = inner.autolog.recount_at(tick);
-        }
         return;
     }
     let known = inner.autolog.health_known;
-    let mut reason = bot.health().ok().and_then(|hp| low_health(ad, hp, known));
-    reason = reason.or_else(|| {
+    let mut reason = if ad.health && known {
+        bot.health().ok().and_then(|hp| low_health(ad, hp, known))
+    } else {
+        None
+    };
+    if reason.is_none() && ad.thunder && inner.autolog.thundering {
         let dimension = bot.world_name().ok().map(|w| w.to_string());
-        thundering(ad, inner.autolog.thundering, dimension.as_deref())
-    });
+        reason = thundering(ad, true, dimension.as_deref());
+    }
     if reason.is_none()
         && let Some(count) = left
     {
         reason = few_totems(ad, count);
-        if reason.is_none() {
-            // a second pop's update may still be on its way
-            inner.autolog.pop_at = inner.autolog.recount_at(tick);
-        }
     }
     if let Some(reason) = reason {
         raise(bot, state, inner, reason);
@@ -735,7 +748,7 @@ mod tests {
         let t = Instant::now();
         let r = Reason::Thunder;
         let ad = on();
-        st.logged_in(t);
+        st.logged_in();
         st.entered_game(t);
         assert_eq!(
             st.plan(&ad, &r, t + Duration::from_secs(5)).unwrap().wait,
@@ -744,7 +757,7 @@ mod tests {
         st.pending = None;
         // two hours in the queue, then an autolog at once
         let queued = t + Duration::from_secs(100);
-        st.logged_in(queued);
+        st.logged_in();
         let in_game = queued + Duration::from_secs(7200);
         st.entered_game(in_game);
         st.entered_game(in_game + Duration::from_secs(1));
@@ -775,25 +788,25 @@ mod tests {
         let base = Duration::from_secs(300);
         let mut g = Governor::default();
         let t = Instant::now();
-        g.logged_in(t);
+        g.logged_in();
         g.entered_game(t);
         assert_eq!(g.wait(base, t + Duration::from_secs(10)), base);
-        g.logged_in(t + Duration::from_secs(400));
+        g.logged_in();
         g.entered_game(t + Duration::from_secs(400));
         assert_eq!(g.wait(base, t + Duration::from_secs(410)), base * 2);
-        g.logged_in(t + Duration::from_secs(900));
+        g.logged_in();
         g.entered_game(t + Duration::from_secs(900));
         assert_eq!(g.wait(base, t + Duration::from_secs(905)), base * 4);
         // capped
         for i in 0..20 {
-            g.logged_in(t + Duration::from_secs(1000 + i));
+            g.logged_in();
             g.entered_game(t + Duration::from_secs(1000 + i));
             let w = g.wait(base, t + Duration::from_secs(1001 + i));
             assert!(w <= WAIT_CAP);
         }
         // an hour online, clean
         let later = t + Duration::from_secs(10_000);
-        g.logged_in(later);
+        g.logged_in();
         g.entered_game(later);
         assert_eq!(g.wait(base, later + CLEAN_ONLINE), base);
         // a long set wait is never cut
@@ -811,7 +824,7 @@ mod tests {
         assert_eq!(p.wait, Some(Duration::from_secs(300)));
         assert_eq!(p.message, "thunder");
         assert!(st.plan(&ad, &r, now).is_none(), "already leaving");
-        st.logged_in(now);
+        st.logged_in();
         st.entered_game(now);
         let again = st.plan(&ad, &r, now + Duration::from_secs(1)).unwrap();
         assert_eq!(again.wait, Some(Duration::from_secs(600)), "no loop");
@@ -819,7 +832,7 @@ mod tests {
             reconnect: Reconnect::Never,
             ..on()
         };
-        st.logged_in(now);
+        st.logged_in();
         assert_eq!(st.plan(&never, &r, now).unwrap().wait, None);
     }
 

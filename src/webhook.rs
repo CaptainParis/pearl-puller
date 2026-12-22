@@ -100,11 +100,30 @@ impl Kind {
     ];
 
     /// The event's name in the config (`pull_done`).
-    pub fn name(self) -> String {
-        serde_json::to_value(self)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default()
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Connected => "connected",
+            Kind::Disconnected => "disconnected",
+            Kind::PullQueued => "pull_queued",
+            Kind::PullDone => "pull_done",
+            Kind::PullFailed => "pull_failed",
+            Kind::ChamberAdded => "chamber_added",
+            Kind::ChamberForgotten => "chamber_forgotten",
+            Kind::Attached => "attached",
+            Kind::Detached => "detached",
+            Kind::Spectator => "spectator",
+            Kind::PlayerEntered => "player_entered",
+            Kind::PlayerLeft => "player_left",
+            Kind::AutoDisconnect => "auto_disconnect",
+            Kind::Death => "death",
+            Kind::TotemPop => "totem_pop",
+            Kind::NoTotems => "no_totems",
+            Kind::NoFood => "no_food",
+            Kind::Stalk => "stalk",
+            Kind::QueueWarning => "queue_warning",
+            Kind::SessionLimit => "session_limit",
+            Kind::Test => "test",
+        }
     }
 
     /// The event a word names (`pull_done`, `pull-done`, any case).
@@ -157,7 +176,9 @@ pub struct Mention {
 const MAX_MENTIONS: usize = 5;
 
 fn snowflake(s: &str) -> bool {
-    (17..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    (17..=20).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok()
 }
 
 impl Mention {
@@ -180,9 +201,10 @@ impl Mention {
                 None => ('&', w),
             };
             if !snowflake(id) {
-                return Err(format!(
-                    "{w:?} is not a role id, <@user id> or <@&role id> (no @everyone or @here)"
-                ));
+                return Err(
+                    "mention must be a role id, <@user id> or <@&role id> (no @everyone or @here)"
+                        .to_owned(),
+                );
             }
             let list = if kind == '&' {
                 &mut out.roles
@@ -544,7 +566,7 @@ impl fmt::Display for Text<'_> {
 fn discord_content(s: &str, max: usize) -> String {
     const ELLIPSIS: char = '…';
     // room for the ellipsis, should it be needed
-    let limit = max - ELLIPSIS.len_utf16();
+    let limit = max.saturating_sub(ELLIPSIS.len_utf16());
     let mut out = String::with_capacity(s.len().min(max));
     let mut units = 0;
     // where the text is cut if it turns out too long, in bytes of `out`
@@ -623,24 +645,28 @@ impl Webhooks {
     }
 
     /// Queue a test event for webhook `index` alone (it ignores `events`).
-    /// False if there is no such webhook.
-    pub fn send_test(&self, index: usize, bot: String) -> bool {
+    pub fn send_test(&self, index: usize, bot: String) -> Result<(), SendTestError> {
         let hooks = self.hooks.read().clone();
-        let Some((_, tx)) = hooks.get(index) else {
-            return false;
+        let Some((cfg, tx)) = hooks.get(index) else {
+            return Err(SendTestError::NoSuchWebhook);
         };
+        let ping = cfg.pings(Kind::Test, &self.pings.read());
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        tx.try_send((Event::Test { bot }, time, false)).is_ok()
+        tx.try_send((Event::Test { bot }, time, ping))
+            .map_err(|_| SendTestError::QueueFull)
     }
 
     /// Queue `event` for every webhook that wants it. Never blocks.
     pub fn send(&self, event: Event) {
+        let hooks = self.hooks.read().clone();
+        if hooks.is_empty() {
+            return;
+        }
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let hooks = self.hooks.read().clone();
         let pings = self.pings.read().clone();
         for (i, (cfg, tx)) in hooks.iter().enumerate() {
             let ping = cfg.pings(event.kind(), &pings);
@@ -654,6 +680,12 @@ impl Webhooks {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendTestError {
+    NoSuchWebhook,
+    QueueFull,
+}
+
 /// Send one URL's events in order. Retries a 429 (after the wait it asks
 /// for, at most [`MAX_RETRY_WAIT`]), a 5xx or a network error, [`TRIES`]
 /// times in all; any other answer is final.
@@ -663,9 +695,10 @@ async fn deliver(
     client: reqwest::Client,
     mut rx: mpsc::Receiver<(Event, u64, bool)>,
 ) {
+    let parsed_mention = Mention::parse(&cfg.mention).ok();
     while let Some((event, time, ping)) = rx.recv().await {
-        let mention = ping.then(|| Mention::parse(&cfg.mention).ok()).flatten();
-        let body = event.body_for(cfg.format, time, cfg.coords, mention.as_ref());
+        let mention = ping.then_some(parsed_mention.as_ref()).flatten();
+        let body = event.body_for(cfg.format, time, cfg.coords, mention);
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         for attempt in 1..=TRIES {
             let wait = match client
@@ -1127,6 +1160,19 @@ mod tests {
         let mut h = hook("https://x.test/");
         h.events = vec![Kind::Death];
         assert!(!h.wants(Kind::Test));
-        assert!(!Webhooks::default().send_test(0, "Bot".into()));
+        assert_eq!(
+            Webhooks::default().send_test(0, "Bot".into()),
+            Err(SendTestError::NoSuchWebhook)
+        );
+    }
+
+    #[test]
+    fn mention_rejects_overflow_snowflake_and_never_echoes_input() {
+        let e = Mention::parse("https://discord.com/api/webhooks/1/topsecret").unwrap_err();
+        assert!(!e.contains("topsecret"), "{e}");
+        assert!(Mention::parse("99999999999999999999").is_err());
+        assert!(Mention::parse("18446744073709551615").is_ok());
+        assert!(Mention::parse("18446744073709551616").is_err());
+        assert_eq!(discord_content("hello", 0), "…");
     }
 }

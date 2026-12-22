@@ -100,28 +100,51 @@ impl Stalk {
 
     /// The stalked players among those who joined or left since the last
     /// look. The first look only remembers.
+    #[cfg(test)]
     pub fn step(&mut self, list: &[String], online: HashMap<Uuid, String>) -> Vec<Sighting> {
-        let Some(prev) = self.seen.replace(online) else {
+        self.step_iter(
+            list,
+            online.iter().map(|(&u, n)| (u, n.as_str())),
+            |u| online.contains_key(u),
+        )
+    }
+
+    /// Zero-allocation steady-state diff against the live tab list.
+    pub fn step_iter<'a>(
+        &mut self,
+        list: &[String],
+        online: impl Iterator<Item = (Uuid, &'a str)>,
+        is_online: impl Fn(&Uuid) -> bool,
+    ) -> Vec<Sighting> {
+        let Some(seen) = self.seen.as_mut() else {
+            self.seen = Some(online.map(|(u, n)| (u, n.to_owned())).collect());
             return Vec::new();
         };
-        let now = self.seen.as_ref().unwrap_or(&prev);
-        let mut out: Vec<Sighting> = Vec::new();
-        for (uuid, name) in now {
-            if !prev.contains_key(uuid) && listed(list, *uuid, name) {
-                out.push(Sighting {
-                    uuid: *uuid,
-                    name: name.clone(),
-                    joined: true,
-                });
+        let mut out = Vec::new();
+        seen.retain(|uuid, name| {
+            if is_online(uuid) {
+                true
+            } else {
+                if listed(list, *uuid, name) {
+                    out.push(Sighting {
+                        uuid: *uuid,
+                        name: name.clone(),
+                        joined: false,
+                    });
+                }
+                false
             }
-        }
-        for (uuid, name) in &prev {
-            if !now.contains_key(uuid) && listed(list, *uuid, name) {
-                out.push(Sighting {
-                    uuid: *uuid,
-                    name: name.clone(),
-                    joined: false,
-                });
+        });
+        for (uuid, name) in online {
+            if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(uuid) {
+                e.insert(name.to_owned());
+                if listed(list, uuid, name) {
+                    out.push(Sighting {
+                        uuid,
+                        name: name.to_owned(),
+                        joined: true,
+                    });
+                }
             }
         }
         out.sort_by(|a, b| (&a.name, a.joined).cmp(&(&b.name, b.joined)));
@@ -437,10 +460,13 @@ impl Scheduler {
                 }
                 When::Interval { every_s } => {
                     let every = Duration::from_secs(*every_s);
-                    let next = self.next.entry(t.clone()).or_insert(now + every);
-                    if now >= *next {
-                        *next = now + every;
-                        out.run.push(t.clone());
+                    if let Some(next) = self.next.get_mut(t) {
+                        if now >= *next {
+                            *next = now + every;
+                            out.run.push(t.clone());
+                        }
+                    } else {
+                        self.next.insert(t.clone(), now + every);
                     }
                 }
                 _ => {}

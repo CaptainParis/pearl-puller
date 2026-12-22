@@ -3,7 +3,7 @@
 //! the watch lists (`ignore`, `stalk`, `queuewarning`, `sessionlimit`,
 //! `tasks`). The parts that decide something are plain functions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use azalea::{
     entity::inventory::Inventory,
@@ -374,13 +374,15 @@ pub fn webhook(bot_name: &str, state: &State, inner: &mut crate::Guard<'_>, args
     };
     match cmd {
         HookCmd::List => webhook_lines(&state.cfg().webhooks),
-        HookCmd::Test(i) => {
-            if state.hooks.send_test(i, bot_name.to_owned()) {
-                say(format!("test event sent to webhook {}", i + 1))
-            } else {
+        HookCmd::Test(i) => match state.hooks.send_test(i, bot_name.to_owned()) {
+            Ok(()) => say(format!("test event sent to webhook {}", i + 1)),
+            Err(crate::webhook::SendTestError::NoSuchWebhook) => {
                 err(format!("no webhook {}", i + 1))
             }
-        }
+            Err(crate::webhook::SendTestError::QueueFull) => {
+                err(format!("webhook {}'s queue is full", i + 1))
+            }
+        },
         HookCmd::Reset => match settings::unset_raw(state, inner, settings::WEBHOOKS) {
             Ok(true) => say("webhooks are config.json's again"),
             Ok(false) => say("the webhooks aren't changed: they are config.json's"),
@@ -718,20 +720,6 @@ pub fn tablist(bot: &Client, page: usize) -> Vec<String> {
     )];
     lines.extend(page_lines);
     lines
-}
-
-/// The online players as UUID and name, the bot left out (for `stalk`),
-/// read in place: no skins are copied.
-pub fn tab_players(bot: &Client) -> HashMap<Uuid, String> {
-    let me = bot.uuid();
-    bot.component::<azalea::local_player::TabList>()
-        .map(|t| {
-            t.values()
-                .filter(|p| p.profile.uuid != me)
-                .map(|p| (p.profile.uuid, p.profile.name.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 // inventory

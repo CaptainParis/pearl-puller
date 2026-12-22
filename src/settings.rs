@@ -883,6 +883,9 @@ pub fn apply(state: &State, inner: &mut Inner, live: Config) {
     let old = state.cfg();
     let live = Arc::new(live);
     // a long wait set under the old values must not outlast them
+    if old.session_limit.minutes != live.session_limit.minutes {
+        inner.session_warned.clear();
+    }
     if old.anti_afk != live.anti_afk {
         inner.next_swing = None;
         inner.afk.reset();

@@ -689,3 +689,44 @@ fn an_attack_delay_waits_after_a_hit() {
     assert!(hits(0) >= 1);
     assert_eq!(hits(200), 1, "one hit, then the delay holds");
 }
+
+/// Two closer mobs behind a wall must not ping-pong forever and starve a clear mob.
+#[test]
+fn two_walled_mobs_do_not_starve_a_clear_mob() {
+    let mut game = game();
+    let kill = zombie_east(&mut game, 2.0);
+    let wall_b = make_basic_add_entity(EntityKind::Zombie, 8, Vec3::new(0.5, 64., 2.2));
+    let clear = make_basic_add_entity(EntityKind::Zombie, 9, Vec3::new(0.5, 64., -2.5));
+    game.sim.receive_packet(wall_b);
+    game.sim.receive_packet(clear);
+    game.set_block(BlockPos::new(1, 64, 0), BlockKind::Stone.into());
+    game.set_block(BlockPos::new(1, 65, 0), BlockKind::Stone.into());
+    game.set_block(BlockPos::new(0, 64, 1), BlockKind::Stone.into());
+    game.set_block(BlockPos::new(0, 65, 1), BlockKind::Stone.into());
+    game.ticks(12);
+    game.sent();
+    let mut attack = idle::Attack::default();
+    for tick in 100..160 {
+        let scan = tick % 4 == 0;
+        game.bot(|bot| {
+            idle::attack_nearest(bot, &kill, &mut attack, (tick, scan, false), None, &none())
+        });
+        game.ticks(1);
+    }
+    assert!(attacks(&game.sent()).contains(&9));
+}
+
+/// Once the server puts a totem into offhand, `settle_until` unlocks so a
+/// consecutive pop re-equips immediately instead of waiting 40 ticks.
+#[test]
+fn offhand_totem_confirmation_clears_settle_lockout() {
+    let mut game = game();
+    game.sim.with_component_mut::<Inventory>(|inv| {
+        *inv.inventory_menu.slot_mut(36).unwrap() = totem();
+        *inv.inventory_menu.slot_mut(45).unwrap() = totem();
+    });
+    let mut state = idle::Totem::default();
+    state.settle_until = 40;
+    game.bot(|bot| idle::equip_totem(bot, &mut state, 2, false));
+    assert_eq!(state.settle_until, 0);
+}

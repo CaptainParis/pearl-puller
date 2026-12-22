@@ -1174,7 +1174,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.reseed = true;
             inner.session_id += 1;
             inner.backoff.logged_in(now);
-            inner.autolog.logged_in(now);
+            inner.autolog.logged_in();
             inner.stalk.reset();
             inner.queue_watch = Default::default();
             inner.session_warned.clear();
@@ -1705,7 +1705,6 @@ fn admit(bot: &Client, state: &State, inner: &mut Inner, seen: &Seen, name: &str
 fn ignored(cfg: &Config, inner: &Inner, uuid: Uuid, name: &str) -> bool {
     let vr = &cfg.visual_range;
     !vr.enabled
-        || vr.listed(uuid, name)
         || visual::listed(&cfg.ignore, uuid, name)
         || visual::listed(&cfg.friends, uuid, name)
         || (vr.ignore_chamber_owners && inner.pulls(uuid))
@@ -1823,7 +1822,18 @@ fn watch_tick(bot: &Client, state: &State, inner: &mut crate::Guard<'_>) {
     if cfg.stalk.is_empty() {
         inner.stalk.reset();
     } else {
-        for s in inner.stalk.step(&cfg.stalk, ops::tab_players(bot)) {
+        let me = bot.uuid();
+        let sightings = match bot.component::<azalea::local_player::TabList>() {
+            Ok(tab) => inner.stalk.step_iter(
+                &cfg.stalk,
+                tab.values()
+                    .filter(|p| p.profile.uuid != me)
+                    .map(|p| (p.profile.uuid, p.profile.name.as_str())),
+                |u| *u != me && tab.contains_key(u),
+            ),
+            Err(_) => Vec::new(),
+        };
+        for s in sightings {
             let action = if s.joined { "joined" } else { "left" };
             println!("{} ({}) {action} the server", s.name, s.uuid);
             notify_pilot(state, &format!("§b[pp] §f{} §7{action} the server", s.name));
@@ -2250,9 +2260,16 @@ fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
     if here.distance_to(home.center()) > idle::WALK_RADIUS + 0.5 {
         return false;
     }
-    let Some(target) = idle::walk_target(home, BlockPos::from(here), rand::random(), |p| {
-        idle::standable_at(bot, p)
-    }) else {
+    let Ok(world) = bot.world() else {
+        return false;
+    };
+    let target = {
+        let world = world.read();
+        idle::walk_target(home, BlockPos::from(here), rand::random(), |p| {
+            idle::standable_in_world(&world, p)
+        })
+    };
+    let Some(target) = target else {
         return false;
     };
     inner.busy = true;

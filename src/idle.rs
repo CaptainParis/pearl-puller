@@ -239,6 +239,21 @@ pub const WALK_RADIUS: f64 = 2.0;
 /// starts) that is `standable` along the way: every column of the box from
 /// `from` to it, and from it to home, at home's height. So no step goes over
 /// an edge or a hole, or off the level of home.
+const WALK_OFFSETS: [(i32, i32); 12] = [
+    (-2, 0),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -2),
+    (0, -1),
+    (0, 1),
+    (0, 2),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (2, 0),
+];
+
 pub fn walk_target(
     home: BlockPos,
     from: BlockPos,
@@ -252,28 +267,18 @@ pub fn walk_target(
         (a.x.min(b.x)..=a.x.max(b.x))
             .all(|x| (a.z.min(b.z)..=a.z.max(b.z)).all(|z| standable(BlockPos::new(x, home.y, z))))
     };
-    let mut spots = Vec::new();
-    for dx in -2i32..=2 {
-        for dz in -2i32..=2 {
-            if (dx, dz) != (0, 0) && f64::from(dx * dx + dz * dz).sqrt() <= WALK_RADIUS {
-                spots.push((dx, dz));
-            }
-        }
-    }
-    let start = (roll % spots.len() as u64) as usize;
-    (0..spots.len())
-        .map(|i| spots[(start + i) % spots.len()])
-        .map(|(dx, dz)| BlockPos::new(home.x + dx, home.y, home.z + dz))
-        .find(|&t| floor(from, t) && floor(t, home))
+    let start = (roll % WALK_OFFSETS.len() as u64) as usize;
+    (0..WALK_OFFSETS.len())
+        .map(|i| WALK_OFFSETS[(start + i) % WALK_OFFSETS.len()])
+        .filter_map(|(dx, dz)| Some(BlockPos::new(home.x.checked_add(dx)?, home.y, home.z.checked_add(dz)?)))
+        .find(|&t| floor(from, t) && (from == home || floor(t, home)))
 }
 
 /// Whether the bot may stand at `at` (the block at its feet): a full block
 /// under it that doesn't hurt, with air at its feet and head. Nothing here
 /// walks over a chamber's trapdoor, water or lava.
-pub fn standable_at(bot: &Client, at: BlockPos) -> bool {
+pub fn standable_in_world(world: &azalea::world::World, at: BlockPos) -> bool {
     use azalea::{physics::collision::BlockWithShape, registry::builtin::BlockKind};
-    let Ok(world) = bot.world() else { return false };
-    let world = world.read();
     let block = |p: BlockPos| world.get_block_state(p);
     let floor = block(at.down(1));
     let hurts = |kind: BlockKind| {
@@ -594,17 +599,22 @@ const WEAPONS: [(ItemKind, WeaponType, WeaponMaterial); 12] = [
 /// The best weapon's inventory slot (hotbar preferred among equals).
 #[cfg(test)]
 pub fn best_weapon(slots: &(impl supplies::Slots + ?Sized)) -> Option<usize> {
-    best_weapon_of(slots, WeaponType::Any, WeaponMaterial::Any)
+    best_weapon_of(slots, WeaponType::Any, WeaponMaterial::Any, true)
 }
 
-/// [`best_weapon`] among the weapons of this type and material.
+/// [`best_weapon`] among the weapons of this type and material. When
+/// `include_main` is false, only the hotbar is searched (for moving bots).
 pub fn best_weapon_of(
     slots: &(impl supplies::Slots + ?Sized),
     kind: WeaponType,
     material: WeaponMaterial,
+    include_main: bool,
 ) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for slot in supplies::slots_hotbar_first() {
+        if !include_main && slot < HOTBAR_START {
+            break;
+        }
         let Some(item) = slots.at(slot) else { continue };
         let Some(rank) = WEAPONS.iter().position(|(w, t, m)| {
             *w == item.kind()
@@ -737,13 +747,14 @@ pub fn totem_wanted(health_below: u32, hp: f32) -> bool {
 }
 
 /// The armour pieces, best tier last: head, chest, legs, feet.
-const ARMOR: [[ItemKind; 5]; 4] = [
+const ARMOR: [[ItemKind; 6]; 4] = [
     [
         ItemKind::LeatherHelmet,
         ItemKind::GoldenHelmet,
         ItemKind::ChainmailHelmet,
         ItemKind::IronHelmet,
         ItemKind::DiamondHelmet,
+        ItemKind::NetheriteHelmet,
     ],
     [
         ItemKind::LeatherChestplate,
@@ -751,6 +762,7 @@ const ARMOR: [[ItemKind; 5]; 4] = [
         ItemKind::ChainmailChestplate,
         ItemKind::IronChestplate,
         ItemKind::DiamondChestplate,
+        ItemKind::NetheriteChestplate,
     ],
     [
         ItemKind::LeatherLeggings,
@@ -758,6 +770,7 @@ const ARMOR: [[ItemKind; 5]; 4] = [
         ItemKind::ChainmailLeggings,
         ItemKind::IronLeggings,
         ItemKind::DiamondLeggings,
+        ItemKind::NetheriteLeggings,
     ],
     [
         ItemKind::LeatherBoots,
@@ -765,13 +778,8 @@ const ARMOR: [[ItemKind; 5]; 4] = [
         ItemKind::ChainmailBoots,
         ItemKind::IronBoots,
         ItemKind::DiamondBoots,
+        ItemKind::NetheriteBoots,
     ],
-];
-const NETHERITE: [ItemKind; 4] = [
-    ItemKind::NetheriteHelmet,
-    ItemKind::NetheriteChestplate,
-    ItemKind::NetheriteLeggings,
-    ItemKind::NetheriteBoots,
 ];
 /// The first armour slot of the inventory menu (head); chest, legs and
 /// feet follow.
@@ -781,9 +789,6 @@ const ARMOR_HOTBAR: u8 = 8;
 
 /// An armour piece's tier (1 leather to 6 netherite) in slot `part`.
 fn armor_rank(part: usize, kind: ItemKind) -> Option<usize> {
-    if kind == NETHERITE[part] {
-        return Some(6);
-    }
     ARMOR[part].iter().position(|k| *k == kind).map(|i| i + 1)
 }
 
@@ -876,17 +881,17 @@ pub fn equip_armor(bot: &Client) -> bool {
 #[derive(Default)]
 pub struct Totem {
     /// Nothing before this tick (see [`TOTEM_SETTLE_TICKS`]).
-    settle_until: u64,
-    /// The hotbar slot chosen for the swap, and the tick it was chosen:
+    pub(crate) settle_until: u64,
+    /// The tick a hotbar slot was chosen for the swap:
     /// the swap follows [`act::AIM_TICKS`] later, when the server has the
     /// slot.
-    swapping: Option<(u8, u64)>,
+    swapping: Option<u64>,
 }
 
 impl Totem {
     #[cfg(test)]
     pub fn start_swap(&mut self) {
-        self.swapping = Some((0, 0));
+        self.swapping = Some(0);
     }
 
     /// Whether a hotbar slot was chosen for a swap that hasn't happened
@@ -902,11 +907,19 @@ impl Totem {
 /// says whether the bot may click in its inventory now.
 pub fn equip_totem(bot: &Client, totem: &mut Totem, tick: u64, may_click: bool) {
     if tick < totem.settle_until {
+        let confirmed = bot.component::<Inventory>().is_ok_and(|inv| {
+            inv.inventory_menu
+                .slot(OFFHAND)
+                .is_some_and(|s| s.kind() == ItemKind::TotemOfUndying && !s.is_empty())
+        });
+        if confirmed {
+            totem.settle_until = 0;
+        }
         return;
     }
     if totem
         .swapping
-        .is_some_and(|(_, since)| tick < since + act::AIM_TICKS as u64)
+        .is_some_and(|since| tick < since + act::AIM_TICKS as u64)
     {
         return;
     }
@@ -923,7 +936,7 @@ pub fn equip_totem(bot: &Client, totem: &mut Totem, tick: u64, may_click: bool) 
     match step {
         Ok(TotemStep::Select(slot)) if chosen.is_none() => {
             bot.set_selected_hotbar_slot(slot);
-            totem.swapping = Some((slot, tick));
+            totem.swapping = Some(tick);
         }
         Ok(TotemStep::SwapHands) => {
             act::player_action(bot, Action::SwapItemWithOffhand);
@@ -966,16 +979,18 @@ pub fn crosshair_on(eye: Vec3, view: Vec3, reach: f64, target: &Aabb) -> Option<
 /// Ticks a mob behind a block is left alone before the bot looks at it
 /// again (2 s).
 const BLOCKED_TICKS: u64 = 40;
+const MAX_BLOCKED: usize = 16;
+const MAX_REAIMS: u8 = 2;
 
 /// The mob auto-kill is going for.
 #[derive(Default)]
 pub struct Attack {
     /// The mob and the tick the bot aimed at it.
     aimed: Option<(Entity, u64)>,
-    /// A mob that was in reach but behind a block, and until when it is
-    /// left alone: the bot would else turn to it again and again, and
-    /// never get to eat or restock.
-    blocked: Option<(Entity, u64)>,
+    /// Failed re-aims in a row on the current target.
+    reaims: u8,
+    /// Mobs behind a block or un-aimable, and until when they are skipped.
+    blocked: Vec<(Entity, u64)>,
     /// When the bot last hit.
     last_hit: Option<std::time::Instant>,
     /// No hit before this (`auto_kill.attack_delay_ticks`).
@@ -987,6 +1002,38 @@ impl Attack {
     /// bot's head alone meanwhile).
     pub fn aiming(&self) -> bool {
         self.aimed.is_some()
+    }
+
+    fn block(&mut self, target: Entity, tick: u64) {
+        self.blocked.retain(|&(_, until)| tick < until);
+        if self.blocked.len() >= MAX_BLOCKED {
+            self.blocked.remove(0);
+        }
+        self.blocked.push((target, tick + BLOCKED_TICKS));
+    }
+}
+
+/// A point inside `target` whose ray from `eye` lands within `reach`: prefers
+/// the center, falling back to the nearest point nudged slightly inward.
+pub fn aim_point(eye: Vec3, target: &Aabb, reach: f64) -> Vec3 {
+    let center = target.get_center();
+    let dir = center - eye;
+    let len = dir.length();
+    if len == 0.0 || crosshair_on(eye, dir / len, reach, target).is_some() {
+        return center;
+    }
+    let nearest = Vec3::new(
+        eye.x.clamp(target.min.x, target.max.x),
+        eye.y.clamp(target.min.y, target.max.y),
+        eye.z.clamp(target.min.z, target.max.z),
+    );
+    let nudged = nearest + (center - nearest) * 0.05;
+    let n_dir = nudged - eye;
+    let n_len = n_dir.length();
+    if n_len > 0.0 && crosshair_on(eye, n_dir / n_len, reach, target).is_some() {
+        nudged
+    } else {
+        nearest
     }
 }
 
@@ -1008,13 +1055,24 @@ fn charged(bot: &Client, kill: &AutoKill, attack: &Attack, tps: Option<f64>) -> 
         .component::<azalea::entity::Attributes>()
         .map(|a| azalea::attack::get_attack_strength_delay(&a))
         .unwrap_or(0.0);
-    last.elapsed().as_secs_f64() >= server_cooldown_s(delay, tps)
+    last.elapsed().as_secs_f64()
+        >= server_cooldown_s(delay, tps) + f64::from(kill.attack_delay_ticks) * 0.05
 }
 
 /// Seconds the server needs for a cooldown of `delay` ticks at `tps`,
 /// with a tick to spare (the estimate lags a change in TPS).
 pub fn server_cooldown_s(delay: f32, tps: f64) -> f64 {
-    (f64::from(delay) + 1.0) / tps.clamp(1.0, 20.0)
+    let delay = if delay.is_nan() {
+        0.0
+    } else {
+        f64::from(delay).clamp(0.0, 1200.0)
+    };
+    let tps = if tps.is_nan() {
+        20.0
+    } else {
+        tps.clamp(1.0, 20.0)
+    };
+    (delay + 1.0) / tps
 }
 
 /// The mob's box, if it is still there and alive.
@@ -1045,7 +1103,7 @@ fn clear_line(bot: &Client, eye: Vec3, point: Vec3) -> bool {
 /// what it holds).
 fn hold_weapon(bot: &Client, kill: &AutoKill, may_click: bool) {
     let Some(slot) = supplies::find_to_click(bot, |m| {
-        best_weapon_of(m, kill.weapon_type, kill.weapon_material)
+        best_weapon_of(m, kill.weapon_type, kill.weapon_material, may_click)
     }) else {
         return;
     };
@@ -1108,12 +1166,15 @@ fn is_target(
     row: Row<'_>,
     kill: &AutoKill,
     eye: Vec3,
-    blocked: Option<(Entity, u64)>,
+    blocked: &[(Entity, u64)],
     tick: u64,
     may_hit: MayHit,
 ) -> bool {
     let (entity, p, dimensions, kind, monster, name, uuid, creepy, wolf, bee, profile) = row;
-    if blocked.is_some_and(|(mob, until)| mob == entity && tick < until) {
+    if blocked
+        .iter()
+        .any(|&(mob, until)| mob == entity && tick < until)
+    {
         return false;
     }
     let in_reach = || distance_to_box(eye, &dimensions.make_bounding_box(**p)) <= kill.reach();
@@ -1143,7 +1204,7 @@ fn nearest_target(
     bot: &Client,
     kill: &AutoKill,
     eye: Vec3,
-    blocked: Option<(Entity, u64)>,
+    blocked: &[(Entity, u64)],
     tick: u64,
     may_hit: MayHit,
 ) -> Option<Entity> {
@@ -1197,20 +1258,21 @@ pub fn attack_nearest(
         return false;
     };
     let aim = |attack: &mut Attack, target: Entity, on: &Aabb| {
-        bot.look_at(on.get_center());
+        bot.look_at(aim_point(eye, on, kill.reach()));
         attack.aimed = Some((target, tick));
     };
     let Some((target, aimed_at)) = attack.aimed else {
         if !scan || !charged(bot, kill, attack, tps) {
             return false;
         }
-        let target = nearest_target(bot, kill, eye, attack.blocked, tick, may_hit);
+        let target = nearest_target(bot, kill, eye, &attack.blocked, tick, may_hit);
         let Some((target, on)) = target.and_then(|t| Some((t, target_box(bot, t)?))) else {
             return false;
         };
         if kill.weapon_switch {
             hold_weapon(bot, kill, may_click);
         }
+        attack.reaims = 0;
         aim(attack, target, &on);
         return true;
     };
@@ -1245,15 +1307,26 @@ pub fn attack_nearest(
                 now + hold_after_hit(cooldown, kill.attack_delay_ticks)
             });
             attack.aimed = None;
+            attack.reaims = 0;
         }
         // behind a block: leave it for a while
         Some(_) => {
             attack.aimed = None;
-            attack.blocked = Some((target, tick + BLOCKED_TICKS));
+            attack.reaims = 0;
+            attack.block(target, tick);
             return false;
         }
-        // it moved: aim again, hit on a later tick
-        None => aim(attack, target, &on),
+        // it moved (or corner-only reach): aim again, give up after MAX_REAIMS
+        None if attack.reaims >= MAX_REAIMS => {
+            attack.aimed = None;
+            attack.reaims = 0;
+            attack.block(target, tick);
+            return false;
+        }
+        None => {
+            attack.reaims += 1;
+            aim(attack, target, &on);
+        }
     }
     true
 }
@@ -1471,16 +1544,21 @@ mod tests {
             (12, ItemKind::IronSword),
             (37, ItemKind::DiamondSword),
         ]);
-        let pick = |t, m| best_weapon_of(&slots[..], t, m);
+        let pick = |t, m| best_weapon_of(&slots[..], t, m, true);
         assert_eq!(pick(WeaponType::Any, WeaponMaterial::Any), Some(10));
         assert_eq!(pick(WeaponType::Axe, WeaponMaterial::Any), Some(11));
         assert_eq!(pick(WeaponType::Sword, WeaponMaterial::Diamond), Some(37));
         assert_eq!(pick(WeaponType::Any, WeaponMaterial::Diamond), Some(37));
         assert_eq!(pick(WeaponType::Axe, WeaponMaterial::Netherite), None);
         assert_eq!(pick(WeaponType::Sword, WeaponMaterial::Netherite), Some(10));
+        assert_eq!(
+            best_weapon_of(&slots[..], WeaponType::Any, WeaponMaterial::Any, false),
+            Some(37),
+            "hotbar only when moving"
+        );
         let iron = slots_with(&[(12, ItemKind::IronSword)]);
         assert_eq!(
-            best_weapon_of(&iron[..], WeaponType::Any, WeaponMaterial::Diamond),
+            best_weapon_of(&iron[..], WeaponType::Any, WeaponMaterial::Diamond, true),
             None,
             "iron isn't diamond"
         );
@@ -1782,5 +1860,31 @@ mod tests {
         }
         assert!(!clock.release(t + SNEAK_TICKS - 1, false));
         assert!(clock.release(t + SNEAK_TICKS, false));
+    }
+
+    #[test]
+    fn server_cooldown_sanitizes_nan_and_inf() {
+        assert!(server_cooldown_s(f32::NAN, 20.0).is_finite());
+        assert!(server_cooldown_s(f32::INFINITY, 20.0).is_finite());
+        assert!(server_cooldown_s(12.5, f64::NAN).is_finite());
+    }
+
+    #[test]
+    fn aim_point_hits_box_even_when_center_is_out_of_reach() {
+        let eye = Vec3::new(0.0, 65.62, 0.0);
+        let box_ = Aabb {
+            min: Vec3::new(2.65, 63.0, -0.3),
+            max: Vec3::new(3.25, 64.95, 0.3),
+        };
+        assert!(distance_to_box(eye, &box_) <= 3.0);
+        let pt = aim_point(eye, &box_, 3.0);
+        let dir = pt - eye;
+        assert!(crosshair_on(eye, dir / dir.length(), 3.0, &box_).is_some());
+    }
+
+    #[test]
+    fn walk_target_handles_extreme_home_without_overflow() {
+        let home = BlockPos::new(i32::MAX, 64, i32::MIN);
+        assert!(walk_target(home, home, 0, |_| true).is_some());
     }
 }

@@ -55,9 +55,7 @@ pub fn valid_entry(s: &str) -> bool {
 
 impl VisualRange {
     pub fn check(&self, max_seconds: u64) -> Result<(), String> {
-        if self.ignore.iter().any(|e| !valid_entry(e)) {
-            return Err("visual_range.ignore: an entry is not a player name or UUID".to_owned());
-        }
+        crate::watch::check_names("visual_range.ignore", &self.ignore)?;
         if self.cooldown_s > max_seconds {
             return Err(format!(
                 "visual_range.cooldown_s must be at most {max_seconds} (a day)"
@@ -67,6 +65,7 @@ impl VisualRange {
     }
 
     /// Whether `ignore` lists this player by UUID or name.
+    #[cfg(test)]
     pub fn listed(&self, uuid: Uuid, name: &str) -> bool {
         listed(&self.ignore, uuid, name)
     }
@@ -75,8 +74,11 @@ impl VisualRange {
 /// Whether two list entries are the same: UUIDs in any format by value,
 /// names without regard to case.
 pub fn same_entry(a: &str, b: &str) -> bool {
-    match (a.parse::<Uuid>(), b.parse::<Uuid>()) {
-        (Ok(a), Ok(b)) => a == b,
+    match (
+        (a.len() >= 32).then(|| a.parse::<Uuid>().ok()).flatten(),
+        (b.len() >= 32).then(|| b.parse::<Uuid>().ok()).flatten(),
+    ) {
+        (Some(a), Some(b)) => a == b,
         _ => a.eq_ignore_ascii_case(b),
     }
 }
@@ -84,8 +86,13 @@ pub fn same_entry(a: &str, b: &str) -> bool {
 /// Whether `list` (names or UUIDs) has this player.
 pub fn listed(list: &[String], uuid: Uuid, name: &str) -> bool {
     list.iter().any(|e| {
-        e.parse::<Uuid>()
-            .map_or_else(|_| e.eq_ignore_ascii_case(name), |u| u == uuid)
+        if e.len() >= 32
+            && let Ok(u) = e.parse::<Uuid>()
+        {
+            u == uuid
+        } else {
+            e.eq_ignore_ascii_case(name)
+        }
     })
 }
 
@@ -153,11 +160,18 @@ impl Range {
         self.stamps.insert(uuid, now);
     }
 
-    /// `uuid` is a puller: no stranger for as long as they stay in range.
-    pub fn mark_puller(&mut self, uuid: Uuid) {
-        if let Some(p) = self.present.get_mut(&uuid) {
-            p.puller = true;
+    /// Mark present players matching `f` as pullers in place (no allocation).
+    pub fn mark_pullers(&mut self, mut f: impl FnMut(Uuid) -> bool) {
+        for (&uuid, p) in &mut self.present {
+            if !p.puller && f(uuid) {
+                p.puller = true;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn mark_puller(&mut self, uuid: Uuid) {
+        self.mark_pullers(|u| u == uuid);
     }
 
     pub fn is_puller(&self, uuid: Uuid) -> bool {
@@ -474,5 +488,10 @@ mod tests {
             ..cfg()
         };
         assert!(c.check(100).is_err());
+        let too_many = VisualRange {
+            ignore: (0..257).map(|i| format!("p{i}")).collect(),
+            ..cfg()
+        };
+        assert!(too_many.check(100).is_err());
     }
 }

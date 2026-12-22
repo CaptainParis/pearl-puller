@@ -201,10 +201,11 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
     it is turned on) and only while idle: `rotate` (a random look, `rotate_ticks`), `walk`
     (a step of one or two blocks from home and back, `walk_ticks`), `jump` (`jump_ticks`;
     `only_in_liquid` jumps only in water or lava), `sneak` (half a second, `sneak_ticks`).
-    `safe_walk` (on) walks only where every block between home and the spot is a full block
-    with two blocks of air above it (never off an edge, onto a trapdoor, water or lava), and
-    only if the bot stands within 2.5 blocks of home. A walk never starts during a pull or an
-    attach and stops if one comes in. Shortcut: `/pp afk` (`antiafk`).
+    `safe_walk` (on) is kept for compatibility (walks always stay on solid floor at home's
+    level: every block between home and the spot is a full block with two blocks of air above it,
+    never off an edge, onto a trapdoor, water or lava), and only if the bot stands within 2.5
+    blocks of home. A walk never starts during a pull or an attach and stops if one comes in.
+    Shortcut: `/pp afk` (`antiafk`).
   - `auto_look`: looks at the nearest player within `range` blocks (0 or more).
   - `auto_kill` (off by default): attacks the nearest mob within `range` blocks of its eyes,
     measured to the nearest point of the mob (at most 6; vanilla reach is 3, and more than
@@ -406,14 +407,14 @@ one. A change is accepted only if the merged config passes the checks of this fi
 
 - Applied at once: everything except the next two lists.
 - Next login: `view_distance`.
-- Only in this file: `server`, `auth`, `auth_cache`, `api.*`, `attach.*` except
-  `chambers_file`; `home`, `attach.allow` and
-  `attach.spectator_allow` are set with `/pp home`, `/pp whitelist` and
+- Only in this file: `server`, `auth`, `auth_cache`, `api.*`, `attach.*` (except
+  `commands`, `chat_prefix`, `allow`, `spectator_allow`) and `chambers_file`; `home`,
+  `attach.allow` and `attach.spectator_allow` are set with `/pp home`, `/pp whitelist` and
   `/pp spectator whitelist`.
 - Only an owner: `action_limiter.*`, `chat_history.*`, `coord_obf.*`, `spectators.enabled`,
   `attach.commands` and `attach.chat_prefix`.
-- Never shown or set: `account`, `api.users`, `api.admin_password`, `api.peer_password` and
-  `webhooks` (shown as set or unset).
+- Never shown or set: `account`, `api.users`, `api.admin_password`, `api.peer_password`,
+  `webhooks` and `tasks` (shown as set or unset).
 
 Errors name the config file. `pearl_puller config.json --check` checks the config and the
 chambers file and exits. Old keys `public_chat`, `saved_message` and `chat.reply_public`
