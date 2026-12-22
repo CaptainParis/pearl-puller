@@ -55,7 +55,7 @@ impl Default for Spectators {
     fn default() -> Self {
         Self {
             enabled: true,
-            follow: true,
+            follow: false,
         }
     }
 }
@@ -1479,12 +1479,11 @@ mod tests {
     #[test]
     fn playercam_toggles_and_is_kept() {
         let (state, mut inner, dir) = setup("playercam", json!({}));
-        assert!(state.cfg().spectators.follow);
-        assert!(said(playercam(&state, &mut inner, None)).contains("fly free"));
         assert!(!state.cfg().spectators.follow);
-        assert!(!handle(&state).spectator_follow());
         assert!(said(playercam(&state, &mut inner, None)).contains("follow"));
         assert!(handle(&state).spectator_follow());
+        assert!(said(playercam(&state, &mut inner, None)).contains("fly free"));
+        assert!(!handle(&state).spectator_follow());
         assert!(said(playercam(&state, &mut inner, Some(false))).contains("fly free"));
         assert!(said(playercam(&state, &mut inner, Some(false))).contains("fly free"));
         assert!(!state.cfg().spectators.follow);

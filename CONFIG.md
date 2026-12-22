@@ -44,7 +44,7 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   "queue_warning": [],
   "session_limit": { "minutes": 0, "warnings_min": [10, 5, 1] },
   "tasks": [],
-  "spectators": { "enabled": true, "follow": true },
+  "spectators": { "enabled": true, "follow": false },
   "action_limiter": { "enabled": false, "movement": true, "distance": null, "home": null, "min_y": null, "inventory": true, "breaking": true, "interact": true, "ender_chest": true, "use_item": true, "book_signing": true, "chat": true, "server_commands": true, "respawn": true, "items": [] },
   "chat_history": { "enabled": false, "seconds": 300, "max": 100, "spectators": true },
   "coord_obf": { "mode": "off", "offset_x": 0, "offset_z": 0, "owners": false },
@@ -375,7 +375,7 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   applies at once, also when this file changes. `attach.max_spectators` (default 4, 1 to 16)
   applies after a restart.
 - `spectators`: `enabled` (on) lets clients watch the bot and a pilot `/pp swap`; off, nobody
-  can and those watching are disconnected. `follow` (on) locks a spectator's camera to the
+  can and those watching are disconnected. `follow` (off) locks a spectator's camera to the
   bot, off lets them fly (`/pp playercam`). Only an owner changes `enabled`.
 - `action_limiter`: what a pilot who isn't an owner may do while `enabled` (off). Owners are
   never limited. `movement` off stops all movement; `distance` is the most blocks from `home`
