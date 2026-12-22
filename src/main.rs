@@ -1186,6 +1186,11 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::Spawn => try_icon(&bot, &state, &mut state.inner.lock()),
         Event::Disconnect(reason) => {
+            // a failed sign-in is read by an ECS system that may run after
+            // this event was sent: give it a moment
+            if !state.auth.pending() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             state.server.lock().reset();
             {
                 let mut inner = state.inner.lock();

@@ -131,6 +131,11 @@ impl AuthWatch {
         Some((wait, rejoin_text(cause, wait)))
     }
 
+    /// A failed login is waiting for its disconnect.
+    pub fn pending(&self) -> bool {
+        self.0.lock().failed.is_some()
+    }
+
     /// A login worked: the waits start over.
     pub fn logged_in(&self) {
         *self.0.lock() = Watch::default();
