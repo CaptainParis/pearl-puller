@@ -117,6 +117,7 @@ says why) and the old config stays. Settings changed in game (`/pp set`) still w
   host keeps getting "too many sign-ins from this address", run `--login` on another
   computer with the same `account` and copy its `auth_cache` file to the host: the bot uses
   the cached token without signing in for about a day.
+- `log_coords` (off): print block coordinates in the log; off leaves them out.
 - `home`: where the bot waits and walks back to after a pull. Without it, home is where the
   bot stands when it first goes out to pull, once it stands near one of its chambers. It is
   not the spawn point: on a server with a queue, like 2b2t, that is the queue. A `home`
@@ -486,6 +487,7 @@ with a warning at startup.
   | `labelled` | newest chamber named {label} | `{label}` |
   | `no_chamber` | you own no pearl here | |
   | `other_world` | your pearls are in another world | |
+  | `away` | I'm away from the chambers, try again soon (the bot is over 300 blocks from the chamber) | |
   | `bad_label` | a name is 1 to 32 letters, digits, - or _ | |
   | `forgot` | forgot chamber {label} | `{label}` |
   | `pearl_gone` | your pearl ({label}) is gone, throw a new one (whispered when a chamber's pearl goes without a pull, and again 5 min later if no new pearl is saved there; `""` turns it off) | `{label}` |

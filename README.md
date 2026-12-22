@@ -264,8 +264,9 @@ The HTTP API has no settings route, so an admin login has nothing to change ther
 
 What these commands change is kept in `station.json` next to `chambers.json` (`settings`
 holds the changed settings, shaped like config.json) and wins over the config, across
-restarts. Delete the file to go back to the config; a broken one, or settings that no longer
-make a valid config, stop the bot at startup rather than quietly undoing the changes.
+restarts. Delete the file to go back to the config; a broken one, or a setting that doesn't
+exist, stops the bot at startup rather than quietly undoing the changes. A value that no
+longer makes a valid config is dropped (the file is kept as `station.json.bad-<time>`).
 Older station.json files with `base_name` and `killaura*` fields still load.
 
 The overlay is on when you attach and only your client sees it. Every chamber of the
