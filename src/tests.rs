@@ -1829,3 +1829,76 @@ fn coordinates_are_left_out_of_the_log_unless_asked() {
     live.set(Arc::new(Config::default()));
     assert_eq!(at(BlockPos::new(1, 2, 3)), "");
 }
+
+#[test]
+fn sign_in_failures_are_told_apart() {
+    use crate::renew::{Cause, classify};
+    assert_eq!(classify("whatever", true), Some(Cause::RateLimited));
+    assert_eq!(
+        classify("Couldn't refresh access token: Minecraft answered HTTP 429: x", false),
+        Some(Cause::RateLimited)
+    );
+    assert_eq!(
+        classify(
+            "Couldn't refresh access token: A new interactive sign-in is needed, and that is turned off",
+            false
+        ),
+        Some(Cause::Permanent)
+    );
+    assert_eq!(
+        classify("Couldn't refresh access token: Microsoft answered HTTP 400 (invalid_grant): x", false),
+        Some(Cause::Permanent)
+    );
+    assert_eq!(
+        classify("Couldn't refresh access token: Http error: timeout", false),
+        Some(Cause::Transient)
+    );
+    // not about the sign-in: the usual reconnect wait
+    assert_eq!(classify("Authenticating took longer than 30s", false), None);
+}
+
+#[test]
+fn sign_in_waits_double_to_an_hour() {
+    use crate::renew::{Cause, WAIT, WAIT_MAX, next_wait};
+    let mut w = None;
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        let n = next_wait(Cause::RateLimited, w);
+        waits.push(n.as_secs() / 60);
+        w = Some(n);
+    }
+    assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+    assert_eq!(next_wait(Cause::Transient, None), WAIT);
+    assert_eq!(next_wait(Cause::Permanent, None), WAIT_MAX);
+    assert_eq!(next_wait(Cause::Permanent, Some(WAIT)), WAIT_MAX);
+}
+
+#[test]
+fn sign_in_rejoin_waits_and_resets() {
+    use crate::renew::{AuthWatch, rejoin_text, Cause};
+    let w = AuthWatch::default();
+    // a disconnect that wasn't about the sign-in
+    assert!(w.rejoin().is_none());
+    let mins = |w: &AuthWatch| w.rejoin().map(|(d, _)| d.as_secs() / 60);
+    for want in [5, 10, 20] {
+        w.failed(Cause::RateLimited);
+        assert_eq!(mins(&w), Some(want));
+    }
+    // used once: the next plain disconnect isn't a sign-in one
+    assert_eq!(mins(&w), None);
+    w.logged_in();
+    w.failed(Cause::RateLimited);
+    assert_eq!(mins(&w), Some(5));
+    assert!(rejoin_text(Cause::RateLimited, Duration::from_secs(300)).contains("--login"));
+}
+
+#[test]
+fn token_is_renewed_three_hours_before_it_expires() {
+    use crate::renew::{CHECK_EVERY, first_check, renew_due};
+    let now = 1_000_000;
+    assert!(renew_due(now - 1, now));
+    assert!(renew_due(now + 3 * 3600, now));
+    assert!(!renew_due(now + 3 * 3600 + 1, now));
+    assert!(first_check("a@b.c") < CHECK_EVERY);
+    assert_ne!(first_check("a@b.c"), first_check("d@e.f"));
+}

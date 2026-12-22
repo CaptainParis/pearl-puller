@@ -34,6 +34,7 @@ mod supplies;
 mod tests;
 mod visual;
 mod watch;
+mod renew;
 mod webhook;
 
 use std::{
@@ -669,6 +670,8 @@ struct State {
     /// Held while a change of the station is written to disk with `inner`
     /// let go (see [`admin::commit`]): one change at a time, in order.
     station_tx: Arc<Mutex<()>>,
+    /// Logins that failed on the sign-in (see [`renew`]).
+    auth: renew::AuthWatch,
 }
 
 /// The bot's state, locked: functions that save a change to the station
@@ -1012,6 +1015,7 @@ async fn main() -> AppExit {
     players.set_enabled(cfg.tracks_players());
     let events = tap.events();
     events.set(cfg.watches_pops());
+    let auth_watch = renew::AuthWatch::default();
     let hooks = Webhooks::start(&cfg.webhooks);
     hooks.set_pings(&cfg.notify.events);
     let state = State {
@@ -1030,6 +1034,7 @@ async fn main() -> AppExit {
         packets: Arc::new(Mutex::new(Some(packets))),
         whitelist,
         station_tx: Arc::default(),
+        auth: auth_watch.clone(),
     };
     if let Some(handle) = &state.attach {
         handle.set_command_prefix(Some(pilot::PREFIX.to_owned()));
@@ -1058,7 +1063,7 @@ async fn main() -> AppExit {
         )
         .set_handler(handle)
         .set_state(state)
-        .add_plugins((tap, packets::PickOnTicks));
+        .add_plugins((tap, packets::PickOnTicks, renew::AuthWatchPlugin(auth_watch)));
     if let Some(attach) = attach {
         builder = builder.add_plugins(attach);
     }
@@ -1149,6 +1154,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             start_watchdog(&bot, &state);
             start_api(&bot, &state);
             start_shutdown(&bot, &state);
+            renew::start(&bot, &state);
             if let Some(path) = CONFIG_PATH.get() {
                 reload::start(state.clone(), path.into());
             }
@@ -1156,6 +1162,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         Event::Login => {
             state.clock.touch();
+            state.auth.logged_in();
             apply_view_distance(&bot, state.cfg().view_distance);
             let name = bot.username();
             let now = std::time::Instant::now();
@@ -1185,11 +1192,18 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.session_id += 1;
                 let plan = inner.autolog.pending.take();
                 let name = inner.username.clone().unwrap_or_else(|| bot.username());
+                // a login that failed on the sign-in waits like a sign-in
+                let sign_in = if plan.is_none() {
+                    state.auth.rejoin()
+                } else {
+                    None
+                };
                 state.hooks.send(Hook::Disconnected {
                     bot: name,
-                    reason: match &plan {
-                        Some(p) => Some(format!("auto disconnect: {}", p.message)),
-                        None => reason.map(|r| r.to_string()),
+                    reason: match (&plan, &sign_in) {
+                        (Some(p), _) => Some(format!("auto disconnect: {}", p.message)),
+                        (None, Some((_, text))) => Some(text.clone()),
+                        (None, None) => reason.map(|r| r.to_string()),
                     },
                 });
                 inner.tracker.clear();
@@ -1212,6 +1226,13 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                     Some(p) => {
                         inner.backoff.reset();
                         p.wait
+                    }
+                    None if sign_in.is_some() => {
+                        inner.backoff.reset();
+                        sign_in.as_ref().map(|(wait, text)| {
+                            eprintln!("{text}");
+                            *wait
+                        })
                     }
                     None => {
                         let re = &state.cfg().auto_reconnect;
