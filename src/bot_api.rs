@@ -466,9 +466,6 @@ impl api::Backend for BotApi {
     }
 
     fn send_chat(&self, text: &str) -> Result<(), &'static str> {
-        if !self.bot.logged_in() {
-            return Err("the bot isn't online");
-        }
         let prefix = self
             .state
             .cfg()
@@ -497,6 +494,9 @@ impl api::Backend for BotApi {
                 }
             }
             return Ok(());
+        }
+        if !self.bot.logged_in() {
+            return Err("the bot isn't online");
         }
         println!("console: {text}");
         let attached = attach_active(&self.bot, &self.state);
