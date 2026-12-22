@@ -469,6 +469,33 @@ impl api::Backend for BotApi {
         if !self.bot.logged_in() {
             return Err("the bot isn't online");
         }
+        let prefix = self
+            .state
+            .cfg()
+            .attach
+            .as_ref()
+            .map_or_else(|| "!".to_owned(), |a| a.chat_prefix.clone());
+        if let Some(command) = console_command(text, &prefix) {
+            // the console is the operator: answer as an owner, into the log
+            println!("console command: {command}");
+            let who = crate::pilot::Who {
+                uuid: None,
+                owner: true,
+                spectator: false,
+            };
+            let mut inner = self.state.inner.lock();
+            let lines = crate::pilot::run(&self.bot, &self.state, &mut inner, command, who);
+            let now = crate::unix_now();
+            for line in lines {
+                inner.chat_seq += 1;
+                let seq = inner.chat_seq;
+                inner.chat_log.push_back((seq, now, strip_codes(&line)));
+                if inner.chat_log.len() > crate::CHAT_LOG_LINES {
+                    inner.chat_log.pop_front();
+                }
+            }
+            return Ok(());
+        }
         println!("console: {text}");
         let attached = attach_active(&self.bot, &self.state);
         let mut inner = self.state.inner.lock();
@@ -488,4 +515,61 @@ impl api::Backend for BotApi {
 /// request is refused then (409), so the first one keeps its answer.
 fn waiting(inner: &Inner, player: Uuid) -> bool {
     inner.waiters.get(&player).is_some_and(|w| !w.is_closed())
+}
+
+/// The bot command in a console line: `/pp status` or `!status` (the
+/// attach chat prefix). Anything else is chat for the server.
+fn console_command<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower == "/pp" {
+        return Some("help");
+    }
+    if lower.starts_with("/pp ") {
+        return Some(text[4..].trim());
+    }
+    if !prefix.is_empty() {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let rest = rest.trim();
+            return Some(if rest.is_empty() { "help" } else { rest });
+        }
+    }
+    None
+}
+
+/// A chat line without its color codes.
+fn strip_codes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{a7}' {
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::{console_command, strip_codes};
+
+    #[test]
+    fn console_lines_that_are_bot_commands() {
+        assert_eq!(console_command("/pp status", "!"), Some("status"));
+        assert_eq!(console_command("/PP name hogwarts", "!"), Some("name hogwarts"));
+        assert_eq!(console_command("/pp", "!"), Some("help"));
+        assert_eq!(console_command("!name hogwarts", "!"), Some("name hogwarts"));
+        assert_eq!(console_command("!", "!"), Some("help"));
+        assert_eq!(console_command("hello", "!"), None);
+        assert_eq!(console_command("/msg bob hi", "!"), None);
+        assert_eq!(console_command("/ppx", "!"), None);
+        assert_eq!(console_command("!status", ""), None);
+    }
+
+    #[test]
+    fn codes_are_stripped() {
+        assert_eq!(strip_codes("\u{a7}b[pp] \u{a7}cno"), "[pp] no");
+    }
 }

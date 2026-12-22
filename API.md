@@ -94,7 +94,9 @@ curl -u admin:password -X POST http://127.0.0.1:8095/disconnect   # save the cha
 curl -u admin:password --data-binary 'hogwarts' http://127.0.0.1:8095/base_name   # set the base name ("off" clears it): {"result":"set","base_name":...}; 400 bad_base_name, 500 save_failed
 ```
 
-A line sent through `/chat` goes out like the bot's own: at once if the bot said nothing in
+A line that starts with `/pp ` or the attach chat prefix (`!`) is a bot command, not chat: the
+bot runs it as an owner and puts its answer in the chat log, so the panel console can say
+`!name hogwarts` or `/pp status`. Any other line sent through `/chat` goes out like the bot's own: at once if the bot said nothing in
 the last second, else in its turn. Chat is only kept for `GET /chat` while the admin login
 is set up.
 
