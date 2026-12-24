@@ -117,6 +117,7 @@ Commands are answered by the bot in your chat and never reach the server: `/pp <
 `!<command>` typed in chat, and `/<command>` for the names in `attach.commands` (a short
 default list; names a server has, like `/home` or `/tp`, are left out so they still reach it).
 A typo like `/ppp` does go to the server. An unknown command names the closest one.
+See [CHEATSHEET.md](CHEATSHEET.md) for a full reference of every command, alias, subcommand, and setting.
 
 | command | |
 |---|---|
