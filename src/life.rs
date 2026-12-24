@@ -72,13 +72,13 @@ impl Backoff {
 /// are set, because this runs on the disconnect event, which may come
 /// before azalea has set the rejoin up or after: the delay azalea reads
 /// when it sets a rejoin up (app-wide, and this app runs one bot), and the
-/// rejoin that is already pending (or inserting one if previously parked).
+/// rejoin timer on our entity (always scheduled unless a connection task is
+/// already running). Azalea's own `ReconnectAttempts` is cleared so its
+/// backoff never doubles ours.
 pub(crate) fn set_reconnect_delay(bot: &Client, delay: Duration) {
-    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter, ReconnectAttempts};
     let mut ecs = bot.ecs.write();
-    let mut was_parked = false;
     if let Some(mut wait) = ecs.get_resource_mut::<AutoReconnectDelay>() {
-        was_parked = wait.delay == Duration::MAX;
         wait.delay = delay;
     }
     let after = InternalReconnectAfter {
@@ -87,9 +87,8 @@ pub(crate) fn set_reconnect_delay(bot: &Client, delay: Duration) {
     let Ok(mut entity) = ecs.get_entity_mut(bot.entity) else {
         return;
     };
-    if let Some(mut existing) = entity.get_mut::<InternalReconnectAfter>() {
-        *existing = after;
-    } else if was_parked {
+    entity.remove::<ReconnectAttempts>();
+    if !entity.contains::<azalea::join::CreateConnectionTask>() {
         entity.insert(after);
     }
 }
@@ -150,10 +149,11 @@ pub(crate) fn gave_up(state: &State, name: String, attempts: u32) {
     });
 }
 
-/// Rejoin now, also after [`park_reconnect`]. False if no rejoin is waiting
-/// or parked (the bot is online or joining).
+/// Rejoin now, also after [`park_reconnect`] or if the bot ended up offline
+/// with no rejoin timer scheduled. False if the bot is online, connecting,
+/// handshaking, or already due to reconnect.
 pub(crate) fn resume_reconnect(bot: &Client, base: Duration) -> bool {
-    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter, ReconnectAttempts};
     let mut ecs = bot.ecs.write();
     let parked = match ecs.get_resource_mut::<AutoReconnectDelay>() {
         Some(mut wait) if wait.delay == Duration::MAX => {
@@ -174,12 +174,123 @@ pub(crate) fn resume_reconnect(bot: &Client, base: Duration) -> bool {
             return false;
         }
         *waiting = after;
-        true
-    } else if parked {
-        entity.insert(after);
+        entity.remove::<ReconnectAttempts>();
         true
     } else {
-        false
+        let idle_offline = !entity.contains::<azalea::entity::LocalEntity>()
+            && !entity.contains::<azalea::join::CreateConnectionTask>()
+            && !entity.contains::<azalea::packet::login::InLoginState>()
+            && !entity.contains::<azalea::InConfigState>();
+        if parked || idle_offline {
+            entity.remove::<ReconnectAttempts>();
+            entity.insert(after);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// How long a login or configuration handshake may sit silent before the
+/// watchdog disconnects and lets reconnect retry.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Observed connection state from the ECS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnHealth {
+    /// Explicitly parked (`AutoReconnectDelay == Duration::MAX`).
+    Parked,
+    /// In game (`LocalEntity` present).
+    Online,
+    /// Opening TCP connection (`CreateConnectionTask` present).
+    Connecting,
+    /// In login or configuration handshake (`alive` = `RawConnection::is_alive()`).
+    Handshaking { alive: bool },
+    /// Waiting for a scheduled `InternalReconnectAfter` timer.
+    WaitingReconnect,
+    /// Offline, not parked, not connecting, not handshaking, and no timer.
+    ZombieOffline,
+}
+
+/// Action the watchdog should take for the current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogAction {
+    None,
+    Disconnect(&'static str),
+    ReconnectNow,
+}
+
+/// Snapshot the bot's connection health in a single ECS read.
+pub(crate) fn connection_health(bot: &Client) -> ConnHealth {
+    use azalea::auto_reconnect::{AutoReconnectDelay, InternalReconnectAfter};
+    let ecs = bot.ecs.read();
+    if ecs
+        .get_resource::<AutoReconnectDelay>()
+        .is_some_and(|w| w.delay == Duration::MAX)
+    {
+        return ConnHealth::Parked;
+    }
+    let Ok(entity) = ecs.get_entity(bot.entity) else {
+        return ConnHealth::ZombieOffline;
+    };
+    if entity.contains::<azalea::entity::LocalEntity>() {
+        ConnHealth::Online
+    } else if entity.contains::<azalea::join::CreateConnectionTask>() {
+        ConnHealth::Connecting
+    } else if entity.contains::<azalea::packet::login::InLoginState>()
+        || entity.contains::<azalea::InConfigState>()
+    {
+        let alive = entity
+            .get::<azalea::connection::RawConnection>()
+            .is_some_and(|c| c.is_alive());
+        ConnHealth::Handshaking { alive }
+    } else if entity.contains::<InternalReconnectAfter>() {
+        ConnHealth::WaitingReconnect
+    } else {
+        ConnHealth::ZombieOffline
+    }
+}
+
+/// Decide what the watchdog should do this tick.
+pub(crate) fn watchdog_action(
+    health: ConnHealth,
+    online: bool,
+    idle: Duration,
+    zombie_ticks: &mut u32,
+) -> WatchdogAction {
+    if health != ConnHealth::ZombieOffline {
+        *zombie_ticks = 0;
+    }
+    match health {
+        ConnHealth::Parked | ConnHealth::Connecting | ConnHealth::WaitingReconnect => {
+            WatchdogAction::None
+        }
+        ConnHealth::Online => {
+            if crate::connection_dead(online, idle) {
+                WatchdogAction::Disconnect("no packets from server")
+            } else {
+                WatchdogAction::None
+            }
+        }
+        ConnHealth::Handshaking { alive: false } => {
+            WatchdogAction::Disconnect("connection closed during login")
+        }
+        ConnHealth::Handshaking { alive: true } => {
+            if idle >= HANDSHAKE_TIMEOUT {
+                WatchdogAction::Disconnect("login/config handshake timed out")
+            } else {
+                WatchdogAction::None
+            }
+        }
+        ConnHealth::ZombieOffline => {
+            *zombie_ticks = zombie_ticks.saturating_add(1);
+            if *zombie_ticks >= 2 {
+                *zombie_ticks = 0;
+                WatchdogAction::ReconnectNow
+            } else {
+                WatchdogAction::None
+            }
+        }
     }
 }
 
@@ -433,5 +544,78 @@ mod tests {
         assert_eq!(b.down(t0, secs(5), 0), Some(secs(10)));
         b.reset();
         assert_eq!(b.down(t0, secs(5), 0), Some(secs(5)));
+    }
+
+    #[test]
+    fn watchdog_action_recovers_dead_handshakes_and_zombies() {
+        let silence = crate::packets::PACKET_SILENCE;
+        let mut z = 0;
+        assert_eq!(
+            watchdog_action(ConnHealth::Parked, true, silence * 10, &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::Online, true, silence - secs(1), &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::Online, true, silence, &mut z),
+            WatchdogAction::Disconnect("no packets from server")
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::Handshaking { alive: false }, false, secs(0), &mut z),
+            WatchdogAction::Disconnect("connection closed during login")
+        );
+        assert_eq!(
+            watchdog_action(
+                ConnHealth::Handshaking { alive: true },
+                false,
+                HANDSHAKE_TIMEOUT - secs(1),
+                &mut z
+            ),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(
+                ConnHealth::Handshaking { alive: true },
+                false,
+                HANDSHAKE_TIMEOUT,
+                &mut z
+            ),
+            WatchdogAction::Disconnect("login/config handshake timed out")
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::WaitingReconnect, false, silence * 10, &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::Connecting, false, silence * 10, &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::ZombieOffline, false, secs(0), &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::ZombieOffline, false, secs(0), &mut z),
+            WatchdogAction::ReconnectNow
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::ZombieOffline, false, secs(0), &mut z),
+            WatchdogAction::None
+        );
+        // leaving ZombieOffline resets counter
+        assert_eq!(
+            watchdog_action(ConnHealth::WaitingReconnect, false, secs(0), &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::ZombieOffline, false, secs(0), &mut z),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            watchdog_action(ConnHealth::ZombieOffline, false, secs(0), &mut z),
+            WatchdogAction::ReconnectNow
+        );
     }
 }

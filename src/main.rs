@@ -302,6 +302,8 @@ struct Inner {
     /// console.
     chat_log: std::collections::VecDeque<(u64, u64, String)>,
     chat_seq: u64,
+    /// Why the watchdog initiated the most recent disconnect (for logging).
+    watchdog_reason: Option<String>,
     icon: IconRequest,
     /// What the server list's MOTD shows now: the phase, the bot's name
     /// and the pilot's.
@@ -1077,6 +1079,8 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
             inner.queue_watch = Default::default();
             inner.session_warned.clear();
             inner.connect_tasks = true;
+            inner.watchdog_reason = None;
+            push_console(&mut inner, format!("[pp] connected as {name}"));
             drop(inner);
             state.hooks.send(Hook::Connected { bot: name });
         }
@@ -1104,6 +1108,7 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 inner.session_id += 1;
                 inner.death = Default::default();
                 let plan = inner.autolog.pending.take();
+                let watchdog_reason = inner.watchdog_reason.take();
                 let name = inner.username.clone().unwrap_or_else(|| bot.username());
                 // a login that failed on the sign-in waits like a sign-in
                 let sign_in = if plan.is_none() {
@@ -1111,13 +1116,23 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 } else {
                     None
                 };
+                let reason_text = match (&plan, &sign_in, reason, watchdog_reason) {
+                    (Some(p), _, _, _) => format!("auto disconnect: {}", p.message),
+                    (None, Some((_, text)), _, _) => text.clone(),
+                    (None, None, Some(r), _) => {
+                        let s = r.to_string();
+                        if s.trim().is_empty() {
+                            "connection closed by server/network".to_owned()
+                        } else {
+                            s
+                        }
+                    }
+                    (None, None, None, Some(w)) => w,
+                    (None, None, None, None) => "connection closed by server/network".to_owned(),
+                };
                 state.hooks.send(Hook::Disconnected {
                     bot: name,
-                    reason: match (&plan, &sign_in) {
-                        (Some(p), _) => Some(format!("auto disconnect: {}", p.message)),
-                        (None, Some((_, text))) => Some(text.clone()),
-                        (None, None) => reason.map(|r| r.to_string()),
-                    },
+                    reason: Some(reason_text.clone()),
                 });
                 inner.tracker.clear();
                 inner.registry.clear_removals();
@@ -1169,11 +1184,18 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 // can't come between the disconnect and the wait set here
                 match wait {
                     Some(wait) => {
-                        println!("disconnected: rejoining in {}s", wait.as_secs());
+                        let msg =
+                            format!("disconnected ({reason_text}): rejoining in {}s", wait.as_secs());
+                        println!("{msg}");
+                        push_console(&mut inner, format!("[pp] {msg}"));
                         set_reconnect_delay(&bot, wait);
                     }
                     None => {
-                        println!("disconnected: staying offline (until /connect or a restart)");
+                        let msg = format!(
+                            "disconnected ({reason_text}): staying offline (until /connect or a restart)"
+                        );
+                        println!("{msg}");
+                        push_console(&mut inner, format!("[pp] {msg}"));
                         park_reconnect(&bot);
                     }
                 }
@@ -1187,11 +1209,15 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
                 .down(std::time::Instant::now(), re.base(), re.max_attempts);
             match wait {
                 Some(wait) => {
-                    println!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
+                    let msg = format!("couldn't connect ({e}): retrying in {}s", wait.as_secs());
+                    println!("{msg}");
+                    push_console(&mut inner, format!("[pp] {msg}"));
                     set_reconnect_delay(&bot, wait);
                 }
                 None => {
-                    println!("couldn't connect ({e})");
+                    let msg = format!("couldn't connect ({e}): staying offline");
+                    println!("{msg}");
+                    push_console(&mut inner, format!("[pp] {msg}"));
                     gave_up(
                         &state,
                         inner.username.clone().unwrap_or_else(|| bot.username()),
@@ -1389,21 +1415,51 @@ fn connection_dead(online: bool, idle: Duration) -> bool {
     online && idle >= packets::PACKET_SILENCE
 }
 
-/// Leave a connection that went quiet without closing, so the usual
-/// reconnect takes over.
+fn push_console(inner: &mut Inner, text: String) {
+    inner.chat_seq += 1;
+    let seq = inner.chat_seq;
+    inner.chat_log.push_back((seq, unix_now(), text));
+    if inner.chat_log.len() > CHAT_LOG_LINES {
+        inner.chat_log.pop_front();
+    }
+}
+
+/// Leave a connection that went quiet or stalled during login/config, and
+/// kick off a reconnect if the bot is ever left offline with no timer.
 fn start_watchdog(bot: &Client, state: &State) {
     let (bot, state) = (bot.clone(), state.clone());
     tokio::spawn(async move {
         let mut every = tokio::time::interval(WATCHDOG_EVERY);
+        let mut zombie_ticks = 0u32;
         loop {
             every.tick().await;
             let online = state.inner.lock().online_since.is_some();
+            let health = life::connection_health(&bot);
             let idle = state.clock.idle_at(std::time::Instant::now());
-            if connection_dead(online, idle) {
-                println!("no packet from the server for {}s: reconnecting", idle.as_secs());
-                // one try per silence: the disconnect takes a moment
-                state.clock.touch();
-                bot.disconnect();
+            match life::watchdog_action(health, online, idle, &mut zombie_ticks) {
+                life::WatchdogAction::None => {}
+                life::WatchdogAction::Disconnect(why) => {
+                    println!("{why} ({}s): reconnecting", idle.as_secs());
+                    {
+                        let mut inner = state.inner.lock();
+                        inner.watchdog_reason = Some(why.to_owned());
+                        push_console(&mut inner, format!("[pp] {why}: reconnecting"));
+                    }
+                    // one try per silence: the disconnect takes a moment
+                    state.clock.touch();
+                    bot.disconnect();
+                }
+                life::WatchdogAction::ReconnectNow => {
+                    let base = state.cfg().auto_reconnect.base();
+                    if life::resume_reconnect(&bot, base) {
+                        println!("offline with no rejoin scheduled: reconnecting");
+                        push_console(
+                            &mut state.inner.lock(),
+                            "[pp] offline with no rejoin scheduled: reconnecting".to_owned(),
+                        );
+                        state.clock.touch();
+                    }
+                }
             }
         }
     });

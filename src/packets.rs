@@ -176,7 +176,7 @@ impl PacketClock {
 
 /// No packet for this long while in the game (the server's keepalives come
 /// about every 15 s) is a dead connection.
-pub const PACKET_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const PACKET_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Most packets waiting for the task that handles them. Past it the newest
 /// are dropped (and counted): the task is stuck, and memory must not grow
@@ -425,8 +425,20 @@ impl Plugin for PacketTap {
         // adding a message twice is harmless: whichever plugin builds
         // first adds it
         app.add_message::<ReceiveGamePacketEvent>()
+            .add_message::<azalea::packet::login::ReceiveLoginPacketEvent>()
+            .add_message::<azalea::packet::config::ReceiveConfigPacketEvent>()
             .insert_resource(self.clone())
-            .add_systems(Update, forward_packets);
+            .add_systems(Update, (touch_handshake_packets, forward_packets));
+    }
+}
+
+fn touch_handshake_packets(
+    tap: Res<PacketTap>,
+    mut login: MessageReader<azalea::packet::login::ReceiveLoginPacketEvent>,
+    mut config: MessageReader<azalea::packet::config::ReceiveConfigPacketEvent>,
+) {
+    if login.read().count() > 0 || config.read().count() > 0 {
+        tap.clock.touch();
     }
 }
 
@@ -865,7 +877,7 @@ mod tests {
         let clock = PacketClock::default();
         let t0 = std::time::Instant::now();
         clock.touch_at(t0);
-        let later = t0 + std::time::Duration::from_secs(31);
+        let later = t0 + PACKET_SILENCE + std::time::Duration::from_secs(1);
         assert!(clock.idle_at(later) >= PACKET_SILENCE);
         clock.touch_at(later);
         assert!(clock.idle_at(later) < std::time::Duration::from_secs(1));
