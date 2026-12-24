@@ -503,9 +503,8 @@ fn no_hit_past_three_blocks_or_through_a_wall() {
         game.ticks(1);
     }
     assert!(attacks(&game.sent()).is_empty());
-    // it looked once, saw the wall, and went back to its idle life: the
-    // mob isn't turned to again and again
-    assert_eq!(fighting.iter().filter(|f| **f).count(), act::AIM_TICKS);
+    // fully walled-off mob is skipped upfront without turning toward the wall
+    assert_eq!(fighting.iter().filter(|f| **f).count(), 0);
     assert!(!attack.aiming());
 
     // a nearer mob blocked behind a wall does not starve another clear mob in reach
@@ -729,4 +728,65 @@ fn offhand_totem_confirmation_clears_settle_lockout() {
     state.settle_until = 40;
     game.bot(|bot| idle::equip_totem(bot, &mut state, 2, false));
     assert_eq!(state.settle_until, 0);
+}
+
+/// Pigman farm killing window: bottom slab at y=65 (covers 65.0..65.5) and
+/// solid block at y=66 (covers 66.0..67.0). Eye is at 65.62, so the center
+/// ray hits the bottom slab while the head ray passes through the 65.5..66.0
+/// gap and hits with `raycast: true`.
+#[test]
+fn bottom_slab_pigman_farm_hits_through_gap_with_raycast_on() {
+    let mut game = game();
+    let pigman = make_basic_add_entity(EntityKind::ZombifiedPiglin, 12, Vec3::new(2.5, 64., 0.5));
+    game.sim.receive_packet(pigman);
+    game.set_block(BlockPos::new(1, 65, 0), BlockKind::StoneSlab.into());
+    game.set_block(BlockPos::new(1, 66, 0), BlockKind::Stone.into());
+    game.ticks(12);
+    game.sent();
+    let kill = kill_with(
+        r#"{"enabled": true, "range": 6.0, "mobs": ["zombified_piglin"], "raycast": true}"#,
+    );
+    assert_eq!(fight(&mut game, &kill, &none()), [12]);
+}
+
+/// With `raycast: false`, a pigman jostled sideways during `AIM_TICKS` still
+/// gets hit on tick 102 instead of endlessly re-aiming.
+#[test]
+fn crowded_jostling_pigmen_still_get_hit_with_raycast_off() {
+    let mut game = game();
+    let pigman = make_basic_add_entity(EntityKind::ZombifiedPiglin, 13, Vec3::new(2.5, 64., 0.5));
+    game.sim.receive_packet(pigman);
+    game.ticks(12);
+    game.sent();
+    let kill = kill_with(
+        r#"{"enabled": true, "range": 6.0, "mobs": ["zombified_piglin"], "raycast": false}"#,
+    );
+    let mut attack = idle::Attack::default();
+    // tick 100: scan and aim at initial position
+    assert!(game.bot(|bot| {
+        idle::attack_nearest(bot, &kill, &mut attack, (100, true, false), None, &none())
+    }));
+    game.ticks(1);
+    // tick 101: pigman gets jostled sideways out of the original crosshair ray
+    let target = game
+        .bot(|bot| bot.entity_by_minecraft_id(azalea::core::entity_id::MinecraftEntityId(13)))
+        .unwrap()
+        .unwrap()
+        .id();
+    *game
+        .sim
+        .app
+        .world_mut()
+        .get_mut::<Position>(target)
+        .unwrap() = Position::new(Vec3::new(2.5, 64., 1.8));
+    game.bot(|bot| {
+        idle::attack_nearest(bot, &kill, &mut attack, (101, false, false), None, &none())
+    });
+    game.ticks(1);
+    // tick 102: attack still fires immediately
+    game.bot(|bot| {
+        idle::attack_nearest(bot, &kill, &mut attack, (102, false, false), None, &none())
+    });
+    game.ticks(1);
+    assert_eq!(attacks(&game.sent()), [13]);
 }

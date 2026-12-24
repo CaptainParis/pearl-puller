@@ -979,7 +979,7 @@ pub fn crosshair_on(eye: Vec3, view: Vec3, reach: f64, target: &Aabb) -> Option<
 /// Ticks a mob behind a block is left alone before the bot looks at it
 /// again (2 s).
 const BLOCKED_TICKS: u64 = 40;
-const MAX_BLOCKED: usize = 16;
+const MAX_BLOCKED: usize = 64;
 const MAX_REAIMS: u8 = 2;
 
 /// The mob auto-kill is going for.
@@ -1014,27 +1014,56 @@ impl Attack {
 }
 
 /// A point inside `target` whose ray from `eye` lands within `reach`: prefers
-/// the center, falling back to the nearest point nudged slightly inward.
+/// the center, falling back to vertical bands (for bottom-slab / half-block
+/// slits) and then the nearest point nudged slightly inward.
 pub fn aim_point(eye: Vec3, target: &Aabb, reach: f64) -> Vec3 {
+    aim_point_clear(eye, target, reach, false, |_| true)
+        .unwrap_or_else(|| target.get_center())
+}
+
+/// Like [`aim_point`], optionally requiring the ray hit point to pass `clear`
+/// when `raycast` is true. Returns `None` if no candidate point is both in
+/// reach and unobstructed.
+pub fn aim_point_clear(
+    eye: Vec3,
+    target: &Aabb,
+    reach: f64,
+    raycast: bool,
+    mut clear: impl FnMut(Vec3) -> bool,
+) -> Option<Vec3> {
     let center = target.get_center();
-    let dir = center - eye;
-    let len = dir.length();
-    if len == 0.0 || crosshair_on(eye, dir / len, reach, target).is_some() {
-        return center;
-    }
+    let h = target.max.y - target.min.y;
     let nearest = Vec3::new(
         eye.x.clamp(target.min.x, target.max.x),
         eye.y.clamp(target.min.y, target.max.y),
         eye.z.clamp(target.min.z, target.max.z),
     );
     let nudged = nearest + (center - nearest) * 0.05;
-    let n_dir = nudged - eye;
-    let n_len = n_dir.length();
-    if n_len > 0.0 && crosshair_on(eye, n_dir / n_len, reach, target).is_some() {
-        nudged
-    } else {
-        nearest
+    let candidates = [
+        center,
+        Vec3::new(center.x, target.min.y + h * 0.85, center.z),
+        Vec3::new(center.x, target.min.y + h * 0.65, center.z),
+        Vec3::new(center.x, target.min.y + h * 0.35, center.z),
+        Vec3::new(center.x, target.min.y + h * 0.20, center.z),
+        Vec3::new(center.x, target.min.y + h * 0.06, center.z),
+        nudged,
+        nearest,
+    ];
+    for pt in candidates {
+        let dir = pt - eye;
+        let len = dir.length();
+        let hit = if len == 0.0 {
+            Some(eye)
+        } else {
+            crosshair_on(eye, dir / len, reach, target)
+        };
+        if let Some(hit_pt) = hit
+            && (!raycast || clear(hit_pt))
+        {
+            return Some(pt);
+        }
     }
+    None
 }
 
 /// Whether a hit now is a full one on the server too. The bot's cooldown
@@ -1085,10 +1114,8 @@ fn target_box(bot: &Client, target: Entity) -> Option<Aabb> {
     Some(dimensions.make_bounding_box(pos))
 }
 
-/// Whether nothing solid is between `eye` and `point`.
-fn clear_line(bot: &Client, eye: Vec3, point: Vec3) -> bool {
-    let Ok(world) = bot.world() else { return false };
-    let world = world.read();
+/// Whether nothing solid is between `eye` and `point` inside an already-locked world.
+fn clear_line_in_world(world: &azalea::world::World, eye: Vec3, point: Vec3) -> bool {
     let context = ClipContext {
         from: eye,
         to: point,
@@ -1096,6 +1123,13 @@ fn clear_line(bot: &Client, eye: Vec3, point: Vec3) -> bool {
         fluid_pick_type: FluidPickType::None,
     };
     clip(&world.chunks, context).miss
+}
+
+/// Whether nothing solid is between `eye` and `point`.
+fn clear_line(bot: &Client, eye: Vec3, point: Vec3) -> bool {
+    let Ok(world) = bot.world() else { return false };
+    let world = world.read();
+    clear_line_in_world(&world, eye, point)
 }
 
 /// Hold the best weapon: a hotbar one by choosing its slot, one from the
@@ -1234,17 +1268,63 @@ fn still_wanted(bot: &Client, target: Entity, may_hit: MayHit) -> bool {
 }
 
 /// Whether the line to the mob is clear: always, with `raycast` off.
+#[cfg(test)]
 pub fn sight(raycast: bool, clear: impl FnOnce() -> bool) -> bool {
     !raycast || clear()
 }
 
+/// Pick a target and an aim point for it. With `raycast` on, collects all
+/// valid candidates under one ECS lock, sorts if `Priority::Nearest`, and picks
+/// the first with a clear ray under a single world read lock.
+fn select_target(
+    bot: &Client,
+    kill: &AutoKill,
+    eye: Vec3,
+    blocked: &[(Entity, u64)],
+    tick: u64,
+    may_hit: MayHit,
+) -> Option<(Entity, Vec3)> {
+    if !kill.raycast {
+        let target = nearest_target(bot, kill, eye, blocked, tick, may_hit)?;
+        let on = target_box(bot, target)?;
+        return Some((target, aim_point(eye, &on, kill.reach())));
+    }
+    let world_arc = bot.world().ok()?;
+    let mut candidates: Vec<(Entity, Aabb, f64)> = {
+        let mut ecs = bot.ecs.write();
+        let mut q = ecs.query_filtered::<RowQuery, RowFilter>();
+        q.iter(&ecs)
+            .filter(|row| is_target(*row, kill, eye, blocked, tick, may_hit))
+            .map(|row| {
+                let (entity, p, dimensions, ..) = row;
+                (
+                    entity,
+                    dimensions.make_bounding_box(**p),
+                    eye.distance_squared_to(**p),
+                )
+            })
+            .collect()
+    };
+    if kill.priority == Priority::Nearest {
+        candidates.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
+    }
+    let world = world_arc.read();
+    for (entity, aabb, _) in candidates {
+        if let Some(pt) = aim_point_clear(eye, &aabb, kill.reach(), true, |p| {
+            clear_line_in_world(&world, eye, p)
+        }) {
+            return Some((entity, pt));
+        }
+    }
+    None
+}
+
 /// One step of auto-kill, as a player fights: on a tick that `scan`s, pick
-/// the nearest wanted mob in reach, hold the best weapon and look at the
-/// middle of the mob; [`act::AIM_TICKS`] later, when the server has the look
-/// and the slot, hit it if the crosshair is on it, in reach, with nothing
-/// solid between. A mob that moved off the crosshair is aimed at again; one
-/// behind a block is left alone for a while. Returns whether a mob is
-/// being fought (aimed at or hit).
+/// the nearest wanted mob in reach (and unobstructed when `raycast` is on),
+/// hold the best weapon and look at a visible point on the mob;
+/// [`act::AIM_TICKS`] later, when the server has the look and the slot, hit it.
+/// With `raycast` off, a jostled mob still gets hit right away instead of
+/// endlessly re-aiming. Returns whether a mob is being fought (aimed at or hit).
 pub fn attack_nearest(
     bot: &Client,
     kill: &AutoKill,
@@ -1257,23 +1337,44 @@ pub fn attack_nearest(
         attack.aimed = None;
         return false;
     };
-    let aim = |attack: &mut Attack, target: Entity, on: &Aabb| {
-        bot.look_at(aim_point(eye, on, kill.reach()));
-        attack.aimed = Some((target, tick));
+    let visible_aim = |eye: Vec3, on: &Aabb| -> Option<Vec3> {
+        if !kill.raycast {
+            return Some(aim_point(eye, on, kill.reach()));
+        }
+        let world = bot.world().ok()?;
+        let world = world.read();
+        aim_point_clear(eye, on, kill.reach(), true, |p| {
+            clear_line_in_world(&world, eye, p)
+        })
+    };
+    let do_attack = |attack: &mut Attack, target: Entity| {
+        bot.attack(target);
+        let now = std::time::Instant::now();
+        attack.last_hit = Some(now);
+        attack.not_before = (kill.attack_delay_ticks > 0).then(|| {
+            let cooldown = bot
+                .component::<azalea::entity::Attributes>()
+                .map(|a| azalea::attack::get_attack_strength_delay(&a))
+                .unwrap_or(0.0);
+            now + hold_after_hit(cooldown, kill.attack_delay_ticks)
+        });
+        attack.aimed = None;
+        attack.reaims = 0;
     };
     let Some((target, aimed_at)) = attack.aimed else {
         if !scan || !charged(bot, kill, attack, tps) {
             return false;
         }
-        let target = nearest_target(bot, kill, eye, &attack.blocked, tick, may_hit);
-        let Some((target, on)) = target.and_then(|t| Some((t, target_box(bot, t)?))) else {
+        let Some((target, pt)) = select_target(bot, kill, eye, &attack.blocked, tick, may_hit)
+        else {
             return false;
         };
         if kill.weapon_switch {
             hold_weapon(bot, kill, may_click);
         }
         attack.reaims = 0;
-        aim(attack, target, &on);
+        bot.look_at(pt);
+        attack.aimed = Some((target, tick));
         return true;
     };
     let on = target_box(bot, target).filter(|on| distance_to_box(eye, on) <= kill.reach());
@@ -1288,44 +1389,48 @@ pub fn attack_nearest(
         return false;
     }
     if tick < aimed_at + act::AIM_TICKS as u64 || !charged(bot, kill, attack, tps) {
+        let Some(pt) = visible_aim(eye, &on) else {
+            attack.aimed = None;
+            attack.reaims = 0;
+            attack.block(target, tick);
+            return false;
+        };
+        bot.look_at(pt);
         return true;
     }
-    let view = bot.direction().map(view_vector);
-    let hit = view
+    let hit = bot
+        .direction()
+        .map(view_vector)
         .ok()
         .and_then(|view| crosshair_on(eye, view, kill.reach(), &on));
+    if !kill.raycast {
+        if hit.is_none() {
+            bot.look_at(aim_point(eye, &on, kill.reach()));
+        }
+        do_attack(attack, target);
+        return true;
+    }
     match hit {
-        Some(point) if sight(kill.raycast, || clear_line(bot, eye, point)) => {
-            bot.attack(target);
-            let now = std::time::Instant::now();
-            attack.last_hit = Some(now);
-            attack.not_before = (kill.attack_delay_ticks > 0).then(|| {
-                let cooldown = bot
-                    .component::<azalea::entity::Attributes>()
-                    .map(|a| azalea::attack::get_attack_strength_delay(&a))
-                    .unwrap_or(0.0);
-                now + hold_after_hit(cooldown, kill.attack_delay_ticks)
-            });
-            attack.aimed = None;
-            attack.reaims = 0;
+        Some(point) if clear_line(bot, eye, point) => {
+            do_attack(attack, target);
         }
-        // behind a block: leave it for a while
-        Some(_) => {
-            attack.aimed = None;
-            attack.reaims = 0;
-            attack.block(target, tick);
-            return false;
+        _ if attack.reaims < MAX_REAIMS => {
+            if let Some(pt) = visible_aim(eye, &on) {
+                attack.reaims += 1;
+                bot.look_at(pt);
+                attack.aimed = Some((target, tick));
+            } else {
+                attack.aimed = None;
+                attack.reaims = 0;
+                attack.block(target, tick);
+                return false;
+            }
         }
-        // it moved (or corner-only reach): aim again, give up after MAX_REAIMS
-        None if attack.reaims >= MAX_REAIMS => {
+        _ => {
             attack.aimed = None;
             attack.reaims = 0;
             attack.block(target, tick);
             return false;
-        }
-        None => {
-            attack.reaims += 1;
-            aim(attack, target, &on);
         }
     }
     true
@@ -1880,6 +1985,23 @@ mod tests {
         let pt = aim_point(eye, &box_, 3.0);
         let dir = pt - eye;
         assert!(crosshair_on(eye, dir / dir.length(), 3.0, &box_).is_some());
+    }
+
+    #[test]
+    fn aim_point_clear_falls_back_through_slit() {
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+        let box_ = Aabb {
+            min: Vec3::new(2.2, 64.0, 0.2),
+            max: Vec3::new(2.8, 65.95, 0.8),
+        };
+        // Only the lower slit (y <= 64.5) is clear; center is blocked.
+        let pt = aim_point_clear(eye, &box_, 3.0, true, |p| p.y <= 64.5).unwrap();
+        assert!(pt.y <= 64.5, "expected lower slit aim point, got {pt:?}");
+        // Only the upper slit (y >= 65.6) is clear.
+        let pt = aim_point_clear(eye, &box_, 3.0, true, |p| p.y >= 65.6).unwrap();
+        assert!(pt.y >= 65.6, "expected upper slit aim point, got {pt:?}");
+        // Completely blocked returns None.
+        assert!(aim_point_clear(eye, &box_, 3.0, true, |_| false).is_none());
     }
 
     #[test]
