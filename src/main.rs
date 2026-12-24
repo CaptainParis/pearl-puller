@@ -1269,15 +1269,17 @@ fn is_server_line(chat: &ChatPacket, text: &str) -> Option<Option<u32>> {
     if chat::split(chat).0.is_some() {
         return None;
     }
-    let clean = strip_leading_fmt(text);
-    let is_queue = clean
-        .get(.."position in queue".len())
-        .is_some_and(|head| head.eq_ignore_ascii_case("position in queue"));
-    let is_connected = clean.starts_with("Connected to the server");
-    if !is_queue && !is_connected {
-        return None;
+    for line in text.lines() {
+        let clean = strip_leading_fmt(line);
+        let is_queue = clean
+            .get(.."position in queue".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("position in queue"));
+        let is_connected = clean.starts_with("Connected to the server");
+        if is_queue || is_connected {
+            return Some(server_list::queue_position(clean));
+        }
     }
-    Some(server_list::queue_position(clean))
+    None
 }
 
 /// Whether the world `id` is the dimension written as `text`
@@ -2236,7 +2238,7 @@ async fn afk_walk_task(bot: Client, state: State, home: config::HomePos, target:
     let walk = async {
         let there = walk_straight(&bot, target.center(), home.y(), deadline).await;
         bot.wait_ticks(10).await;
-        let back = walk_straight(&bot, home.vec3(), home.y(), deadline).await
+        let back = walk_straight(&bot, home.block_pos().center(), home.y(), deadline).await
             && pull::align_to_pos(&bot, home.vec3(), deadline).await;
         there && back
     };

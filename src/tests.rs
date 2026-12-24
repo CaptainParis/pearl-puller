@@ -1988,6 +1988,14 @@ fn is_server_line_rejects_spoofed_overlay_and_mid_line_text() {
         None,
         "mid-line connected spoof ignored"
     );
+    assert_eq!(
+        is_server_line(
+            &sys("2b2t is full\n§6Position in queue: 5", false),
+            "2b2t is full\n§6Position in queue: 5"
+        ),
+        Some(Some(5)),
+        "multi-line queue banner recognized"
+    );
 }
 
 #[test]
