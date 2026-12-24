@@ -10,11 +10,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use azalea::BlockPos;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{config::Config, registry::valid_label};
+use crate::{
+    config::{Config, HomePos},
+    registry::valid_label,
+};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,7 +67,7 @@ impl std::fmt::Debug for Station {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Home {
-    pub pos: BlockPos,
+    pub pos: HomePos,
     pub dimension: String,
 }
 
@@ -93,6 +95,12 @@ impl Station {
                 )
             })?;
         s.migrate_old_fields();
+        if s.home.as_ref().is_some_and(|h| !h.pos.is_valid()) {
+            return Err(format!(
+                "{} is broken: home must be finite coordinates within the world",
+                path.display()
+            ));
+        }
         Ok(s)
     }
 
@@ -459,7 +467,7 @@ mod tests {
         let mut s = Station {
             attach_allow: Some(HashSet::from([Uuid::from_u128(2)])),
             home: Some(Home {
-                pos: BlockPos::new(1, 2, 3),
+                pos: HomePos::new(1.25, 2.5, 3.75),
                 dimension: "minecraft:overworld".into(),
             }),
             ..Station::default()
@@ -470,6 +478,18 @@ mod tests {
         let back = Station::load(&chambers).unwrap();
         assert_eq!(back, s);
         assert!(back.attach_allow(&cfg).contains(&Uuid::from_u128(2)));
+
+        let legacy_dir = dir("legacy_home");
+        std::fs::write(
+            file(&legacy_dir),
+            br#"{"home": {"pos": [1, 2, 3], "dimension": "minecraft:overworld"}}"#,
+        )
+        .unwrap();
+        let legacy = Station::load(&legacy_dir).unwrap();
+        assert_eq!(
+            legacy.home.as_ref().map(|h| h.pos),
+            Some(HomePos::new(1.5, 2.0, 3.5))
+        );
     }
 
     #[test]

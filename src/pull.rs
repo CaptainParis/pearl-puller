@@ -16,7 +16,7 @@ use std::{
 };
 
 use azalea::{
-    BlockPos,
+    BlockPos, Vec3,
     block::BlockState,
     core::entity_id::MinecraftEntityId,
     pathfinder::{PathfinderOpts, goals::Goal},
@@ -28,6 +28,7 @@ use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
 use crate::{
     act,
+    config::HomePos,
     request::{Hold, Job},
 };
 
@@ -559,6 +560,127 @@ impl Goal for WithinReach {
 
 const EYE_HEIGHT: f64 = 1.62;
 
+/// Horizontal arrival radius for sub-block home positioning.
+pub const HOME_ALIGN_EPS: f64 = 0.08;
+/// Vertical tolerance for home (accommodates bottom slabs, carpets, etc.).
+pub const HOME_Y_EPS: f64 = 0.6;
+const HOME_COARSE_DIST: f64 = 1.5;
+const HOME_ALIGN_TIMEOUT: Duration = Duration::from_secs(4);
+const HOME_ALIGN_STALL_TICKS: u32 = 12;
+
+/// Reach a block near an exact sub-block `target`: allows stopping on a
+/// supporting neighbor block even when `target` sits on the edge hanging over air.
+#[derive(Debug)]
+struct HomeApproachGoal {
+    target: Vec3,
+}
+
+impl Goal for HomeApproachGoal {
+    fn heuristic(&self, n: BlockPos) -> f32 {
+        let c = n.center_bottom();
+        ((c.x - self.target.x).hypot(c.z - self.target.z) - 1.1).max(0.0) as f32
+            + (c.y - self.target.y).abs() as f32
+    }
+
+    fn success(&self, n: BlockPos) -> bool {
+        let c = n.center_bottom();
+        (c.y - self.target.y).abs() <= HOME_Y_EPS
+            && (c.x - self.target.x).powi(2) + (c.z - self.target.z).powi(2) <= 1.2 * 1.2
+    }
+}
+
+/// Restores walking and crouching when sub-block alignment finishes or is cancelled.
+struct StopAlign(Client);
+
+impl Drop for StopAlign {
+    fn drop(&mut self) {
+        self.0.walk(azalea::WalkDirection::None);
+        let _ = self.0.set_crouching(false);
+    }
+}
+
+/// Walk carefully (crouching so vanilla edge-guard prevents falling off ledges)
+/// onto an exact sub-block `target` position.
+pub async fn align_to_pos(bot: &Client, target: Vec3, deadline: Instant) -> bool {
+    let Ok(pos) = bot.position() else {
+        return false;
+    };
+    let mut best_dist = (target.x - pos.x).hypot(target.z - pos.z);
+    if best_dist <= HOME_ALIGN_EPS && (target.y - pos.y).abs() <= HOME_Y_EPS {
+        return true;
+    }
+    let _stop = StopAlign(bot.clone());
+    bot.walk(azalea::WalkDirection::None);
+    let _ = bot.set_crouching(true);
+    bot.wait_ticks(1).await;
+
+    let align_deadline = deadline.min(Instant::now() + HOME_ALIGN_TIMEOUT);
+    let mut stall_ticks = 0u32;
+    loop {
+        let Ok(pos) = bot.position() else {
+            return false;
+        };
+        let dx = target.x - pos.x;
+        let dz = target.z - pos.z;
+        let dist = dx.hypot(dz);
+        let dy = (target.y - pos.y).abs();
+        if dist <= HOME_ALIGN_EPS && dy <= HOME_Y_EPS {
+            return true;
+        }
+        if Instant::now() >= align_deadline || dy > 1.5 {
+            return dist <= HOME_COARSE_DIST && dy <= HOME_Y_EPS;
+        }
+        if dist + 0.01 < best_dist {
+            best_dist = dist;
+            stall_ticks = 0;
+        } else {
+            stall_ticks += 1;
+            if stall_ticks >= HOME_ALIGN_STALL_TICKS {
+                return dist <= HOME_COARSE_DIST && dy <= HOME_Y_EPS;
+            }
+        }
+        if let Ok(eye) = bot.eye_position() {
+            bot.look_at(Vec3::new(target.x, eye.y, target.z));
+        }
+        bot.walk(azalea::WalkDirection::Forward);
+        bot.wait_ticks(1).await;
+    }
+}
+
+/// Walk back to an exact sub-block `home`: pathfinds near it if far away, then
+/// aligns onto the exact coordinates while crouching to guard block edges.
+pub async fn goto_home(bot: &Client, home: HomePos, deadline: Instant) -> bool {
+    let target = home.vec3();
+    let Ok(pos) = bot.position() else {
+        return false;
+    };
+    let h_dist = (target.x - pos.x).hypot(target.z - pos.z);
+    let dy = (target.y - pos.y).abs();
+    if h_dist <= HOME_ALIGN_EPS && dy <= HOME_Y_EPS {
+        return true;
+    }
+    if h_dist > HOME_COARSE_DIST || dy > HOME_Y_EPS {
+        let goal = HomeApproachGoal { target };
+        let opts = PathfinderOpts::new()
+            .retry_on_no_path(false)
+            .allow_mining(false);
+        if tokio::time::timeout_at(deadline, bot.goto_with_opts(goal, opts))
+            .await
+            .is_err()
+        {
+            bot.stop_pathfinding();
+            return false;
+        }
+        let Ok(pos) = bot.position() else {
+            return false;
+        };
+        if (target.x - pos.x).hypot(target.z - pos.z) > 2.5 || (target.y - pos.y).abs() > 1.5 {
+            return false;
+        }
+    }
+    align_to_pos(bot, target, deadline).await
+}
+
 pub struct PullOpts {
     pub reach: f64,
     pub max_clicks: u32,
@@ -984,6 +1106,31 @@ mod tests {
         );
         assert_eq!(goal.heuristic(BlockPos::new(8, -49, 2)), 0.0);
         assert!(goal.heuristic(BlockPos::new(8, -49, 20)) > 10.0);
+    }
+
+    #[test]
+    fn home_approach_goal_handles_block_edges_and_slabs() {
+        // hanging off the east edge of block 10 (over air at x=11)
+        let goal = HomeApproachGoal {
+            target: Vec3::new(11.2, 64.0, 0.5),
+        };
+        assert!(
+            goal.success(BlockPos::new(10, 64, 0)),
+            "supporting neighbor block is accepted"
+        );
+        assert!(goal.success(BlockPos::new(11, 64, 0)));
+        assert!(!goal.success(BlockPos::new(9, 64, 0)), "too far horizontally");
+        assert!(!goal.success(BlockPos::new(10, 65, 0)), "wrong y level");
+        assert_eq!(goal.heuristic(BlockPos::new(10, 64, 0)), 0.0);
+        assert!(goal.heuristic(BlockPos::new(5, 64, 0)) > 4.0);
+
+        // bottom slab at y=64.5
+        let slab = HomeApproachGoal {
+            target: Vec3::new(10.8, 64.5, 0.5),
+        };
+        assert!(slab.success(BlockPos::new(10, 64, 0)));
+        assert!(slab.success(BlockPos::new(10, 65, 0)));
+        assert!(!slab.success(BlockPos::new(10, 63, 0)));
     }
 
     /// A click never comes in the tick of its look: the look goes to the

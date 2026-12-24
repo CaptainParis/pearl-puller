@@ -183,16 +183,21 @@ fn home_settles_near_the_chambers_once() {
         removed_at: None,
     };
     let home_of = |inner: &Inner| inner.home.as_ref().map(|h| h.pos);
-    let queue = BlockPos::new(0, 63, 0);
-    let spot = BlockPos::new(1_000_005, 64, 3);
+    let queue = config::HomePos::from_block(BlockPos::new(0, 63, 0));
+    let spot = config::HomePos::new(1_000_005.85, 64.5, 3.2);
     // no home in the config: not the queue spot, but the spot by the chambers
     let mut inner = Inner::default();
     inner.registry.chambers.push(chamber(1_000_000));
     settle_home(&mut inner, None, queue, None);
     assert_eq!(home_of(&inner), None);
     settle_home(&mut inner, None, spot, None);
-    assert_eq!(home_of(&inner), Some(spot));
-    settle_home(&mut inner, None, BlockPos::new(1_000_050, 64, 0), None);
+    assert_eq!(home_of(&inner), Some(spot), "keeps sub-block position");
+    settle_home(
+        &mut inner,
+        None,
+        config::HomePos::from_block(BlockPos::new(1_000_050, 64, 0)),
+        None,
+    );
     assert_eq!(home_of(&inner), Some(spot), "only once");
     // a configured home far from everything is replaced
     let mut inner = Inner::default();
@@ -201,26 +206,26 @@ fn home_settles_near_the_chambers_once() {
     settle_home(&mut inner, configured, spot, None);
     assert_eq!(home_of(&inner), Some(spot));
     // a configured home near a chamber stays, wherever the bot is
-    let home = BlockPos::new(1_000_002, 64, 0);
+    let home = config::HomePos::new(1_000_002.15, 64.0, 0.85);
     let mut inner = Inner::default();
     let configured = Some(home);
     inner.registry.chambers.push(chamber(1_000_000));
     settle_home(
         &mut inner,
         configured,
-        BlockPos::new(1_000_090, 64, 0),
+        config::HomePos::from_block(BlockPos::new(1_000_090, 64, 0)),
         None,
     );
     assert_eq!(home_of(&inner), Some(home));
     // a configured home by the bot's spot stays, however far the chambers
-    let home = BlockPos::new(1_000_150, 64, 0);
+    let home = config::HomePos::from_block(BlockPos::new(1_000_150, 64, 0));
     let mut inner = Inner::default();
     let configured = Some(home);
     inner.registry.chambers.push(chamber(1_000_000));
     settle_home(
         &mut inner,
         configured,
-        BlockPos::new(1_000_090, 64, 0),
+        config::HomePos::from_block(BlockPos::new(1_000_090, 64, 0)),
         None,
     );
     assert_eq!(home_of(&inner), Some(home));
@@ -807,7 +812,7 @@ fn requests_during_an_attach_are_busy() {
 /// under a person who just detached, or the walk be re-issued after it.
 #[test]
 fn no_walk_home_after_a_job_an_attach_ended() {
-    let home = Some(BlockPos::new(5, 64, 5));
+    let home = Some(config::HomePos::from_block(BlockPos::new(5, 64, 5)));
     let attached = Outcome::Failed(pull::Reason::Attached);
     assert_eq!(home_to_walk(attached, home, false), None);
     assert_eq!(home_to_walk(Outcome::Pulled, home, false), home);
@@ -1277,7 +1282,7 @@ fn the_admins_status_shows_the_bot_and_its_state() {
     inner.session.connected(now);
     inner.session.on_text("Position in queue: 5", now);
     inner.home = Some(HomeSpot {
-        pos: BlockPos::new(1, 64, 2),
+        pos: config::HomePos::new(1.25, 64.5, 2.75),
         dimension: "minecraft:overworld".into(),
     });
     let done = job(7);
@@ -1308,7 +1313,7 @@ fn the_admins_status_shows_the_bot_and_its_state() {
     );
     assert_eq!(status["hunger"], 18);
     assert_eq!(status["position"], json!(BlockPos::new(3, 64, 4)));
-    assert_eq!(status["home"], json!(BlockPos::new(1, 64, 2)));
+    assert_eq!(status["home"], json!([1.25, 64.5, 2.75]));
     assert_eq!(status["home_dimension"], "minecraft:overworld");
     assert_eq!(status["last_pull"]["player"], "p7");
     assert_eq!(status["last_pull"]["result"], "pulled");
@@ -1408,7 +1413,7 @@ fn home_is_only_home_in_its_dimension() {
         None,
         "no home yet"
     );
-    let pos = BlockPos::new(5, 64, 5);
+    let pos = config::HomePos::new(5.85, 64.0, 5.15);
     inner.home = Some(HomeSpot {
         pos,
         dimension: "minecraft:overworld".into(),

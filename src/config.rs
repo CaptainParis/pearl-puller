@@ -25,6 +25,196 @@ use crate::{
     webhook::{Notify, WebhookConfig},
 };
 
+/// A sub-block position for `home`: feet coordinates in the world.
+///
+/// Serializes as `[x, y, z]` floats. When deserializing, three integers
+/// (`[10, 64, -3]`) are treated as legacy block coordinates and placed at that
+/// block's bottom center `(10.5, 64.0, -2.5)`. If any coordinate is a float
+/// (`[10.0, 64.0, -3.0]` or `[10.85, 64.5, -2.2]`), the exact values are kept.
+#[derive(Clone, Copy, Debug)]
+pub struct HomePos(pub azalea::Vec3);
+
+impl HomePos {
+    pub fn new(x: f64, y: f64, z: f64) -> Self {
+        let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+        Self(azalea::Vec3::new(norm(x), norm(y), norm(z)))
+    }
+
+    pub fn from_vec3(v: azalea::Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+
+    pub fn from_block(p: BlockPos) -> Self {
+        Self::new(
+            f64::from(p.x) + 0.5,
+            f64::from(p.y),
+            f64::from(p.z) + 0.5,
+        )
+    }
+
+    pub fn vec3(self) -> azalea::Vec3 {
+        self.0
+    }
+
+    pub fn block_pos(self) -> BlockPos {
+        BlockPos::from(self.0)
+    }
+
+    pub fn x(self) -> f64 {
+        self.0.x
+    }
+
+    pub fn y(self) -> f64 {
+        self.0.y
+    }
+
+    pub fn z(self) -> f64 {
+        self.0.z
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.0.x.is_finite()
+            && self.0.y.is_finite()
+            && self.0.z.is_finite()
+            && self.0.x.abs() <= 30_000_000.0
+            && self.0.z.abs() <= 30_000_000.0
+            && self.0.y.abs() <= 10_000.0
+    }
+}
+
+impl PartialEq for HomePos {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0.x.to_bits(), self.0.y.to_bits(), self.0.z.to_bits())
+            == (
+                other.0.x.to_bits(),
+                other.0.y.to_bits(),
+                other.0.z.to_bits(),
+            )
+    }
+}
+
+impl Eq for HomePos {}
+
+impl std::hash::Hash for HomePos {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.x.to_bits().hash(state);
+        self.0.y.to_bits().hash(state);
+        self.0.z.to_bits().hash(state);
+    }
+}
+
+impl std::fmt::Display for HomePos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.2} {:.2} {:.2}", self.0.x, self.0.y, self.0.z)
+    }
+}
+
+impl Serialize for HomePos {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(3))?;
+        seq.serialize_element(&self.0.x)?;
+        seq.serialize_element(&self.0.y)?;
+        seq.serialize_element(&self.0.z)?;
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for HomePos {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum Coord {
+            Int(i64),
+            Float(f64),
+        }
+
+        impl Coord {
+            fn to_f64(&self) -> f64 {
+                match *self {
+                    Coord::Int(v) => v as f64,
+                    Coord::Float(v) => v,
+                }
+            }
+        }
+
+        struct CoordVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CoordVisitor {
+            type Value = Coord;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a finite number")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Coord::Int(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if let Ok(i) = i64::try_from(v) {
+                    Ok(Coord::Int(i))
+                } else {
+                    let f = v as f64;
+                    if f.is_finite() {
+                        Ok(Coord::Float(f))
+                    } else {
+                        Err(E::custom("coordinate must be finite"))
+                    }
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() {
+                    Ok(Coord::Float(v))
+                } else {
+                    Err(E::custom("coordinate must be finite"))
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Coord {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_any(CoordVisitor)
+            }
+        }
+
+        struct HomePosVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for HomePosVisitor {
+            type Value = HomePos;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("[x, y, z] coordinates")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let x: Coord = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let y: Coord = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let z: Coord = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(4, &self));
+                }
+                Ok(match (x, y, z) {
+                    (Coord::Int(x), Coord::Int(y), Coord::Int(z)) => {
+                        HomePos::new(x as f64 + 0.5, y as f64, z as f64 + 0.5)
+                    }
+                    (x, y, z) => HomePos::new(x.to_f64(), y.to_f64(), z.to_f64()),
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(HomePosVisitor)
+    }
+}
+
 // no Debug: it would print API passwords
 #[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,7 +229,7 @@ pub struct Config {
     /// Where Microsoft login tokens are cached (`--login` writes it).
     pub auth_cache: PathBuf,
     /// Where the bot waits. Defaults to where it first spawns.
-    pub home: Option<BlockPos>,
+    pub home: Option<HomePos>,
     /// Print block coordinates in the log (off: they are left out).
     pub log_coords: bool,
     /// How close the bot gets to a trapdoor before clicking it.
@@ -558,6 +748,11 @@ impl Config {
 
     fn checked(mut config: Self, warnings: Vec<String>, icon_file: bool) -> eyre::Result<Self> {
         config.warnings = warnings;
+        if let Some(h) = config.home
+            && !h.is_valid()
+        {
+            eyre::bail!("home must be finite coordinates within the world");
+        }
         config.auto_kill.check().map_err(|e| eyre::eyre!(e))?;
         if !config.base_name.is_empty()
             && crate::station::parse_name(&config.base_name)
@@ -825,7 +1020,7 @@ mod tests {
                 "whitelist": ["00000000-0000-0000-0000-000000000001"]}"#,
         )
         .unwrap();
-        assert_eq!(c.home, Some(BlockPos::new(10, 64, -3)));
+        assert_eq!(c.home, Some(HomePos::new(10.5, 64.0, -2.5)));
         assert!(c.whitelist.contains(&Uuid::from_u128(1)));
         assert_eq!(c.verify_ticks, 40);
         assert_eq!(c.max_clicks, 4);
@@ -843,6 +1038,32 @@ mod tests {
         assert!(c.chat.public_commands && c.chat.anti_spam.enabled);
         assert_eq!(c.chat.commands.pull, ["load"]);
         assert!(Config::parse(r#"{"chat": {"anti_spam": {"format": "x"}}}"#).is_err());
+    }
+
+    #[test]
+    fn home_pos_supports_legacy_ints_and_sub_block_floats() {
+        let legacy: HomePos = serde_json::from_str("[10, 64, -3]").unwrap();
+        assert_eq!(legacy, HomePos::new(10.5, 64.0, -2.5));
+
+        let sub: HomePos = serde_json::from_str("[10.85, 64.5, -2.2]").unwrap();
+        assert_eq!(sub, HomePos::new(10.85, 64.5, -2.2));
+        let json = serde_json::to_string(&sub).unwrap();
+        assert_eq!(serde_json::from_str::<HomePos>(&json).unwrap(), sub);
+
+        let exact_corner = HomePos::new(10.0, 64.0, -3.0);
+        let corner_json = serde_json::to_string(&exact_corner).unwrap();
+        assert_eq!(corner_json, "[10.0,64.0,-3.0]");
+        assert_eq!(
+            serde_json::from_str::<HomePos>(&corner_json).unwrap(),
+            exact_corner
+        );
+
+        let mixed: HomePos = serde_json::from_str("[10.85, 64, -2.2]").unwrap();
+        assert_eq!(mixed, HomePos::new(10.85, 64.0, -2.2));
+
+        assert_eq!(HomePos::new(-0.0, 64.0, -0.0), HomePos::new(0.0, 64.0, 0.0));
+        assert!(Config::parse(r#"{"home": [30000001.0, 64.0, 0.0]}"#).is_err());
+        assert!(Config::parse(r#"{"home": [0.0, 10001.0, 0.0]}"#).is_err());
     }
 
     #[test]

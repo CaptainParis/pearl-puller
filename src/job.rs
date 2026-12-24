@@ -8,6 +8,7 @@ use super::{
     BusyGuard, HOME_MAX, Inner, JOB_DEADLINE, PULL_LOCKOUT, State, announce, attach_active,
     attach_started, job_queued, record_outcome, tell_prio, unix_now,
 };
+use crate::config::HomePos;
 use crate::pull::Outcome;
 use crate::request::Job;
 use crate::webhook::{Event as Hook, Webhooks};
@@ -18,7 +19,7 @@ use crate::{messages, pull, registry, supplies};
 /// world are somewhere else).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HomeSpot {
-    pub(crate) pos: BlockPos,
+    pub(crate) pos: HomePos,
     pub(crate) dimension: String,
 }
 
@@ -129,7 +130,7 @@ pub(super) async fn run_job(bot: Client, state: State, job: Job) {
         (inner.home_in(dimension.as_deref()), !inner.queue.is_empty())
     };
     if let Some(home) = home_to_walk(outcome, home, more_jobs) {
-        let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
+        let walk = pull::goto_home(&bot, home, Instant::now() + JOB_DEADLINE);
         match walk_home_stoppable(&bot, &state, walk).await {
             Home::Arrived | Home::NewJob => {}
             Home::Failed => println!("couldn't get back home{}", crate::config::at(home)),
@@ -318,7 +319,7 @@ pub(super) fn settle_home_here(bot: &Client, state: &State) {
     let cfg = state.cfg();
     let mut inner = state.inner.lock();
     let had = inner.home.is_some();
-    settle_home(&mut inner, cfg.home, BlockPos::from(here), dim.as_deref());
+    settle_home(&mut inner, cfg.home, HomePos::from_vec3(here), dim.as_deref());
     if !had && inner.home.is_some() {
         crate::guest::sync(state, &mut inner, Some(&cfg), &cfg);
     }
@@ -326,8 +327,8 @@ pub(super) fn settle_home_here(bot: &Client, state: &State) {
 
 pub(super) fn settle_home(
     inner: &mut Inner,
-    configured: Option<BlockPos>,
-    here: BlockPos,
+    configured: Option<HomePos>,
+    here: HomePos,
     dimension: Option<&str>,
 ) {
     if inner.home.is_some() {
@@ -339,11 +340,16 @@ pub(super) fn settle_home(
         .iter()
         .filter(|c| c.in_dimension(dimension))
         .map(|c| c.trapdoor);
-    if !traps.clone().any(|t| near_xz(t, here)) {
+    if !traps.clone().any(|t| near_xz(t, here.block_pos())) {
         return;
     }
     let pos = match configured {
-        Some(home) if near_xz(home, here) || traps.any(|t| near_xz(t, home)) => home,
+        Some(home)
+            if near_xz(home.block_pos(), here.block_pos())
+                || traps.any(|t| near_xz(t, home.block_pos())) =>
+        {
+            home
+        }
         Some(home) => {
             println!(
                 "home{} is far from here and from every chamber: home is here{} \
@@ -369,9 +375,9 @@ pub(super) fn settle_home(
 /// or re-issued for it).
 pub(super) fn home_to_walk(
     outcome: Outcome,
-    home: Option<BlockPos>,
+    home: Option<HomePos>,
     more_jobs: bool,
-) -> Option<BlockPos> {
+) -> Option<HomePos> {
     if more_jobs || outcome == Outcome::Failed(pull::Reason::Attached) {
         return None;
     }
@@ -553,7 +559,7 @@ mod tests {
 
     #[test]
     fn home_to_walk_skips_only_when_attached_or_more_jobs() {
-        let home = Some(BlockPos::new(1, 64, 1));
+        let home = Some(HomePos::from_block(BlockPos::new(1, 64, 1)));
         assert_eq!(
             home_to_walk(Outcome::Failed(Reason::Attached), home, false),
             None

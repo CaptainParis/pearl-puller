@@ -286,10 +286,7 @@ pub struct Guests {
 }
 
 fn bot_home(inner: &Inner) -> Option<(f64, f64)> {
-    inner
-        .home
-        .as_ref()
-        .map(|h| (f64::from(h.pos.x) + 0.5, f64::from(h.pos.z) + 0.5))
+    inner.home.as_ref().map(|h| (h.pos.x(), h.pos.z()))
 }
 
 /// Who may spectate: those on the spectator list and the pilots' list, if

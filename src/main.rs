@@ -458,7 +458,7 @@ impl Inner {
     /// Home, if the bot is in its dimension. `None` from another world (or
     /// from none): the same coordinates there are somewhere else, and a
     /// walk to them would lead the bot away.
-    fn home_in(&self, dimension: Option<&str>) -> Option<BlockPos> {
+    fn home_in(&self, dimension: Option<&str>) -> Option<config::HomePos> {
         let home = self.home.as_ref()?;
         (home.dimension == dimension?).then_some(home.pos)
     }
@@ -2057,7 +2057,7 @@ fn on_tick(bot: &Client, state: &State) {
 }
 
 /// Zero-alloc lookup of `inner.home` if the bot is currently in its dimension.
-fn home_here(bot: &Client, inner: &Inner) -> Option<BlockPos> {
+fn home_here(bot: &Client, inner: &Inner) -> Option<config::HomePos> {
     let home = inner.home.as_ref()?;
     let world = bot.component::<azalea::world::WorldName>().ok()?;
     same_dimension(&world.0, &home.dimension).then_some(home.pos)
@@ -2133,9 +2133,9 @@ fn idle_tick(bot: &Client, state: &State, cfg: &Config, inner: &mut Inner, tick:
         && let Ok(here) = bot.position()
         && let Some(home) = home_here(bot, inner)
     {
-        let away = here.distance_to(home.center());
-        if away > cfg.reach && away <= f64::from(HOME_MAX) {
-            println!("{away:.0} blocks from home{}: walking back", config::at(home));
+        let away = here.distance_to(home.vec3());
+        if away > HOME_DRIFT_EPS && away <= f64::from(HOME_MAX) {
+            println!("{away:.1} blocks from home{}: walking back", config::at(home));
             inner.busy = true;
             tokio::spawn(walk_home_idle(bot.clone(), state.clone(), home));
             return;
@@ -2208,7 +2208,7 @@ fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
     let Ok(here) = bot.position() else {
         return false;
     };
-    if here.distance_to(home.center()) > idle::WALK_RADIUS + 0.5 {
+    if here.distance_to(home.vec3()) > idle::WALK_RADIUS + 0.5 {
         return false;
     }
     let Ok(world) = bot.world() else {
@@ -2216,7 +2216,7 @@ fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
     };
     let target = {
         let world = world.read();
-        idle::walk_target(home, BlockPos::from(here), rand::random(), |p| {
+        idle::walk_target(home.block_pos(), BlockPos::from(here), rand::random(), |p| {
             idle::standable_in_world(&world, p)
         })
     };
@@ -2230,13 +2230,14 @@ fn afk_walk(bot: &Client, state: &State, inner: &mut Inner) -> bool {
 
 /// The walk to `target` and back to `home`, cut short by an attach or a
 /// pull.
-async fn afk_walk_task(bot: Client, state: State, home: BlockPos, target: BlockPos) {
+async fn afk_walk_task(bot: Client, state: State, home: config::HomePos, target: BlockPos) {
     let _busy = BusyGuard(state.inner.clone());
     let deadline = Instant::now() + AFK_WALK_DEADLINE;
     let walk = async {
-        let there = walk_straight(&bot, target, home.y, deadline).await;
+        let there = walk_straight(&bot, target.center(), home.y(), deadline).await;
         bot.wait_ticks(10).await;
-        let back = walk_straight(&bot, home, home.y, deadline).await;
+        let back = walk_straight(&bot, home.vec3(), home.y(), deadline).await
+            && pull::align_to_pos(&bot, home.vec3(), deadline).await;
         there && back
     };
     if walk_home_stoppable(&bot, &state, walk).await == Home::Failed {
@@ -2255,17 +2256,16 @@ impl Drop for StopWalk {
     }
 }
 
-/// Walk in a straight line to the middle of `to`, which is checked flat and
-/// solid: no pathfinder, so no detour off the floor. Gives up if the bot
-/// leaves level `y` or the time is up.
-async fn walk_straight(bot: &Client, to: BlockPos, y: i32, deadline: Instant) -> bool {
+/// Walk in a straight line to `goal`, which is checked flat and solid: no
+/// pathfinder, so no detour off the floor. Gives up if the bot leaves level
+/// `y` (within [`pull::HOME_Y_EPS`]) or the time is up.
+async fn walk_straight(bot: &Client, goal: azalea::Vec3, y: f64, deadline: Instant) -> bool {
     let _stop = StopWalk(bot.clone());
-    let goal = to.center();
     loop {
         let Ok(pos) = bot.position() else {
             return false;
         };
-        if Instant::now() >= deadline || BlockPos::from(pos).y != y {
+        if Instant::now() >= deadline || (pos.y - y).abs() > pull::HOME_Y_EPS {
             return false;
         }
         let (dx, dz) = (goal.x - pos.x, goal.z - pos.z);
@@ -2282,8 +2282,10 @@ async fn walk_straight(bot: &Client, to: BlockPos, y: i32, deadline: Instant) ->
 
 /// The longest an anti-AFK step may take, there and back.
 const AFK_WALK_DEADLINE: Duration = Duration::from_secs(15);
-/// How near a block's middle counts as standing on it.
+/// How near a target counts as reaching it during an anti-AFK walk.
 const AFK_WALK_NEAR: f64 = 0.25;
+/// Distance from home before the idle drift check walks the bot back.
+const HOME_DRIFT_EPS: f64 = 0.25;
 
 /// Ticks between two looks at the offhand for auto-totem (half a second).
 const TOTEM_CHECK_TICKS: u64 = 10;
@@ -2292,9 +2294,9 @@ const TOTEM_CHECK_TICKS: u64 = 10;
 const DRIFT_CHECK_TICKS: u64 = 1200;
 
 /// The walk back home after drifting, cut short by an attach or a pull.
-async fn walk_home_idle(bot: Client, state: State, home: BlockPos) {
+async fn walk_home_idle(bot: Client, state: State, home: config::HomePos) {
     let _busy = BusyGuard(state.inner.clone());
-    let walk = pull::goto_near(&bot, home, 1.5, Instant::now() + JOB_DEADLINE);
+    let walk = pull::goto_home(&bot, home, Instant::now() + JOB_DEADLINE);
     match walk_home_stoppable(&bot, &state, walk).await {
         Home::Failed => println!("couldn't get back home{}", config::at(home)),
         Home::Arrived | Home::NewJob | Home::Attached => {}
@@ -2357,7 +2359,7 @@ async fn restock(bot: Client, state: State) {
         let dimension = bot.world_name().ok().map(|w| w.to_string());
         let home = state.inner.lock().home_in(dimension.as_deref());
         if let Some(home) = home
-            && !pull::goto_near(&bot, home, 1.5, deadline).await
+            && !pull::goto_home(&bot, home, deadline).await
         {
             println!("couldn't get back home{}", config::at(home));
         }

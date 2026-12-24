@@ -53,8 +53,8 @@ pub enum Command {
     Esp(Option<bool>),
     /// Show (empty) or set the base name; `off` clears it.
     Base(String),
-    /// Make where the bot stands its home.
-    Home,
+    /// Make where the bot stands (or exact coords) its home.
+    Home(Option<crate::config::HomePos>),
     /// Forget every chamber (said twice).
     Reset,
     /// A new station: base name, home here, chambers forgotten (said twice).
@@ -835,7 +835,21 @@ pub fn parse(command: &str) -> Command {
         "coordobf" => Command::CoordObf(owned(&args)),
         "base" | "name" => Command::Base(args.join(" ")),
         // nothing after these: "/pp reset no" must not count as a reset
-        "home" if args.is_empty() => Command::Home,
+        "home" if args.is_empty() => Command::Home(None),
+        "home" if args.len() == 3 => {
+            let coord = |s: &str| s.parse::<f64>().ok().filter(|v| v.is_finite());
+            match (coord(args[0]), coord(args[1]), coord(args[2])) {
+                (Some(x), Some(y), Some(z)) => {
+                    let pos = crate::config::HomePos::new(x, y, z);
+                    if pos.is_valid() {
+                        Command::Home(Some(pos))
+                    } else {
+                        Command::Usage("home")
+                    }
+                }
+                _ => Command::Usage("home"),
+            }
+        }
         "home" => Command::Usage("home"),
         "reset" if args.is_empty() => Command::Reset,
         "reset" => Command::Usage("reset"),
@@ -914,7 +928,7 @@ pub const HELP: &[&str] = &[
     "§b/pp pulls §7- pull queue",
     "§b/pp esp [on|off] §7- outlines",
     "§b/pp name [name|off] §7- base name for load",
-    "§b/pp home §7- set home where the bot stands",
+    "§b/pp home [<x> <y> <z>] §7- set home here or at coords",
     "§b/pp whitelist [add|rm name] §7- who may join",
     "§b/pp killaura [on|off|range|mobs|...] §7help ka",
     "§b/pp vr [on|off|enter|leave|ignore|list]",
@@ -965,6 +979,8 @@ pub struct Mark {
     pub color: i32,
     /// Outline a thin pad on the floor instead of the whole block.
     pub pad: bool,
+    /// Optional exact sub-block coordinates for a floor pad.
+    pub exact: Option<crate::config::HomePos>,
 }
 
 /// A stable colour per player, from their UUID.
@@ -1097,17 +1113,29 @@ fn v(x: f32, y: f32, z: f32) -> EntityDataValue {
 /// A glowing copy of the block (the outline shows through walls).
 fn outline_packets(id: i32, m: &Mark) -> [ClientboundGamePacket; 2] {
     let p = m.pos;
-    let (translation, scale) = if m.pad {
-        (v(0.2, 0.0, 0.2), v(0.6, 0.05, 0.6))
+    let (spawn_pos, translation, scale) = if m.pad {
+        if let Some(exact) = m.exact {
+            (
+                Vec3::new(exact.x() - 0.3, exact.y(), exact.z() - 0.3),
+                v(0.0, 0.0, 0.0),
+                v(0.6, 0.05, 0.6),
+            )
+        } else {
+            (
+                Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+                v(0.2, 0.0, 0.2),
+                v(0.6, 0.05, 0.6),
+            )
+        }
     } else {
-        (v(-0.01, -0.01, -0.01), v(1.02, 1.02, 1.02))
+        (
+            Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+            v(-0.01, -0.01, -0.01),
+            v(1.02, 1.02, 1.02),
+        )
     };
     [
-        add(
-            id,
-            EntityKind::BlockDisplay,
-            Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
-        ),
+        add(id, EntityKind::BlockDisplay, spawn_pos),
         data(
             id,
             vec![
@@ -1318,6 +1346,7 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
                 ),
                 color: owner_color(c.owner),
                 pad: false,
+                exact: None,
             }
         })
         .collect();
@@ -1335,6 +1364,7 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
                     label: "§7empty".to_owned(),
                     color: 0xAAAAAA,
                     pad: false,
+                    exact: None,
                 });
             }
         }
@@ -1349,11 +1379,12 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
     marks.sort_by_key(|m| (m.pos.x, m.pos.y, m.pos.z));
     if let Some(home) = inner.home.as_ref().filter(|h| h.dimension == dimension) {
         marks.push(Mark {
-            pos: home.pos,
+            pos: home.pos.block_pos(),
             block: BlockState::from(BlockKind::LimeStainedGlass),
             label: String::new(),
             color: 0x55FF55,
             pad: true,
+            exact: Some(home.pos),
         });
     }
     // the barrel is where home is
@@ -1370,6 +1401,7 @@ fn marks(bot: &Client, state: &State, inner: &Inner) -> Vec<Mark> {
             label: String::new(),
             color: 0xFFFF55,
             pad: false,
+            exact: None,
         });
     }
     marks
@@ -1556,10 +1588,11 @@ fn settings_lines(state: &State, inner: &Inner, path: &str, owner: bool) -> Vec<
         Ok(l) => l,
         Err(e) => return vec![format!("§b[pp] §c{e}")],
     };
-    let home = inner.station.home.as_ref().map(|h| {
-        let p = h.pos;
-        crate::settings::show(&serde_json::json!([p.x, p.y, p.z]))
-    });
+    let home = inner
+        .station
+        .home
+        .as_ref()
+        .map(|h| crate::settings::show(&serde_json::json!(h.pos)));
     let allow = inner.station.attach_allow.is_some().then(|| {
         let mut who: Vec<String> = inner.attach_allow.iter().map(Uuid::to_string).collect();
         who.sort();
@@ -1827,10 +1860,16 @@ fn answer(bot: &Client, state: &State, inner: &mut crate::Guard<'_>, command: &s
             Ok(None) => vec!["§b[pp] §fbase name off".to_owned()],
             Err(e) => vec![format!("§b[pp] §c{}", e.text())],
         },
-        C::Home => match crate::admin::set_home_here(bot, state, inner) {
-            Ok(pos) => vec![format!("§b[pp] §fhome set to §b{pos}")],
-            Err(e) => vec![format!("§b[pp] §c{e}")],
-        },
+        C::Home(pos) => {
+            let res = match pos {
+                None => crate::admin::set_home_here(bot, state, inner),
+                Some(p) => crate::admin::set_home_at(bot, state, inner, p),
+            };
+            match res {
+                Ok(pos) => vec![format!("§b[pp] §fhome set to §b{pos}")],
+                Err(e) => vec![format!("§b[pp] §c{e}")],
+            }
+        }
         C::Reset => {
             if !confirmed(inner, who.uuid, "reset") {
                 return vec![format!(
@@ -2056,7 +2095,15 @@ mod tests {
         assert_eq!(parse("pp home x"), Command::Usage("home"));
         assert_eq!(parse("pp reset no"), Command::Usage("reset"));
         assert_eq!(parse("home base"), Command::Usage("home"));
-        assert_eq!(parse("pp home"), Command::Home);
+        assert_eq!(parse("pp home"), Command::Home(None));
+        assert_eq!(
+            parse("pp home 10.85 64.5 -3.2"),
+            Command::Home(Some(crate::config::HomePos::new(10.85, 64.5, -3.2)))
+        );
+        assert_eq!(parse("pp home nan 64 0"), Command::Usage("home"));
+        assert_eq!(parse("pp home inf 64 0"), Command::Usage("home"));
+        assert_eq!(parse("pp home 30000001 64 0"), Command::Usage("home"));
+        assert_eq!(parse("pp home 1 2"), Command::Usage("home"));
         assert_eq!(parse("pp reset"), Command::Reset);
         assert!(is_command("home") && is_command("reset"));
     }
@@ -2069,7 +2116,7 @@ mod tests {
         assert_eq!(parse("pp STATUS"), Command::Status);
         assert_eq!(parse("pp esp off"), Command::Esp(Some(false)));
         assert_eq!(parse("pp name hogwarts"), Command::Base("hogwarts".into()));
-        assert_eq!(parse("pp home"), Command::Home);
+        assert_eq!(parse("pp home"), Command::Home(None));
         assert_eq!(parse("pp reset"), Command::Reset);
         assert_eq!(
             parse("pp setup hogwarts"),
@@ -2311,6 +2358,29 @@ mod tests {
             label: "§b8th".into(),
             color: 0x55FFFF,
             pad: false,
+            exact: None,
+        }
+    }
+
+    #[test]
+    fn outline_packets_position_sub_block_home_pad() {
+        let exact = crate::config::HomePos::new(10.85, 64.5, -2.2);
+        let m = Mark {
+            pos: exact.block_pos(),
+            block: BlockState::from(BlockKind::LimeStainedGlass),
+            label: String::new(),
+            color: 0x55FF55,
+            pad: true,
+            exact: Some(exact),
+        };
+        let [add_pkt, _] = outline_packets(FIRST_ID, &m);
+        match add_pkt {
+            ClientboundGamePacket::AddEntity(p) => {
+                assert!((p.position.x - (10.85 - 0.3)).abs() < 1e-9);
+                assert!((p.position.y - 64.5).abs() < 1e-9);
+                assert!((p.position.z - (-2.2 - 0.3)).abs() < 1e-9);
+            }
+            other => panic!("expected AddEntity, got {other:?}"),
         }
     }
 

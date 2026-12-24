@@ -21,7 +21,7 @@ See [README.md](README.md), [CONFIG.md](CONFIG.md), and [API.md](API.md) for ful
 
 ### Move vs clear the stand block (`home`)
 
-- **Move it**: take control, walk the bot to the new block, and run `/pp home` (updates `station.json` immediately).
+- **Move it**: take control, walk the bot to the exact spot (even a block edge or slab), and run `/pp home` — or run `/pp home <x> <y> <z>` (updates `station.json` immediately).
 - **Clear / reset it**: there is no `/pp home off` or `/pp unset home` command. Remove `"home"` from `station.json` (and `config.json` if set) and restart.
 
 ### Check status & online players
@@ -83,7 +83,7 @@ Prefix each with `/pp ` (or `!`). Bracketed aliases work identically.
 | Command | Aliases | Subcommands / args | Role | Notes |
 |---|---|---|---|---|
 | `name` | `base` | `[<name>\|off]` | pilot | Show/set/clear base name for `load <name>` (1–32 `[a-zA-Z0-9_-]`) |
-| `home` | — | — | pilot | Set stand block (`home`) to the bot's current block & dimension |
+| `home` | — | `[<x> <y> <z>]` | pilot | Set stand spot (`home`) to the bot's exact sub-block position or given coordinates |
 | `drop` | — | `[<n>\|off]` | pilot | `drop_pearls` (`off`/`none` = 0) |
 | `limit` | — | `[<n>\|off]` | pilot | `pearl_limit` per player (`off`/`none` = 0) |
 | `setup` | — | `<name>` | pilot | New station: base name, home here, forget all chambers (say twice within 20 s) |
@@ -255,7 +255,7 @@ Editability: **pilot**, **owner**, **cmd** (dedicated command only), **secret** 
 | `auth` | `"offline"` | `"offline"` \| `"microsoft"` | restart | owner |
 | `auth_cache` | `"azalea-auth.json"` | relative path, no `..` | restart | owner |
 | `chambers_file` | `"chambers.json"` | relative path, not `config.json`/`station.json`/`station` | restart | file only |
-| `home` | `null` | `[x, y, z]` or `null` | live | cmd (`/pp home`) |
+| `home` | `null` | `[x, y, z]` (floats for exact sub-block; integer triplet centers on block) or `null` | live | cmd (`/pp home`) |
 | `base_name` | `""` | `""` or 1–32 `[a-zA-Z0-9_-]` | live | pilot |
 | `log_coords` | `false` | bool | live | pilot |
 | `whitelist` | `[]` | player UUIDs (empty = everyone may pull own) | live | pilot |

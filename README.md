@@ -126,7 +126,7 @@ See [CHEATSHEET.md](CHEATSHEET.md) for a full reference of every command, alias,
 | `/pp pulls` | who's waiting for a pull (pulls run when you leave) |
 | `/pp esp [on\|off]` | the overlay (below) |
 | `/pp name [name\|off]` | show or set the base name: `load <name>` pulls your nearest chamber (`/pp base` too) |
-| `/pp home` | home is where the bot stands now |
+| `/pp home [<x> <y> <z>]` | home is where the bot stands now (exact sub-block position) or the given coordinates |
 | `/pp whitelist [add <name>\|rm <name>]` | who may join (attach to) the bot; no argument lists them. A name must be online, or give a UUID. Pulling isn't affected |
 | `/pp killaura [on\|off\|range <n>\|mobs <ids>\|tps on\|off\|...]` | the kill aura (`auto_kill`); no argument shows it. `ka`; also `delay <ticks>`, `players\|hostile\|neutral\|aggressive\|named\|raycast on\|off`, `custom add\|del\|clear <id>`, `weaponswitch on\|off`, `weapontype any\|sword\|axe`, `weaponmaterial any\|diamond\|netherite`, `priority none\|nearest` |
 | `/pp vr [on\|off\|enter on\|off\|leave on\|off\|ignore add\|rm <name>\|list]` | `visual_range`: alerts when a player enters or leaves the bot's view; `list` shows who is in range. `vr ignore` is `/pp ignore` |

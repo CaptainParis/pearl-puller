@@ -3,10 +3,10 @@
 //! Each is kept in `station.json` (see [`crate::station`]): the file is
 //! written first, and only a change that was saved is applied.
 
-use azalea::{BlockPos, Client};
+use azalea::Client;
 use uuid::Uuid;
 
-use crate::{Guard, Inner, State, job::HomeSpot, station, unix_now};
+use crate::{Guard, Inner, State, config::HomePos, job::HomeSpot, station, unix_now};
 
 /// Save `next` as the station, then make it the bot's. The file is
 /// written with `inner` unlocked (a sync to disk can take long), so another
@@ -35,9 +35,9 @@ pub fn commit(
     Ok(())
 }
 
-/// Where the bot stands, as a home.
+/// Where the bot stands, as a home (exact sub-block coordinates).
 fn here(bot: &Client) -> Result<station::Home, &'static str> {
-    let pos = BlockPos::from(bot.position().map_err(|_| "the bot isn't in a world")?);
+    let pos = HomePos::from_vec3(bot.position().map_err(|_| "the bot isn't in a world")?);
     let dimension = bot
         .world_name()
         .map_err(|_| "the bot isn't in a world")?
@@ -52,13 +52,21 @@ fn apply_home(inner: &mut Inner, home: &station::Home) {
     });
 }
 
-/// Make where the bot stands its home.
-pub fn set_home_here(
+/// Set home to an exact sub-block position in the bot's current dimension.
+pub fn set_home_at(
     bot: &Client,
     state: &State,
     inner: &mut crate::Guard<'_>,
-) -> Result<BlockPos, &'static str> {
-    let home = here(bot)?;
+    pos: HomePos,
+) -> Result<HomePos, &'static str> {
+    if !pos.is_valid() {
+        return Err("home must be finite coordinates within the world");
+    }
+    let dimension = bot
+        .world_name()
+        .map_err(|_| "the bot isn't in a world")?
+        .to_string();
+    let home = station::Home { pos, dimension };
     let mut next = inner.station.clone();
     next.home = Some(home.clone());
     commit(state, inner, next)?;
@@ -67,6 +75,16 @@ pub fn set_home_here(
     crate::guest::sync(state, inner, Some(&cfg), &cfg);
     println!("home set{}", crate::config::at(home.pos));
     Ok(home.pos)
+}
+
+/// Make where the bot stands its home.
+pub fn set_home_here(
+    bot: &Client,
+    state: &State,
+    inner: &mut crate::Guard<'_>,
+) -> Result<HomePos, &'static str> {
+    let home = here(bot)?;
+    set_home_at(bot, state, inner, home.pos)
 }
 
 /// Why the chambers can't be reset now, if they can't: a pull would be
@@ -134,7 +152,7 @@ pub fn setup(
     state: &State,
     inner: &mut crate::Guard<'_>,
     name: &str,
-) -> Result<(BlockPos, Option<String>), &'static str> {
+) -> Result<(HomePos, Option<String>), &'static str> {
     let home = here(bot)?;
     setup_at(state, inner, name, home)
 }
@@ -144,7 +162,7 @@ fn setup_at(
     inner: &mut Guard<'_>,
     name: &str,
     home: station::Home,
-) -> Result<(BlockPos, Option<String>), &'static str> {
+) -> Result<(HomePos, Option<String>), &'static str> {
     let name = station::parse_name(name)
         .ok()
         .flatten()
@@ -276,8 +294,8 @@ mod tests {
         inner.registry = crate::registry::Registry::load(state.cfg().chambers_file.clone()).unwrap();
         assert_eq!(reset_chambers(&state, &mut inner).unwrap(), None);
         inner.registry.upsert(crate::registry::Chamber {
-            pos: BlockPos::new(0, 64, 0),
-            trapdoor: BlockPos::new(0, 65, 0),
+            pos: azalea::BlockPos::new(0, 64, 0),
+            trapdoor: azalea::BlockPos::new(0, 65, 0),
             owner: Uuid::from_u128(1),
             pearl_uuid: Uuid::from_u128(2),
             label: None,
@@ -320,7 +338,7 @@ mod tests {
     fn setup_at_updates_base_name_home_and_clears_chambers() {
         let (state, mut inner, dir) = state_in("admin_setup", json!({}));
         let home = station::Home {
-            pos: BlockPos::new(10, 64, -20),
+            pos: HomePos::new(10.85, 64.5, -19.2),
             dimension: "minecraft:overworld".into(),
         };
         assert!(setup_at(&state, &mut inner, "bad name", home.clone()).is_err());
