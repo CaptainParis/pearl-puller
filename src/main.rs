@@ -1431,12 +1431,21 @@ fn start_watchdog(bot: &Client, state: &State) {
     tokio::spawn(async move {
         let mut every = tokio::time::interval(WATCHDOG_EVERY);
         let mut zombie_ticks = 0u32;
+        let mut silent_tries = 0u32;
         loop {
             every.tick().await;
             let online = state.inner.lock().online_since.is_some();
             let health = life::connection_health(&bot);
             let idle = state.clock.idle_at(std::time::Instant::now());
-            match life::watchdog_action(health, online, idle, &mut zombie_ticks) {
+            let action = life::watchdog_action(health, online, idle, &mut zombie_ticks);
+            if life::stuck(action, health, &mut silent_tries) {
+                // disconnect never took: the client is wedged, let systemd start a fresh one
+                println!("still no packets after {} reconnect tries: restarting", life::STUCK_TRIES);
+                push_console(&mut state.inner.lock(), "[pp] connection stuck: restarting".to_owned());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                std::process::exit(1);
+            }
+            match action {
                 life::WatchdogAction::None => {}
                 life::WatchdogAction::Disconnect(why) => {
                     println!("{why} ({}s): reconnecting", idle.as_secs());

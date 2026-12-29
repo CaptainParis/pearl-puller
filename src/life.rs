@@ -294,6 +294,26 @@ pub(crate) fn watchdog_action(
     }
 }
 
+/// Silent-connection disconnects in a row that leave the bot still "online"
+/// before the process gives up and exits.
+pub(crate) const STUCK_TRIES: u32 = 3;
+
+/// True once a "no packets" disconnect has been tried `STUCK_TRIES` times
+/// without the bot ever leaving the game.
+pub(crate) fn stuck(action: WatchdogAction, health: ConnHealth, tries: &mut u32) -> bool {
+    match (action, health) {
+        (WatchdogAction::Disconnect(_), ConnHealth::Online) => {
+            *tries += 1;
+            *tries > STUCK_TRIES
+        }
+        (_, ConnHealth::Online) => false,
+        _ => {
+            *tries = 0;
+            false
+        }
+    }
+}
+
 /// The longest respawn wait, in milliseconds.
 const MAX_RESPAWN_MS: u64 = 60_000;
 /// The longest first rejoin wait, in seconds.
@@ -544,6 +564,20 @@ mod tests {
         assert_eq!(b.down(t0, secs(5), 0), Some(secs(10)));
         b.reset();
         assert_eq!(b.down(t0, secs(5), 0), Some(secs(5)));
+    }
+
+    #[test]
+    fn stuck_only_after_repeated_silent_disconnects() {
+        let d = WatchdogAction::Disconnect("no packets from server");
+        let mut t = 0;
+        for _ in 0..STUCK_TRIES {
+            assert!(!stuck(d, ConnHealth::Online, &mut t));
+            assert!(!stuck(WatchdogAction::None, ConnHealth::Online, &mut t));
+        }
+        assert!(stuck(d, ConnHealth::Online, &mut t));
+        let mut t = STUCK_TRIES;
+        assert!(!stuck(WatchdogAction::None, ConnHealth::Connecting, &mut t));
+        assert_eq!(t, 0, "leaving the game resets the count");
     }
 
     #[test]
